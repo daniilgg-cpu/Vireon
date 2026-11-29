@@ -4,6 +4,20 @@
 export struct ModelInfo {
     name: string,
     power: string,
+    url: string,
+    key: string,
+    manual: bool,
+}
+
+export struct Block {
+    kind: int,
+    text: string,
+    lang: string,
+}
+
+export struct ChatMsg {
+    role: string,
+    blocks: [Block],
 }
 
 export global Theme {
@@ -407,7 +421,7 @@ component DropdownChip inherits Rectangle {
         x: parent.width - self.width;
         y: -self.height - 6px;
         width: 200px;
-        height: root.options.length * 30px + 12px;
+        height: (root.options.length == 0 ? 30px : min(root.options.length, 10) * 30px) + 12px;
 
         Rectangle {
             border-radius: 10px;
@@ -419,7 +433,11 @@ component DropdownChip inherits Rectangle {
             drop-shadow-offset-y: 4px;
             clip: true;
 
-            VerticalLayout {
+            Flickable {
+                content-width: self.width;
+                content-height: opts-col.preferred-height;
+
+            opts-col := VerticalLayout {
                 padding: 6px;
                 spacing: 2px;
 
@@ -447,6 +465,7 @@ component DropdownChip inherits Rectangle {
                         overflow: elide;
                     }
                 }
+            }
             }
         }
     }
@@ -516,7 +535,7 @@ component ModelChip inherits Rectangle {
         x: parent.width - self.width;
         y: -self.height - 6px;
         width: 220px;
-        height: (root.items.length > 0 ? root.items.length * 30px : 30px) + 12px;
+        height: (root.items.length == 0 ? 30px : min(root.items.length, 10) * 30px) + 12px;
 
         Rectangle {
             border-radius: 10px;
@@ -528,7 +547,11 @@ component ModelChip inherits Rectangle {
             drop-shadow-offset-y: 4px;
             clip: true;
 
-            VerticalLayout {
+            Flickable {
+                content-width: self.width;
+                content-height: rows-col.preferred-height;
+
+            rows-col := VerticalLayout {
                 padding: 6px;
                 spacing: 2px;
 
@@ -604,6 +627,7 @@ component ModelChip inherits Rectangle {
                     }
                 }
             }
+            }
         }
     }
 }
@@ -626,6 +650,197 @@ component PowerSelect inherits Rectangle {
     }
 }
 
+// ---------- Блок кода с копированием ----------
+
+component CodeBlock inherits Rectangle {
+    in property <string> code;
+    in property <string> lang;
+    callback copy-request(string /* text */);
+    property <bool> copied: false;
+
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.stroke-soft;
+    background: #120b06;
+    clip: true;
+
+    VerticalLayout {
+        padding: 8px;
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Text {
+                text: root.lang == "" ? "код" : root.lang;
+                font-size: 10px;
+                vertical-alignment: center;
+                color: Theme.text-faint;
+            }
+
+            Rectangle { horizontal-stretch: 1; }
+
+            Rectangle {
+                height: 20px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.stroke-soft;
+                background: copy-btn.has-hover ? #31200f : #241812;
+                animate background { duration: 100ms; }
+
+                copy-btn := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.copy-request(root.code);
+                        root.copied = true;
+                    }
+                }
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    Text {
+                        text: root.copied ? "Скопировано" : "Копировать";
+                        font-size: 10px;
+                        vertical-alignment: center;
+                        color: Theme.copper-light;
+                    }
+                }
+            }
+        }
+
+        Text {
+            text: root.code;
+            font-size: 11px;
+            font-family: "DejaVu Sans Mono";
+            color: Theme.text;
+            wrap: word-wrap;
+        }
+    }
+
+    copy-reset := Timer {
+        interval: 1600ms;
+        running: root.copied;
+        triggered => { root.copied = false; }
+    }
+}
+
+// ---------- Индикатор генерации ----------
+
+component TypingBubble inherits Rectangle {
+    property <bool> phase: false;
+
+    width: 66px;
+    height: 34px;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: Theme.stroke-soft;
+    background: Theme.card;
+
+    HorizontalLayout {
+        alignment: center;
+        spacing: 5px;
+
+        Rectangle {
+            width: 6px;
+            Rectangle {
+                x: (parent.width - 6px) / 2;
+                y: (parent.height - 6px) / 2;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.copper-light;
+                opacity: root.phase ? 1.0 : 0.25;
+                animate opacity { duration: 400ms; }
+            }
+        }
+        Rectangle {
+            width: 6px;
+            Rectangle {
+                x: (parent.width - 6px) / 2;
+                y: (parent.height - 6px) / 2;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.copper-light;
+                opacity: root.phase ? 1.0 : 0.25;
+                animate opacity { duration: 400ms; delay: 120ms; }
+            }
+        }
+        Rectangle {
+            width: 6px;
+            Rectangle {
+                x: (parent.width - 6px) / 2;
+                y: (parent.height - 6px) / 2;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.copper-light;
+                opacity: root.phase ? 1.0 : 0.25;
+                animate opacity { duration: 400ms; delay: 240ms; }
+            }
+        }
+    }
+
+    phase-timer := Timer {
+        interval: 500ms;
+        running: true;
+        triggered => { root.phase = !root.phase; }
+    }
+}
+
+// ---------- Сообщение чата ----------
+
+component ChatBubble inherits Rectangle {
+    in property <ChatMsg> msg;
+    callback copy-request(string /* text */);
+    property <bool> is-user: root.msg.role == "user";
+
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: root.is-user ? #b06a3c : Theme.stroke-soft;
+    background: root.is-user
+        ? @linear-gradient(160deg, #a35c2e 0%, #8f4f28 100%)
+        : Theme.card;
+    drop-shadow-blur: 10px;
+    drop-shadow-color: rgba(0, 0, 0, 0.35);
+    drop-shadow-offset-y: 2px;
+
+    VerticalLayout {
+        padding: 10px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 6px;
+
+        for b in root.msg.blocks: VerticalLayout {
+            spacing: 4px;
+
+            if b.kind == 0 || b.kind == 3: Text {
+                text: b.text;
+                font-size: 12.5px;
+                color: root.is-user ? #ffe9d2 : Theme.text;
+                wrap: word-wrap;
+            }
+
+            if b.kind == 2: Text {
+                text: b.text;
+                font-size: 14px;
+                font-weight: 700;
+                color: root.is-user ? #ffe9d2 : Theme.copper-light;
+                wrap: word-wrap;
+            }
+
+            if b.kind == 1: CodeBlock {
+                code: b.text;
+                lang: b.lang;
+                copy-request(t) => { root.copy-request(t); }
+            }
+        }
+    }
+}
+
 // ---------- Центральный экран (чат) ----------
 
 component WelcomeView inherits Rectangle {
@@ -633,17 +848,47 @@ component WelcomeView inherits Rectangle {
     in property <string> selected-model;
     in property <[ModelInfo]> connected-models;
     in property <string> status;
+    in property <[ChatMsg]> chat-history;
+    in property <bool> generating: false;
     callback set-tab(int /* index */);
     callback select-model(string /* value */);
     callback send-message(string /* text */);
+
+    out property <length> chat-view-height: flick.height;
+    out property <length> chat-content-height: flick.content-height;
+    in-out property <length> chat-content-y <=> flick.content-y;
+
+    copy-proxy := TextInput {
+        visible: false;
+        height: 0px;
+        width: 0px;
+    }
 
     VerticalLayout {
         padding: 24px;
         spacing: 0;
 
-        Rectangle { vertical-stretch: 1; }
+        Rectangle {
+            vertical-stretch: 1;
 
-        // Логотип со свечением
+            flick := Flickable {
+                width: 100%;
+                height: 100%;
+                content-width: self.width;
+                content-height: max(flick.height, chat-col.preferred-height);
+
+                chat-col := VerticalLayout {
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    padding-right: 4px;
+                    spacing: 12px;
+
+                    if root.chat-history.length == 0 && !root.generating: VerticalLayout {
+                        spacing: 0;
+
+                        Rectangle { vertical-stretch: 1; }
+
+                        // Логотип со свечением
         Rectangle {
             height: 132px;
 
@@ -714,7 +959,31 @@ component WelcomeView inherits Rectangle {
             }
         }
 
-        Rectangle { vertical-stretch: 1; }
+                        Rectangle { vertical-stretch: 1; }
+                    }
+
+                    for m in root.chat-history: HorizontalLayout {
+                        alignment: m.role == "user" ? end : start;
+                        ChatBubble {
+                            msg: m;
+                            max-width: parent.width * 0.78;
+                            copy-request(t) => {
+                                copy-proxy.text = t;
+                                copy-proxy.select-all();
+                                copy-proxy.copy();
+                            }
+                        }
+                    }
+
+                    if root.generating: HorizontalLayout {
+                        alignment: start;
+                        TypingBubble { }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 14px; }
 
         // Поле ввода
         Rectangle {
@@ -751,7 +1020,7 @@ component WelcomeView inherits Rectangle {
                         font-size: 13px;
                         color: Theme.text;
                         single-line: true;
-                        accepted => { root.send-message(input.text); }
+                        accepted => { root.send-message(input.text); input.text = ""; }
                     }
 
                     if input.text == "" && !input.has-focus: Text {
@@ -781,7 +1050,10 @@ component WelcomeView inherits Rectangle {
 
                     TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.send-message(input.text); }
+                        clicked => {
+                            root.send-message(input.text);
+                            input.text = "";
+                        }
                     }
 
                     SendIcon {
@@ -815,7 +1087,9 @@ component WelcomeView inherits Rectangle {
 component SettingsView inherits Rectangle {
     in property <[ModelInfo]> connected-models;
     in property <string> error;
+    in property <string> status;
     callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
+    callback refresh-models(string /* url */, string /* key */);
     callback close;
 
     property <bool> models-open: true;
@@ -978,6 +1252,20 @@ component SettingsView inherits Rectangle {
                                 overflow: elide;
                             }
 
+                            if !m.manual: Rectangle {
+                                width: 44px;
+                                height: 18px;
+                                border-radius: 6px;
+                                background: #35221388;
+                                Text {
+                                    text: "авто";
+                                    font-size: 10px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    color: Theme.copper-light;
+                                }
+                            }
+
                             Rectangle { horizontal-stretch: 1; }
 
                             Text {
@@ -989,16 +1277,45 @@ component SettingsView inherits Rectangle {
                         }
                     }
 
-                    // Кнопка «Подключить» / «Скрыть форму»
-                    Rectangle {
-                        height: 32px;
-                        width: 130px;
-                        CopperButton {
-                            width: parent.width;
-                            height: parent.height;
-                            label: root.form-open ? "Скрыть форму" : "Подключить";
-                            clicked => { root.form-open = !root.form-open; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+
+                        Rectangle {
+                            height: 32px;
+                            width: 130px;
+                            CopperButton {
+                                width: parent.width;
+                                height: parent.height;
+                                label: root.form-open ? "Скрыть форму" : "Подключить";
+                                clicked => { root.form-open = !root.form-open; }
+                            }
                         }
+
+                        Rectangle {
+                            height: 32px;
+                            width: 140px;
+                            CopperButton {
+                                width: parent.width;
+                                height: parent.height;
+                                label: "Обновить список";
+                                clicked => { root.refresh-models(root.new-url, root.new-key); }
+                            }
+                        }
+                    }
+
+                    if root.status != "": Text {
+                        text: root.status;
+                        font-size: 11.5px;
+                        color: Theme.copper-light;
+                        wrap: word-wrap;
+                    }
+
+                    if root.error != "": Text {
+                        text: root.error;
+                        font-size: 11.5px;
+                        color: Theme.error;
+                        wrap: word-wrap;
                     }
 
                     // Форма добавления модели
@@ -1048,13 +1365,6 @@ component SettingsView inherits Rectangle {
                                 }
                             }
 
-                            if root.error != "": Text {
-                                text: root.error;
-                                font-size: 11.5px;
-                                color: Theme.error;
-                                wrap: word-wrap;
-                            }
-
                             Rectangle {
                                 height: 32px;
                                 width: 110px;
@@ -1095,10 +1405,18 @@ export component AppWindow inherits Window {
     in-out property <[ModelInfo]> connected-models;
     in-out property <string> status: "";
     in-out property <string> settings-error: "";
+    in-out property <string> settings-status: "";
     in-out property <bool> settings-open: false;
+    in-out property <[ChatMsg]> chat-history;
+    in-out property <bool> generating: false;
 
     callback send-message(string /* text */);
     callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
+    callback refresh-models(string /* url */, string /* key */);
+
+    out property <length> chat-view-height: wv.chat-view-height;
+    out property <length> chat-content-height: wv.chat-content-height;
+    in-out property <length> chat-content-y <=> wv.chat-content-y;
 
     public function set-tab(index: int) {
         root.current-tab = index;
@@ -1210,14 +1528,17 @@ export component AppWindow inherits Window {
         Rectangle {
             horizontal-stretch: 1;
 
-            if !root.settings-open: WelcomeView {
+            wv := WelcomeView {
                 width: 100%;
                 height: 100%;
+                visible: !root.settings-open;
                 current-tab: root.current-tab;
                 set-tab(index) => { root.set-tab(index); }
                 selected-model: root.selected-model;
                 connected-models: root.connected-models;
                 status: root.status;
+                chat-history: root.chat-history;
+                generating: root.generating;
                 select-model(value) => { root.selected-model = value; }
                 send-message(text) => { root.send-message(text); }
             }
@@ -1227,7 +1548,9 @@ export component AppWindow inherits Window {
                 height: 100%;
                 connected-models: root.connected-models;
                 error: root.settings-error;
+                status: root.settings-status;
                 add-model(name, url, key, power) => { root.add-model(name, url, key, power); }
+                refresh-models(url, key) => { root.refresh-models(url, key); }
                 close => { root.settings-open = false; }
             }
         }
