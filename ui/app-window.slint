@@ -268,18 +268,27 @@ component IconButton inherits Rectangle {
 
 component ModelChip inherits Rectangle {
     in property <string> model;
-    callback clicked;
+    callback select-model(string /* value */);
+    property <[string]> models: [
+        "Vireon-Local 7B",
+        "Vireon-Local 13B",
+        "GPT-4o",
+        "Claude Sonnet",
+        "Mistral Large",
+    ];
+    horizontal-stretch: 0;
 
     height: 30px;
     border-radius: 9px;
     border-width: 1px;
-    border-color: Theme.stroke-soft;
+    border-color: touch.has-hover ? Theme.copper : Theme.stroke-soft;
     background: touch.has-hover ? #2c1d10 : #251810;
     animate background { duration: 120ms; }
+    animate border-color { duration: 120ms; }
 
     touch := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.clicked(); }
+        clicked => { popup.show(); }
     }
 
     HorizontalLayout {
@@ -306,6 +315,7 @@ component ModelChip inherits Rectangle {
             font-weight: 600;
             vertical-alignment: center;
             color: Theme.text-dim;
+            overflow: elide;
         }
 
         Rectangle {
@@ -316,6 +326,70 @@ component ModelChip inherits Rectangle {
                 width: 11px;
                 height: 11px;
                 icon-color: Theme.text-faint;
+            }
+        }
+    }
+
+    popup := PopupWindow {
+        x: parent.width - self.width;
+        y: -self.height - 6px;
+        width: 196px;
+        height: root.models.length * 30px + 12px;
+
+        Rectangle {
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.stroke;
+            background: #241812;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.55);
+            drop-shadow-offset-y: 4px;
+            clip: true;
+
+            model-rows := VerticalLayout {
+                padding: 6px;
+                spacing: 2px;
+
+                for m in root.models : Rectangle {
+                    height: 28px;
+                    border-radius: 7px;
+                    background: row-area.has-hover ? #35221322 : transparent;
+                    animate background { duration: 100ms; }
+
+                    row-area := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.select-model(m);
+                            popup.close();
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 6px;
+
+                        Rectangle {
+                            width: 10px;
+                            if root.model == m: Rectangle {
+                                x: (parent.width - 6px) / 2;
+                                y: (parent.height - 6px) / 2;
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.copper-light;
+                            }
+                        }
+
+                        Text {
+                            text: m;
+                            font-size: 11.5px;
+                            vertical-alignment: center;
+                            color: root.model == m ? Theme.text : Theme.text-dim;
+                            overflow: elide;
+                        }
+                    }
+                }
             }
         }
     }
@@ -567,7 +641,7 @@ export component AppWindow inherits Window {
                     ModelChip {
                         model: root.selected-model;
                         y: (parent.height - self.height) / 2;
-                        clicked => { }
+                        select-model(value) => { root.selected-model = value; }
                     }
 
                     Rectangle {
