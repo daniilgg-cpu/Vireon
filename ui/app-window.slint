@@ -1099,7 +1099,13 @@ component SettingsView inherits Rectangle {
     property <string> new-key;
     property <string> new-power: "Средняя";
 
-    VerticalLayout {
+    Flickable {
+        width: 100%;
+        height: 100%;
+        content-width: self.width;
+        content-height: max(self.height, settings-col.preferred-height);
+
+    settings-col := VerticalLayout {
         padding-left: 36px;
         padding-right: 36px;
         padding-top: 28px;
@@ -1387,6 +1393,7 @@ component SettingsView inherits Rectangle {
         }
 
         Rectangle { vertical-stretch: 1; }
+    }
     }
 }
 
