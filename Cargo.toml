@@ -1,0 +1,16 @@
+[package]
+name = "vireon"
+version = "0.1.0"
+edition = "2021"
+description = "Vireon — unified AI workspace for local and cloud models"
+build = "build.rs"
+
+[dependencies]
+slint = "1.13"
+
+[build-dependencies]
+slint-build = "1.13"
+
+[profile.release]
+lto = true
+codegen-units = 1
