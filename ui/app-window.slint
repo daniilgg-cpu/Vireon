@@ -1,6 +1,11 @@
 // Vireon — главный экран приложения.
 // Тёмная кофейная палитра, медные акценты, скругления и мягкое свечение.
 
+export struct ModelInfo {
+    name: string,
+    power: string,
+}
+
 export global Theme {
     out property <color> bg: #150d07;
     out property <color> surface: #1d120a;
@@ -15,6 +20,7 @@ export global Theme {
     out property <color> text: #f2ddc4;
     out property <color> text-dim: #b39a7e;
     out property <color> text-faint: #7d6852;
+    out property <color> error: #e0765a;
 }
 
 // ---------- Иконки (stroke, viewBox 24) ----------
@@ -71,12 +77,13 @@ component SendIcon inherits Path {
 
 component ChevronIcon inherits Path {
     in property <color> icon-color: Theme.text-dim;
+    in property <bool> up: false;
     fill: transparent;
     stroke: root.icon-color;
     stroke-width: 2px;
     viewbox-width: 24;
     viewbox-height: 24;
-    commands: "M6 9l6 6 6-6";
+    commands: root.up ? "M6 15l6-6 6 6" : "M6 9l6 6 6-6";
 }
 
 // ---------- Логотип ----------
@@ -264,18 +271,84 @@ component IconButton inherits Rectangle {
     }
 }
 
-// ---------- Выбор модели ----------
+// ---------- Поле ввода ----------
 
-component ModelChip inherits Rectangle {
-    in property <string> model;
-    callback select-model(string /* value */);
-    property <[string]> models: [
-        "Vireon-Local 7B",
-        "Vireon-Local 13B",
-        "GPT-4o",
-        "Claude Sonnet",
-        "Mistral Large",
-    ];
+component FieldInput inherits Rectangle {
+    in property <string> placeholder;
+    in-out property <string> text <=> input.text;
+
+    height: 34px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.copper : Theme.stroke-soft;
+    background: #1a1009;
+    animate border-color { duration: 120ms; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+
+            input := TextInput {
+                width: parent.width;
+                height: parent.height;
+                vertical-alignment: center;
+                font-size: 12.5px;
+                color: Theme.text;
+                single-line: true;
+            }
+
+            if input.text == "" && !input.has-focus: Text {
+                y: (parent.height - self.preferred-height) / 2;
+                text: root.placeholder;
+                font-size: 12.5px;
+                color: Theme.text-faint;
+            }
+        }
+    }
+}
+
+// ---------- Медная кнопка ----------
+
+component CopperButton inherits Rectangle {
+    in property <string> label;
+    callback clicked;
+
+    height: 32px;
+    border-radius: 9px;
+    background: btn-area.has-hover
+        ? @linear-gradient(180deg, #f09a5c 0%, #c96a32 100%)
+        : @linear-gradient(180deg, #e08a4c 0%, #b85c2a 100%);
+    animate background { duration: 120ms; }
+    drop-shadow-blur: 10px;
+    drop-shadow-color: rgba(255, 138, 61, 0.30);
+    drop-shadow-offset-y: 2px;
+
+    btn-area := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        text: root.label;
+        font-size: 12px;
+        font-weight: 700;
+        color: #fff3e2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// ---------- Выпадающий список ----------
+
+component DropdownChip inherits Rectangle {
+    in property <string> label;
+    in property <[string]> options;
+    in property <bool> dimmed: false;
+    callback option-picked(string /* value */);
     horizontal-stretch: 0;
 
     height: 30px;
@@ -310,11 +383,11 @@ component ModelChip inherits Rectangle {
         }
 
         Text {
-            text: root.model;
+            text: root.label;
             font-size: 11.5px;
             font-weight: 600;
             vertical-alignment: center;
-            color: Theme.text-dim;
+            color: root.dimmed ? Theme.text-faint : Theme.text-dim;
             overflow: elide;
         }
 
@@ -333,8 +406,8 @@ component ModelChip inherits Rectangle {
     popup := PopupWindow {
         x: parent.width - self.width;
         y: -self.height - 6px;
-        width: 196px;
-        height: root.models.length * 30px + 12px;
+        width: 200px;
+        height: root.options.length * 30px + 12px;
 
         Rectangle {
             border-radius: 10px;
@@ -346,11 +419,11 @@ component ModelChip inherits Rectangle {
             drop-shadow-offset-y: 4px;
             clip: true;
 
-            model-rows := VerticalLayout {
+            VerticalLayout {
                 padding: 6px;
                 spacing: 2px;
 
-                for m in root.models : Rectangle {
+                for o in root.options : Rectangle {
                     height: 28px;
                     border-radius: 7px;
                     background: row-area.has-hover ? #35221322 : transparent;
@@ -359,7 +432,128 @@ component ModelChip inherits Rectangle {
                     row-area := TouchArea {
                         mouse-cursor: pointer;
                         clicked => {
-                            root.select-model(m);
+                            root.option-picked(o);
+                            popup.close();
+                        }
+                    }
+
+                    Text {
+                        x: 8px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: o;
+                        font-size: 11.5px;
+                        color: root.label == o ? Theme.text : Theme.text-dim;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- Выбор модели в панели ввода ----------
+
+component ModelChip inherits Rectangle {
+    in property <string> model;
+    in property <[ModelInfo]> items;
+    callback select-model(string /* value */);
+    horizontal-stretch: 0;
+
+    height: 30px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: touch.has-hover ? Theme.copper : Theme.stroke-soft;
+    background: touch.has-hover ? #2c1d10 : #251810;
+    animate background { duration: 120ms; }
+    animate border-color { duration: 120ms; }
+
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { popup.show(); }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 7px;
+        spacing: 5px;
+        alignment: center;
+
+        Rectangle {
+            width: 6px;
+            Rectangle {
+                x: (parent.width - 6px) / 2;
+                y: (parent.height - 6px) / 2;
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: root.model == "" ? Theme.text-faint : Theme.copper-light;
+            }
+        }
+
+        Text {
+            text: root.model == "" ? "Нет моделей" : root.model;
+            font-size: 11.5px;
+            font-weight: 600;
+            vertical-alignment: center;
+            color: root.model == "" ? Theme.text-faint : Theme.text-dim;
+            overflow: elide;
+        }
+
+        Rectangle {
+            width: 12px;
+            ChevronIcon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 11px;
+                height: 11px;
+                icon-color: Theme.text-faint;
+            }
+        }
+    }
+
+    popup := PopupWindow {
+        x: parent.width - self.width;
+        y: -self.height - 6px;
+        width: 220px;
+        height: (root.items.length > 0 ? root.items.length * 30px : 30px) + 12px;
+
+        Rectangle {
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.stroke;
+            background: #241812;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.55);
+            drop-shadow-offset-y: 4px;
+            clip: true;
+
+            VerticalLayout {
+                padding: 6px;
+                spacing: 2px;
+
+                if root.items.length == 0: Rectangle {
+                    height: 28px;
+                    Text {
+                        x: 8px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: "Модели не подключены";
+                        font-size: 11.5px;
+                        color: Theme.text-faint;
+                    }
+                }
+
+                for m in root.items : Rectangle {
+                    height: 28px;
+                    border-radius: 7px;
+                    background: row-area.has-hover ? #35221322 : transparent;
+                    animate background { duration: 100ms; }
+
+                    row-area := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.select-model(m.name);
                             popup.close();
                         }
                     }
@@ -371,7 +565,7 @@ component ModelChip inherits Rectangle {
 
                         Rectangle {
                             width: 10px;
-                            if root.model == m: Rectangle {
+                            if root.model == m.name: Rectangle {
                                 x: (parent.width - 6px) / 2;
                                 y: (parent.height - 6px) / 2;
                                 width: 6px;
@@ -382,16 +576,507 @@ component ModelChip inherits Rectangle {
                         }
 
                         Text {
-                            text: m;
+                            text: m.name;
                             font-size: 11.5px;
                             vertical-alignment: center;
-                            color: root.model == m ? Theme.text : Theme.text-dim;
+                            color: root.model == m.name ? Theme.text : Theme.text-dim;
                             overflow: elide;
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        Rectangle {
+                            height: 18px;
+                            border-radius: 6px;
+                            background: #35221388;
+                            horizontal-stretch: 0;
+                            HorizontalLayout {
+                                padding-left: 6px;
+                                padding-right: 6px;
+                                Text {
+                                    text: m.power;
+                                    font-size: 10px;
+                                    vertical-alignment: center;
+                                    color: Theme.copper-light;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+// ---------- Выбор мощности ----------
+
+component PowerSelect inherits Rectangle {
+    in-out property <string> value: "Средняя";
+
+    width: 140px;
+    DropdownChip {
+        width: parent.width;
+        label: root.value;
+        options: [
+            "Большая",
+            "Средняя",
+            "Маленькая",
+        ];
+        option-picked(v) => { root.value = v; }
+    }
+}
+
+// ---------- Центральный экран (чат) ----------
+
+component WelcomeView inherits Rectangle {
+    in property <int> current-tab;
+    in property <string> selected-model;
+    in property <[ModelInfo]> connected-models;
+    in property <string> status;
+    callback set-tab(int /* index */);
+    callback select-model(string /* value */);
+    callback send-message(string /* text */);
+
+    VerticalLayout {
+        padding: 24px;
+        spacing: 0;
+
+        Rectangle { vertical-stretch: 1; }
+
+        // Логотип со свечением
+        Rectangle {
+            height: 132px;
+
+            Rectangle {
+                x: (parent.width - 240px) / 2;
+                width: 240px;
+                height: 132px;
+
+                Rectangle {
+                    x: (parent.width - 220px) / 2;
+                    y: (parent.height - 120px) / 2;
+                    width: 220px;
+                    height: 120px;
+                    border-radius: 60px;
+                    background: @radial-gradient(circle, rgba(255, 138, 61, 0.22) 0%, rgba(255, 138, 61, 0.0) 70%);
+                }
+                VMark {
+                    x: (parent.width - 82px) / 2;
+                    y: (parent.height - 82px) / 2;
+                    width: 82px;
+                    height: 82px;
+                }
+            }
+        }
+
+        Rectangle { height: 4px; }
+
+        Text {
+            text: "Добро пожаловать в Vireon!";
+            font-size: 26px;
+            font-weight: 800;
+            horizontal-alignment: center;
+            color: @linear-gradient(90deg, #f5c08b 0%, #e08a4c 60%, #c96a32 100%);
+        }
+
+        Rectangle { height: 8px; }
+
+        Text {
+            text: "Выберите режим работы или начните чат";
+            font-size: 13px;
+            horizontal-alignment: center;
+            color: Theme.text-dim;
+        }
+
+        Rectangle { height: 22px; }
+
+        // Карточки режимов
+        HorizontalLayout {
+            height: 84px;
+            spacing: 16px;
+            alignment: center;
+
+            ModeCard {
+                width: 264px;
+                title: "Обычный чат";
+                subtitle: "Общайтесь с любой моделью";
+                icon-type: 0;
+                selected: root.current-tab == 0;
+                clicked => { root.set-tab(0); }
+            }
+            ModeCard {
+                width: 264px;
+                title: "Многопоточность";
+                subtitle: "Распределение задач между моделями";
+                icon-type: 1;
+                selected: root.current-tab == 1;
+                clicked => { root.set-tab(1); }
+            }
+        }
+
+        Rectangle { vertical-stretch: 1; }
+
+        // Поле ввода
+        Rectangle {
+            height: 50px;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: input.has-focus ? Theme.copper : Theme.stroke;
+            background: @linear-gradient(180deg, #241812 0%, #1d120b 100%);
+            drop-shadow-blur: 16px;
+            drop-shadow-color: rgba(200, 126, 79, 0.10);
+            drop-shadow-offset-y: 3px;
+
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 8px;
+
+                IconButton {
+                    icon-type: 0;
+                    size: 32px;
+                    y: (parent.height - self.height) / 2;
+                    clicked => { }
+                }
+
+                // Текстовое поле
+                Rectangle {
+                    horizontal-stretch: 1;
+                    clip: true;
+
+                    input := TextInput {
+                        width: parent.width;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        font-size: 13px;
+                        color: Theme.text;
+                        single-line: true;
+                        accepted => { root.send-message(input.text); }
+                    }
+
+                    if input.text == "" && !input.has-focus: Text {
+                        y: (parent.height - self.preferred-height) / 2;
+                        text: "Написать сообщение...";
+                        font-size: 13px;
+                        color: Theme.text-faint;
+                    }
+                }
+
+                ModelChip {
+                    model: root.selected-model;
+                    items: root.connected-models;
+                    y: (parent.height - self.height) / 2;
+                    select-model(value) => { root.select-model(value); }
+                }
+
+                Rectangle {
+                    width: 34px;
+                    height: 34px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 10px;
+                    background: @linear-gradient(160deg, #e08a4c 0%, #b85c2a 100%);
+                    drop-shadow-blur: 12px;
+                    drop-shadow-color: rgba(255, 138, 61, 0.35);
+                    drop-shadow-offset-y: 2px;
+
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.send-message(input.text); }
+                    }
+
+                    SendIcon {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: 15px;
+                        height: 15px;
+                        icon-color: #fff3e2;
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 10px; }
+
+        Text {
+            text: root.status != ""
+                ? root.status
+                : (root.connected-models.length == 0
+                    ? "Enter — отправить  •  Подключите модель в настройках"
+                    : "Enter — отправить");
+            font-size: 10.5px;
+            horizontal-alignment: center;
+            color: root.status.starts-with("Ошибка") ? Theme.error : Theme.text-faint;
+        }
+    }
+}
+
+// ---------- Экран настроек ----------
+
+component SettingsView inherits Rectangle {
+    in property <[ModelInfo]> connected-models;
+    in property <string> error;
+    callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
+    callback close;
+
+    property <bool> models-open: true;
+    property <bool> form-open: false;
+    property <string> new-name;
+    property <string> new-url;
+    property <string> new-key;
+    property <string> new-power: "Средняя";
+
+    VerticalLayout {
+        padding-left: 36px;
+        padding-right: 36px;
+        padding-top: 28px;
+        padding-bottom: 24px;
+        spacing: 0;
+
+        // Назад
+        Rectangle {
+            height: 26px;
+            back-area := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.close(); }
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Text {
+                    text: "‹ Назад";
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    color: back-area.has-hover ? Theme.copper-light : Theme.text-dim;
+                    animate color { duration: 120ms; }
+                }
+            }
+        }
+
+        Rectangle { height: 14px; }
+
+        Text {
+            text: "Настройки";
+            font-size: 22px;
+            font-weight: 800;
+            color: @linear-gradient(90deg, #f5c08b 0%, #e08a4c 60%, #c96a32 100%);
+        }
+
+        Rectangle { height: 4px; }
+
+        Text {
+            text: "Подключение AI-моделей (OpenAI-совместимый API)";
+            font-size: 12.5px;
+            color: Theme.text-dim;
+        }
+
+        Rectangle { height: 20px; }
+
+        // Секция «Модели»
+        Rectangle {
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.stroke-soft;
+            background: Theme.card;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.45);
+            drop-shadow-offset-y: 4px;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                // Заголовок секции с шевроном
+                Rectangle {
+                    height: 28px;
+                    section-area := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.models-open = !root.models-open; }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "Модели";
+                            font-size: 15px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            color: Theme.text;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Rectangle {
+                            width: 18px;
+                            ChevronIcon {
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                width: 14px;
+                                height: 14px;
+                                up: root.models-open;
+                                icon-color: Theme.text-dim;
+                            }
+                        }
+                    }
+                }
+
+                // Содержимое открытой секции
+                if root.models-open: VerticalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: "Подключенные модели";
+                        font-size: 12px;
+                        font-weight: 600;
+                        color: Theme.text-dim;
+                    }
+
+                    // Пустое состояние
+                    if root.connected-models.length == 0: Rectangle {
+                        height: 46px;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: Theme.stroke-soft;
+                        background: #1a1009;
+                        Text {
+                            text: "Модели не подключены";
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            color: Theme.text-faint;
+                        }
+                    }
+
+                    // Список подключённых моделей
+                    for m in root.connected-models : Rectangle {
+                        height: 40px;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: Theme.stroke-soft;
+                        background: #1a1009;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 10px;
+
+                            Rectangle {
+                                width: 8px;
+                                Rectangle {
+                                    x: (parent.width - 8px) / 2;
+                                    y: (parent.height - 8px) / 2;
+                                    width: 8px;
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    background: Theme.copper-light;
+                                }
+                            }
+
+                            Text {
+                                text: m.name;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                                color: Theme.text;
+                                overflow: elide;
+                            }
+
+                            Rectangle { horizontal-stretch: 1; }
+
+                            Text {
+                                text: "Мощность: " + m.power;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                color: Theme.copper-light;
+                            }
+                        }
+                    }
+
+                    // Кнопка «Подключить» / «Скрыть форму»
+                    Rectangle {
+                        height: 32px;
+                        width: 130px;
+                        CopperButton {
+                            width: parent.width;
+                            height: parent.height;
+                            label: root.form-open ? "Скрыть форму" : "Подключить";
+                            clicked => { root.form-open = !root.form-open; }
+                        }
+                    }
+
+                    // Форма добавления модели
+                    if root.form-open: Rectangle {
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: Theme.stroke-soft;
+                        background: #1a1009;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+
+                            Text {
+                                text: "Новая модель";
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: Theme.copper-light;
+                            }
+
+                            FieldInput {
+                                placeholder: "Название (напр. gpt-4o)";
+                                text <=> root.new-name;
+                            }
+                            FieldInput {
+                                placeholder: "Адрес (URL или IP, напр. http://localhost:1234/v1)";
+                                text <=> root.new-url;
+                            }
+                            FieldInput {
+                                placeholder: "API-ключ (необязательно)";
+                                text <=> root.new-key;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+
+                                Text {
+                                    text: "Мощность:";
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    color: Theme.text-dim;
+                                }
+
+                                PowerSelect {
+                                    value <=> root.new-power;
+                                }
+                            }
+
+                            if root.error != "": Text {
+                                text: root.error;
+                                font-size: 11.5px;
+                                color: Theme.error;
+                                wrap: word-wrap;
+                            }
+
+                            Rectangle {
+                                height: 32px;
+                                width: 110px;
+                                CopperButton {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    label: "Добавить";
+                                    clicked => {
+                                        root.add-model(root.new-name, root.new-url, root.new-key, root.new-power);
+                                        root.new-name = "";
+                                        root.new-url = "";
+                                        root.new-key = "";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle { vertical-stretch: 1; }
     }
 }
 
@@ -406,8 +1091,14 @@ export component AppWindow inherits Window {
     background: @linear-gradient(165deg, #1c1109 0%, #150d07 55%, #0f0904 100%);
 
     in-out property <int> current-tab: 0;
-    in-out property <string> selected-model: "Vireon-Local 7B";
-    in-out property <string> message <=> input.text;
+    in-out property <string> selected-model: "";
+    in-out property <[ModelInfo]> connected-models;
+    in-out property <string> status: "";
+    in-out property <string> settings-error: "";
+    in-out property <bool> settings-open: false;
+
+    callback send-message(string /* text */);
+    callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
 
     public function set-tab(index: int) {
         root.current-tab = index;
@@ -482,14 +1173,16 @@ export component AppWindow inherits Window {
                     height: 40px;
                     border-radius: 10px;
                     border-width: 1px;
-                    border-color: settings-area.has-hover ? Theme.stroke : #2c1d10;
-                    background: settings-area.has-hover ? #241710 : #1a1009;
+                    border-color: root.settings-open || settings-area.has-hover ? Theme.copper : #2c1d10;
+                    background: root.settings-open
+                        ? #2c1c0e
+                        : settings-area.has-hover ? #241710 : #1a1009;
                     animate background { duration: 140ms; }
                     animate border-color { duration: 140ms; }
 
                     settings-area := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { }
+                        clicked => { root.settings-open = !root.settings-open; }
                     }
 
                     GearIcon {
@@ -497,7 +1190,7 @@ export component AppWindow inherits Window {
                         y: (parent.height - 16px) / 2;
                         width: 16px;
                         height: 16px;
-                        icon-color: settings-area.has-hover ? Theme.copper-light : Theme.text-dim;
+                        icon-color: root.settings-open || settings-area.has-hover ? Theme.copper-light : Theme.text-dim;
                     }
                     Text {
                         x: 36px;
@@ -506,7 +1199,7 @@ export component AppWindow inherits Window {
                         text: "Настройки";
                         font-size: 12px;
                         font-weight: 600;
-                        color: settings-area.has-hover ? Theme.text : Theme.text-dim;
+                        color: root.settings-open || settings-area.has-hover ? Theme.text : Theme.text-dim;
                         animate color { duration: 140ms; }
                     }
                 }
@@ -514,169 +1207,28 @@ export component AppWindow inherits Window {
         }
 
         // ===== Центральная область =====
-        VerticalLayout {
-            padding: 24px;
-            spacing: 0;
+        Rectangle {
+            horizontal-stretch: 1;
 
-            Rectangle { vertical-stretch: 1; }
-
-            // Логотип со свечением
-            Rectangle {
-                height: 132px;
-
-                Rectangle {
-                    x: (parent.width - 240px) / 2;
-                    width: 240px;
-                    height: 132px;
-
-                    Rectangle {
-                        x: (parent.width - 220px) / 2;
-                        y: (parent.height - 120px) / 2;
-                        width: 220px;
-                        height: 120px;
-                        border-radius: 60px;
-                        background: @radial-gradient(circle, rgba(255, 138, 61, 0.22) 0%, rgba(255, 138, 61, 0.0) 70%);
-                    }
-                    VMark {
-                        x: (parent.width - 82px) / 2;
-                        y: (parent.height - 82px) / 2;
-                        width: 82px;
-                        height: 82px;
-                    }
-                }
+            if !root.settings-open: WelcomeView {
+                width: 100%;
+                height: 100%;
+                current-tab: root.current-tab;
+                set-tab(index) => { root.set-tab(index); }
+                selected-model: root.selected-model;
+                connected-models: root.connected-models;
+                status: root.status;
+                select-model(value) => { root.selected-model = value; }
+                send-message(text) => { root.send-message(text); }
             }
 
-            Rectangle { height: 4px; }
-
-            Text {
-                text: "Добро пожаловать в Vireon!";
-                font-size: 26px;
-                font-weight: 800;
-                horizontal-alignment: center;
-                color: @linear-gradient(90deg, #f5c08b 0%, #e08a4c 60%, #c96a32 100%);
-            }
-
-            Rectangle { height: 8px; }
-
-            Text {
-                text: "Выберите режим работы или начните чат";
-                font-size: 13px;
-                horizontal-alignment: center;
-                color: Theme.text-dim;
-            }
-
-            Rectangle { height: 22px; }
-
-            // Карточки режимов
-            HorizontalLayout {
-                height: 84px;
-                spacing: 16px;
-                alignment: center;
-
-                ModeCard {
-                    width: 264px;
-                    title: "Обычный чат";
-                    subtitle: "Общайтесь с любой моделью";
-                    icon-type: 0;
-                    selected: root.current-tab == 0;
-                    clicked => { root.set-tab(0); }
-                }
-                ModeCard {
-                    width: 264px;
-                    title: "Многопоточность";
-                    subtitle: "Распределение задач между моделями";
-                    icon-type: 1;
-                    selected: root.current-tab == 1;
-                    clicked => { root.set-tab(1); }
-                }
-            }
-
-            Rectangle { vertical-stretch: 1; }
-
-            // Поле ввода
-            Rectangle {
-                height: 50px;
-                border-radius: 14px;
-                border-width: 1px;
-                border-color: input.has-focus ? Theme.copper : Theme.stroke;
-                background: @linear-gradient(180deg, #241812 0%, #1d120b 100%);
-                drop-shadow-blur: 16px;
-                drop-shadow-color: rgba(200, 126, 79, 0.10);
-                drop-shadow-offset-y: 3px;
-
-                HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    spacing: 8px;
-
-                    IconButton {
-                        icon-type: 0;
-                        size: 32px;
-                        y: (parent.height - self.height) / 2;
-                        clicked => { }
-                    }
-
-                    // Текстовое поле
-                    Rectangle {
-                        horizontal-stretch: 1;
-                        clip: true;
-
-                        input := TextInput {
-                            width: parent.width;
-                            height: parent.height;
-                            vertical-alignment: center;
-                            font-size: 13px;
-                            color: Theme.text;
-                            single-line: true;
-                        }
-
-                        if input.text == "" && !input.has-focus: Text {
-                            y: (parent.height - self.preferred-height) / 2;
-                            text: "Написать сообщение...";
-                            font-size: 13px;
-                            color: Theme.text-faint;
-                        }
-                    }
-
-                    ModelChip {
-                        model: root.selected-model;
-                        y: (parent.height - self.height) / 2;
-                        select-model(value) => { root.selected-model = value; }
-                    }
-
-                    Rectangle {
-                        width: 34px;
-                        height: 34px;
-                        y: (parent.height - self.height) / 2;
-                        border-radius: 10px;
-                        background: @linear-gradient(160deg, #e08a4c 0%, #b85c2a 100%);
-                        drop-shadow-blur: 12px;
-                        drop-shadow-color: rgba(255, 138, 61, 0.35);
-                        drop-shadow-offset-y: 2px;
-
-                        TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { }
-                        }
-
-                        SendIcon {
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
-                            width: 15px;
-                            height: 15px;
-                            icon-color: #fff3e2;
-                        }
-                    }
-                }
-            }
-
-            Rectangle { height: 10px; }
-
-            Text {
-                text: "Enter — отправить  •  Vireon не подключён к моделям (демо-интерфейс)";
-                font-size: 10.5px;
-                horizontal-alignment: center;
-                color: Theme.text-faint;
+            if root.settings-open: SettingsView {
+                width: 100%;
+                height: 100%;
+                connected-models: root.connected-models;
+                error: root.settings-error;
+                add-model(name, url, key, power) => { root.add-model(name, url, key, power); }
+                close => { root.settings-open = false; }
             }
         }
     }
