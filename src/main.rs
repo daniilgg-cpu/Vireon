@@ -1,6 +1,8 @@
 slint::include_modules!();
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use std::path::PathBuf;
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -153,6 +155,7 @@ fn flush_para(para: &mut Vec<String>, out: &mut Vec<Block>) {
             kind: 0,
             text: para.join("\n").into(),
             lang: "".into(),
+            filename: "".into(),
         });
         para.clear();
     }
@@ -174,6 +177,7 @@ fn push_text_blocks(s: &str, out: &mut Vec<Block>) {
                 kind: 2,
                 text: inline_clean(after.trim()).into(),
                 lang: "".into(),
+                filename: "".into(),
             });
             continue;
         }
@@ -196,23 +200,183 @@ fn push_text_blocks(s: &str, out: &mut Vec<Block>) {
     flush_para(&mut para, out);
 }
 
+fn looks_like_filename(token: &str) -> bool {
+    let t = token.trim_matches('"').trim_matches('\'');
+    if t.is_empty() || t.len() > 100 {
+        return false;
+    }
+    if t.contains('/') || t.contains('\\') || t.contains('<') {
+        return false;
+    }
+    let Some(dot) = t.rfind('.') else {
+        return false;
+    };
+    let (stem, ext) = t.split_at(dot);
+    let ext = &ext[1..];
+    !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 10
+        && stem.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        && [
+            "py", "rs", "js", "ts", "jsx", "tsx", "html", "htm", "css", "scss", "json", "toml",
+            "yaml", "yml", "xml", "md", "txt", "sh", "bash", "zsh", "c", "h", "cpp", "hpp",
+            "cc", "cxx", "java", "kt", "kts", "go", "rb", "php", "sql", "ini", "cfg", "conf",
+            "env", "csv", "svg", "vue", "svelte", "gradle", "properties", "bat", "cmd", "ps1",
+            "pl", "lua", "r", "swift", "dart", "ex", "exs", "hs", "clj", "scala", "groovy",
+            "cmake", "mk", "lock", "proto", "asm", "v", "sv", "f90", "pas", "cs", "fs",
+        ]
+        .contains(&ext.to_ascii_lowercase().as_str())
+}
+
+fn fence_parts(info: &str) -> (String, Option<String>) {
+    let mut tokens = info.split_whitespace();
+    let first = tokens.next().unwrap_or("").to_string();
+    let mut lang = first.clone();
+    let mut filename = None;
+    for t in tokens {
+        if looks_like_filename(t) {
+            filename = Some(t.trim_matches('"').trim_matches('\'').to_string());
+            break;
+        }
+    }
+    if filename.is_none() && looks_like_filename(&first) {
+        filename = Some(first.clone());
+        lang = String::new();
+    }
+    (lang, filename)
+}
+
+fn comment_filename(code: &str) -> Option<String> {
+    let first = code.lines().next()?.trim();
+    let stripped = if let Some(s) = first.strip_prefix("<!--").and_then(|s| s.strip_suffix("-->")) {
+        s
+    } else if let Some(s) = first.strip_prefix("/*").and_then(|s| s.strip_suffix("*/")) {
+        s
+    } else if let Some(s) = first.strip_prefix("//") {
+        s
+    } else if let Some(s) = first.strip_prefix('#') {
+        s
+    } else {
+        return None;
+    };
+    let token = stripped.trim().split_whitespace().next()?;
+    if looks_like_filename(token) {
+        Some(token.trim_matches('"').trim_matches('\'').to_string())
+    } else {
+        None
+    }
+}
+
 fn parse_markdown(src: &str) -> ModelRc<Block> {
     let mut out: Vec<Block> = Vec::new();
     for (i, seg) in src.split("```").enumerate() {
         if i % 2 == 1 {
             let mut lines = seg.splitn(2, '\n');
-            let lang = lines.next().unwrap_or("").trim().to_string();
+            let info = lines.next().unwrap_or("").trim().to_string();
             let code = lines.next().unwrap_or("").trim_end().to_string();
+            let (mut lang, mut filename) = fence_parts(&info);
+            if filename.is_none() {
+                filename = comment_filename(&code);
+            }
+            if filename.is_some() && lang.is_empty() {
+                lang = "код".into();
+            }
             out.push(Block {
                 kind: 1,
                 text: code.into(),
                 lang: lang.into(),
+                filename: filename.unwrap_or_default().into(),
             });
         } else {
             push_text_blocks(seg, &mut out);
         }
     }
     ModelRc::from(Rc::new(VecModel::from(out)))
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+        .collect();
+    cleaned.trim_matches('.').to_string()
+}
+
+fn downloads_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        for name in ["Downloads", "Загрузки"] {
+            let dir = home.join(name);
+            if dir.is_dir() {
+                return dir;
+            }
+        }
+        let dir = home.join("Downloads");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+        return home;
+    }
+    PathBuf::from(".")
+}
+
+fn ask_save_path(fname: &str) -> Option<PathBuf> {
+    let suggested = downloads_dir().join(fname);
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            format!("--filename={}", suggested.display()).as_str(),
+            "--title=Сохранить файл",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+            return None;
+        }
+    }
+    if let Ok(out) = Command::new("kdialog")
+        .args([
+            "--getsavefilename",
+            suggested.display().to_string().as_str(),
+            "*",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+            return None;
+        }
+    }
+    let mut target = downloads_dir().join(fname);
+    let stem = target
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let ext = target
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut n = 1;
+    while target.exists() {
+        target = if ext.is_empty() {
+            downloads_dir().join(format!("{stem} ({n})"))
+        } else {
+            downloads_dir().join(format!("{stem} ({n}).{ext}"))
+        };
+        n += 1;
+    }
+    Some(target)
 }
 
 fn scroll_chat_to_bottom(ui: &AppWindow) {
@@ -298,6 +462,23 @@ fn main() -> Result<(), slint::PlatformError> {
                 .map(|m| m.name)
                 .unwrap_or_default();
             ui.set_selected_model(next);
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_download_file(move |filename, code| {
+        let ui = ui_weak.upgrade().unwrap();
+        let fname = sanitize_filename(&filename);
+        if fname.is_empty() {
+            ui.set_status("Не удалось определить имя файла".into());
+            return;
+        }
+        match ask_save_path(&fname) {
+            Some(path) => match std::fs::write(&path, code.as_str()) {
+                Ok(_) => ui.set_status(format!("Файл сохранён: {}", path.display()).into()),
+                Err(e) => ui.set_status(format!("Ошибка сохранения: {e}").into()),
+            },
+            None => ui.set_status("Сохранение отменено".into()),
         }
     });
 
@@ -406,6 +587,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 kind: 0,
                 text: text.clone().into(),
                 lang: "".into(),
+                filename: "".into(),
             }]))),
         });
         history_send.lock().unwrap().push(("user".into(), text));

@@ -13,6 +13,7 @@ export struct Block {
     kind: int,
     text: string,
     lang: string,
+    filename: string,
 }
 
 export struct ChatMsg {
@@ -98,6 +99,16 @@ component ChevronIcon inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     commands: root.up ? "M6 15l6-6 6 6" : "M6 9l6 6 6-6";
+}
+
+component DownloadIcon inherits Path {
+    in property <color> icon-color: Theme.text-dim;
+    fill: transparent;
+    stroke: root.icon-color;
+    stroke-width: 2px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5 M12 15V3";
 }
 
 component XIcon inherits Path {
@@ -665,7 +676,9 @@ component PowerSelect inherits Rectangle {
 component CodeBlock inherits Rectangle {
     in property <string> code;
     in property <string> lang;
+    in property <string> filename;
     callback copy-request(string /* text */);
+    callback download-request(string /* filename */, string /* code */);
     property <bool> copied: false;
 
     border-radius: 8px;
@@ -684,13 +697,46 @@ component CodeBlock inherits Rectangle {
             spacing: 8px;
 
             Text {
-                text: root.lang == "" ? "код" : root.lang;
+                text: root.filename != "" ? root.filename : (root.lang == "" ? "код" : root.lang);
                 font-size: 10px;
                 vertical-alignment: center;
-                color: Theme.text-faint;
+                color: root.filename != "" ? Theme.copper-light : Theme.text-faint;
             }
 
             Rectangle { horizontal-stretch: 1; }
+
+            if root.filename != "": Rectangle {
+                height: 20px;
+                border-radius: 6px;
+                border-width: 1px;
+                border-color: Theme.stroke-soft;
+                background: dl-btn.has-hover ? #31200f : #241812;
+                animate background { duration: 100ms; }
+
+                dl-btn := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.download-request(root.filename, root.code); }
+                }
+
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 4px;
+
+                    DownloadIcon {
+                        width: 10px;
+                        height: 10px;
+                        icon-color: Theme.copper-light;
+                    }
+
+                    Text {
+                        text: "Скачать";
+                        font-size: 10px;
+                        vertical-alignment: center;
+                        color: Theme.copper-light;
+                    }
+                }
+            }
 
             Rectangle {
                 height: 20px;
@@ -806,6 +852,7 @@ component TypingBubble inherits Rectangle {
 component ChatBubble inherits Rectangle {
     in property <ChatMsg> msg;
     callback copy-request(string /* text */);
+    callback download-request(string /* filename */, string /* code */);
     property <bool> is-user: root.msg.role == "user";
 
     horizontal-stretch: 0;
@@ -848,7 +895,9 @@ component ChatBubble inherits Rectangle {
             if b.kind == 1: CodeBlock {
                 code: b.text;
                 lang: b.lang;
+                filename: b.filename;
                 copy-request(t) => { root.copy-request(t); }
+                download-request(f, c) => { root.download-request(f, c); }
             }
         }
     }
@@ -866,6 +915,7 @@ component WelcomeView inherits Rectangle {
     callback set-tab(int /* index */);
     callback select-model(string /* value */);
     callback send-message(string /* text */);
+    callback download-request(string /* filename */, string /* code */);
 
     out property <length> chat-view-height: flick.height;
     out property <length> chat-content-height: flick.content-height;
@@ -986,6 +1036,7 @@ component WelcomeView inherits Rectangle {
                                 copy-proxy.select-all();
                                 copy-proxy.copy();
                             }
+                            download-request(f, c) => { root.download-request(f, c); }
                         }
                     }
 
@@ -1465,6 +1516,7 @@ export component AppWindow inherits Window {
     callback refresh-models(string /* url */, string /* key */);
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
+    callback download-file(string /* filename */, string /* code */);
 
     out property <length> chat-view-height: wv.chat-view-height;
     out property <length> chat-content-height: wv.chat-content-height;
@@ -1593,6 +1645,7 @@ export component AppWindow inherits Window {
                 generating: root.generating;
                 select-model(value) => { root.selected-model = value; }
                 send-message(text) => { root.send-message(text); }
+                download-request(f, c) => { root.download-file(f, c); }
             }
 
             if root.settings-open: SettingsView {
