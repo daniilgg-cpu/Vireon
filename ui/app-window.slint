@@ -100,6 +100,16 @@ component ChevronIcon inherits Path {
     commands: root.up ? "M6 15l6-6 6 6" : "M6 9l6 6 6-6";
 }
 
+component XIcon inherits Path {
+    in property <color> icon-color: Theme.text-dim;
+    fill: transparent;
+    stroke: root.icon-color;
+    stroke-width: 2px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: "M18 6L6 18 M6 6l12 12";
+}
+
 // ---------- Логотип ----------
 
 component VMark inherits Rectangle {
@@ -798,6 +808,8 @@ component ChatBubble inherits Rectangle {
     callback copy-request(string /* text */);
     property <bool> is-user: root.msg.role == "user";
 
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
     border-radius: 12px;
     border-width: 1px;
     border-color: root.is-user ? #b06a3c : Theme.stroke-soft;
@@ -809,6 +821,7 @@ component ChatBubble inherits Rectangle {
     drop-shadow-offset-y: 2px;
 
     VerticalLayout {
+        alignment: start;
         padding: 10px;
         padding-left: 12px;
         padding-right: 12px;
@@ -964,6 +977,7 @@ component WelcomeView inherits Rectangle {
 
                     for m in root.chat-history: HorizontalLayout {
                         alignment: m.role == "user" ? end : start;
+                        vertical-stretch: 0;
                         ChatBubble {
                             msg: m;
                             max-width: parent.width * 0.78;
@@ -977,6 +991,7 @@ component WelcomeView inherits Rectangle {
 
                     if root.generating: HorizontalLayout {
                         alignment: start;
+                        vertical-stretch: 0;
                         TypingBubble { }
                     }
                 }
@@ -1090,6 +1105,8 @@ component SettingsView inherits Rectangle {
     in property <string> status;
     callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
     callback refresh-models(string /* url */, string /* key */);
+    callback set-model-power(int /* index */, string /* power */);
+    callback remove-model(int /* index */);
     callback close;
 
     property <bool> models-open: true;
@@ -1225,7 +1242,7 @@ component SettingsView inherits Rectangle {
                     }
 
                     // Список подключённых моделей
-                    for m in root.connected-models : Rectangle {
+                    for m[i] in root.connected-models : Rectangle {
                         height: 40px;
                         border-radius: 10px;
                         border-width: 1px;
@@ -1274,11 +1291,37 @@ component SettingsView inherits Rectangle {
 
                             Rectangle { horizontal-stretch: 1; }
 
-                            Text {
-                                text: "Мощность: " + m.power;
-                                font-size: 11px;
-                                vertical-alignment: center;
-                                color: Theme.copper-light;
+                            Rectangle {
+                                width: 118px;
+                                height: 30px;
+                                DropdownChip {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    label: m.power;
+                                    options: ["Большая", "Средняя", "Маленькая"];
+                                    option-picked(p) => { root.set-model-power(i, p); }
+                                }
+                            }
+
+                            Rectangle {
+                                width: 26px;
+                                height: 26px;
+                                border-radius: 7px;
+                                background: del-touch.has-hover ? #3a1d14 : transparent;
+                                animate background { duration: 120ms; }
+
+                                del-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.remove-model(i); }
+                                }
+
+                                XIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 12px;
+                                    height: 12px;
+                                    icon-color: del-touch.has-hover ? Theme.error : Theme.text-faint;
+                                }
                             }
                         }
                     }
@@ -1420,6 +1463,8 @@ export component AppWindow inherits Window {
     callback send-message(string /* text */);
     callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
     callback refresh-models(string /* url */, string /* key */);
+    callback set-model-power(int /* index */, string /* power */);
+    callback remove-model(int /* index */);
 
     out property <length> chat-view-height: wv.chat-view-height;
     out property <length> chat-content-height: wv.chat-content-height;
@@ -1558,6 +1603,8 @@ export component AppWindow inherits Window {
                 status: root.settings-status;
                 add-model(name, url, key, power) => { root.add-model(name, url, key, power); }
                 refresh-models(url, key) => { root.refresh-models(url, key); }
+                set-model-power(index, power) => { root.set-model-power(index, power); }
+                remove-model(index) => { root.remove-model(index); }
                 close => { root.settings-open = false; }
             }
         }

@@ -255,6 +255,52 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_selected_model(name.into());
     });
 
+    let models_power = models.clone();
+    ui.on_set_model_power(move |index, power| {
+        let model_rc = ModelRc::from(models_power.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        if index >= vec_model.row_count() {
+            return;
+        }
+        let mut row = vec_model.row_data(index).unwrap();
+        row.power = power;
+        vec_model.set_row_data(index, row);
+    });
+
+    let ui_weak = ui.as_weak();
+    let models_remove = models.clone();
+    ui.on_remove_model(move |index| {
+        let ui = ui_weak.upgrade().unwrap();
+        let model_rc = ModelRc::from(models_remove.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        if index >= vec_model.row_count() {
+            return;
+        }
+        let removed = vec_model.remove(index);
+        if ui.get_selected_model() == removed.name {
+            let next = vec_model
+                .iter()
+                .next()
+                .map(|m| m.name)
+                .unwrap_or_default();
+            ui.set_selected_model(next);
+        }
+    });
+
     let ui_weak = ui.as_weak();
     let models_refresh = models.clone();
     ui.on_refresh_models(move |url_in, key_in| {
