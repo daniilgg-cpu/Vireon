@@ -53,6 +53,27 @@ fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String,
         .timeout_read(Duration::from_secs(120))
         .timeout_write(Duration::from_secs(30))
         .build();
+    request_chat_with(&agent, cfg, messages)
+}
+
+fn test_model(cfg: &ModelCfg) -> Result<(), String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(10))
+        .build();
+    request_chat_with(
+        &agent,
+        cfg,
+        &[("user".to_string(), "ping".to_string())],
+    )
+    .map(|_| ())
+}
+
+fn request_chat_with(
+    agent: &ureq::Agent,
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+) -> Result<String, String> {
     let url = normalize_endpoint(&cfg.url);
     let mut req = agent.post(&url);
     if !cfg.key.is_empty() {
@@ -1852,20 +1873,62 @@ fn main() -> Result<(), slint::PlatformError> {
             return;
         }
         ui.set_settings_error("".into());
-        models_add.push(ModelInfo {
-            name: name.clone().into(),
-            power,
-            url: url.into(),
-            key: key.trim().to_string().into(),
-            manual: true,
-            prompt_set: false,
+        ui.set_settings_status(
+            trs("Проверка подключения модели...", "Checking model connection...").into(),
+        );
+        let key = key.trim().to_string();
+        let ui_weak2 = ui_weak.clone();
+        let settings_check = settings_add.clone();
+        let power = power.to_string();
+        thread::spawn(move || {
+            let cfg = ModelCfg {
+                name: name.clone(),
+                url: url.clone(),
+                key: key.clone(),
+            };
+            let result = test_model(&cfg);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak2.upgrade() {
+                    match result {
+                        Ok(_) => {
+                            let model_rc = ui.get_connected_models();
+                            if let Some(vec_model) =
+                                model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+                            {
+                                vec_model.push(ModelInfo {
+                                    name: name.clone().into(),
+                                    power: power.clone().into(),
+                                    url: url.clone().into(),
+                                    key: key.clone().into(),
+                                    manual: true,
+                                    prompt_set: false,
+                                });
+                                ui.set_selected_model(name.into());
+                                {
+                                    let mut st = settings_check.lock().unwrap();
+                                    sync_models_settings(vec_model, &mut st);
+                                    save_settings(&st);
+                                }
+                            }
+                            ui.set_settings_status(
+                                trs("Модель подключена", "Model connected").into(),
+                            );
+                        }
+                        Err(e) => {
+                            ui.set_settings_status("".into());
+                            ui.set_settings_error(
+                                trf(
+                                    "Модель не добавлена, ошибка: {}",
+                                    "Model not added, error: {}",
+                                    &[&e],
+                                )
+                                .into(),
+                            );
+                        }
+                    }
+                }
+            });
         });
-        ui.set_selected_model(name.into());
-        {
-            let mut st = settings_add.lock().unwrap();
-            sync_models_settings(&models_add, &mut st);
-            save_settings(&st);
-        }
     });
 
     let models_power = models.clone();
@@ -1968,16 +2031,43 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         ui.set_settings_error("".into());
         ui.set_settings_status(trs("Загрузка списка моделей...", "Loading model list...").into());
+        let manual_names: Vec<String> = models_refresh
+            .iter()
+            .filter(|m| m.manual)
+            .map(|m| m.name.to_string())
+            .collect();
         let ui_weak2 = ui_weak.clone();
         let url_c = url.clone();
         let key_c = key.clone();
         let settings_models = settings_refresh.clone();
         thread::spawn(move || {
-            let result = fetch_models(&url, &key);
+            let result = fetch_models(&url, &key).map(|list: Vec<String>| {
+                let mut ok = Vec::new();
+                let mut failed: Vec<String> = Vec::new();
+                let mut last_err = String::new();
+                for id in list {
+                    if manual_names.iter().any(|n| n == &id) {
+                        continue;
+                    }
+                    let cfg = ModelCfg {
+                        name: id.clone(),
+                        url: url.clone(),
+                        key: key.clone(),
+                    };
+                    match test_model(&cfg) {
+                        Ok(_) => ok.push(id),
+                        Err(e) => {
+                            failed.push(id);
+                            last_err = e;
+                        }
+                    }
+                }
+                (ok, failed, last_err)
+            });
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak2.upgrade() {
                     match result {
-                        Ok(list) => {
+                        Ok((list, failed, last_err)) => {
                             let model_rc = ui.get_connected_models();
                             let Some(vec_model) =
                                 model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
@@ -2013,14 +2103,37 @@ fn main() -> Result<(), slint::PlatformError> {
                                 sync_models_settings(&vec_model, &mut st);
                                 save_settings(&st);
                             }
-                            ui.set_settings_status(
-                                trf(
-                                    "Найдено моделей: {} (всего: {})",
-                                    "Found {} models (total: {})",
-                                    &[&added.to_string(), &vec_model.row_count().to_string()],
-                                )
-                                .into(),
-                            );
+                            if list.is_empty() {
+                                ui.set_settings_status("".into());
+                                let names = failed.join(", ");
+                                ui.set_settings_error(
+                                    trf(
+                                        "Модели не добавлены, проверка не пройдена ({}): {}",
+                                        "No models added, access check failed ({}): {}",
+                                        &[&names.as_str(), &last_err],
+                                    )
+                                    .into(),
+                                );
+                            } else if failed.is_empty() {
+                                ui.set_settings_status(
+                                    trf(
+                                        "Найдено моделей: {} (всего: {})",
+                                        "Found {} models (total: {})",
+                                        &[&added.to_string(), &vec_model.row_count().to_string()],
+                                    )
+                                    .into(),
+                                );
+                            } else {
+                                let names = failed.join(", ");
+                                ui.set_settings_status(
+                                    trf(
+                                        "Добавлено моделей: {} (всего: {}); не прошли проверку: {} — {}",
+                                        "Added {} models (total: {}); failed access check: {} — {}",
+                                        &[&added.to_string(), &vec_model.row_count().to_string(), &names.as_str(), &last_err],
+                                    )
+                                    .into(),
+                                );
+                            }
                             if ui.get_selected_model().is_empty() {
                                 if let Some(first) = vec_model.iter().next() {
                                     ui.set_selected_model(first.name.clone());

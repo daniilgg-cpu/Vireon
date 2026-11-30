@@ -29,8 +29,10 @@ Vireon/
 | 12–16 | `struct ModelCfg` | Конфиг модели для запроса: name, url, key |
 | 18–31 | `normalize_endpoint` | Приводит любой адрес к `…/v1/chat/completions` (понимает `https://api.groq.com/openai/v1`, `…/v1`, `…/chat/completions`) |
 | 33–49 | `normalize_models_endpoint` | Приводит адрес к `…/v1/models` |
-| 51–85 | `request_chat` | POST на `/v1/chat/completions` через `ureq`, Bearer-ключ, парсинг `choices[0].message.content` (OpenAI-совместимый формат) |
-| 87–146 | `fetch_models` | GET `…/v1/models`, парсинг `data[].id` — автозагрузка списка моделей провайдера |
+| 51–57 | `request_chat` | POST на `/v1/chat/completions` (OpenAI-совместимый формат) — создаёт agent с таймаутами 120/30 c и вызывает `request_chat_with` |
+| 59–70 | `test_model` | Тестовый запрос доступа к модели: минимальный chat-запрос (`user: ping`) через `request_chat_with` с таймаутами 30/10 c; `Ok(())` — модель отвечает, `Err` — любая ошибка API/сети |
+| 72–106 | `request_chat_with` | Ядро запроса: POST на `/v1/chat/completions` через `ureq`, Bearer-ключ, парсинг `choices[0].message.content` |
+| 108–167 | `fetch_models` | GET `…/v1/models`, парсинг `data[].id` — автозагрузка списка моделей провайдера |
 | 148–201 | `inline_clean`, `flush_para`, `push_text_blocks` | Разбор Markdown-текста на блоки: параграфы (kind 0), заголовки `#` (kind 2), inline-элементы (kind 3) |
 | 203–230 | `looks_like_filename` | Белый список ~60 расширений (py, rs, html, toml…); решает, является ли токен именем файла |
 | 232–258 | `fence_parts` | Разбор info-строки fence: ```` ```python main.py ```` и ```` ```python:main.py ```` → (язык, имя файла) |
@@ -85,11 +87,11 @@ Vireon/
 |---|---|
 | `on_new_chat` | Новый пустой чат: push в sessions, активным делает последний, сброс generating/status/scroll, обновление UI и списка, сохранение на диск |
 | `on_select_chat(index)` | Переключение на чат с проверкой границ; та же последовательность, что у new_chat |
-| `on_add_model(name, url, key, power)` | Ручное добавление модели: валидация (имя+адрес, дубликаты), push в `VecModel<ModelInfo>`, выбор её в дропдауне; сохранение списка в settings.json (`sync_models_settings`) |
+| `on_add_model(name, url, key, power)` | Ручное добавление модели: валидация (имя+адрес, дубликаты), затем в отдельном потоке тестовый запрос доступа (`test_model`); при ответе — push в `VecModel<ModelInfo>` (через `invoke_from_event_loop`), выбор в дропдауне, сохранение в settings.json, статус «Модель подключена»; при любой ошибке — модель НЕ добавляется, текст ошибки в `settings_error` |
 | `on_set_model_power(index, power)` | Смена мощности подключённой модели (`downcast_ref::<VecModel<ModelInfo>>`); сохранение в settings.json |
 | `on_remove_model(index)` | Удаление модели; если удалили выбранную — сброс выбора; сохранение в settings.json |
 | `on_download_file(filename, code)` | Скачивание файла из код-блока: `ask_save_path` → `std::fs::write` (содержимое без изменений); статус «Файл сохранён: …» |
-| `on_refresh_models(url, key)` | Автозагрузка моделей провайдера (`fetch_models`), в отдельном потоке, мерж с ручными (без дубликатов), бейдж «авто»; сохранение списка в settings.json |
+| `on_refresh_models(url, key)` | Автозагрузка моделей провайдера (`fetch_models`), затем каждая найденная модель проверяется тестовым запросом (`test_model`) в том же потоке (ручные пропускаются); добавляются только ответившие; статус: «Найдено моделей: N (всего: M)» или «Добавлено моделей: N; не прошли проверку: … — ошибка»; если не ответила ни одна — ошибка в `settings_error`, список не меняется; сохранение в settings.json |
 | `on_send_message(text)` | Отправка: заголовок чата из первого сообщения, push user-сообщения в sessions + UI, snapshot истории; суффикс `AGENT_CHAT_SUFFIX` у последнего user-сообщения — только если `looks_like_code_task` (в sessions хранится оригинал), запрос в фоне (`thread::spawn` + `invoke_from_event_loop`); ответ пишется в чат `send_idx`, а в UI — только если пользователь не переключил чат; если запрос — задача на код (`looks_like_code_task`), в ответе есть код-блоки и агент свободен (`AGENT_BUSY.swap`) — строке ответа задаётся статус «Выполняю…» и запускается `agent_task_new` в фоне |
 | `on_agent_stop()` | Остановка агента (кнопка «■ Остановить» в панели под ответом): cancel-флаг + kill активного child-процесса из слота |
 | `on_theme_changed(dark)` | Смена темы: `apply_theme` + сохранение в settings.json |
