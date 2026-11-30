@@ -1,6 +1,8 @@
 slint::include_modules!();
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use std::path::PathBuf;
+use std::process::Command;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -153,6 +155,7 @@ fn flush_para(para: &mut Vec<String>, out: &mut Vec<Block>) {
             kind: 0,
             text: para.join("\n").into(),
             lang: "".into(),
+            filename: "".into(),
         });
         para.clear();
     }
@@ -174,6 +177,7 @@ fn push_text_blocks(s: &str, out: &mut Vec<Block>) {
                 kind: 2,
                 text: inline_clean(after.trim()).into(),
                 lang: "".into(),
+                filename: "".into(),
             });
             continue;
         }
@@ -196,23 +200,341 @@ fn push_text_blocks(s: &str, out: &mut Vec<Block>) {
     flush_para(&mut para, out);
 }
 
+fn looks_like_filename(token: &str) -> bool {
+    let t = token.trim_matches('"').trim_matches('\'');
+    if t.is_empty() || t.len() > 100 {
+        return false;
+    }
+    if t.contains('/') || t.contains('\\') || t.contains('<') {
+        return false;
+    }
+    let Some(dot) = t.rfind('.') else {
+        return false;
+    };
+    let (stem, ext) = t.split_at(dot);
+    let ext = &ext[1..];
+    !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 10
+        && stem.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        && [
+            "py", "rs", "js", "ts", "jsx", "tsx", "html", "htm", "css", "scss", "json", "toml",
+            "yaml", "yml", "xml", "md", "txt", "sh", "bash", "zsh", "c", "h", "cpp", "hpp",
+            "cc", "cxx", "java", "kt", "kts", "go", "rb", "php", "sql", "ini", "cfg", "conf",
+            "env", "csv", "svg", "vue", "svelte", "gradle", "properties", "bat", "cmd", "ps1",
+            "pl", "lua", "r", "swift", "dart", "ex", "exs", "hs", "clj", "scala", "groovy",
+            "cmake", "mk", "lock", "proto", "asm", "v", "sv", "f90", "pas", "cs", "fs",
+        ]
+        .contains(&ext.to_ascii_lowercase().as_str())
+}
+
+fn fence_parts(info: &str) -> (String, Option<String>) {
+    let mut tokens = info.split_whitespace();
+    let first = tokens.next().unwrap_or("").to_string();
+    let mut lang = first.clone();
+    let mut filename = None;
+    if let Some((l, f)) = first.split_once(':') {
+        if !l.is_empty()
+            && l.chars().all(|c| c.is_ascii_alphanumeric())
+            && looks_like_filename(f.trim_matches('"').trim_matches('\''))
+        {
+            lang = l.to_string();
+            filename = Some(f.trim_matches('"').trim_matches('\'').to_string());
+            return (lang, filename);
+        }
+    }
+    for t in tokens {
+        if looks_like_filename(t) {
+            filename = Some(t.trim_matches('"').trim_matches('\'').to_string());
+            break;
+        }
+    }
+    if filename.is_none() && looks_like_filename(&first) {
+        filename = Some(first.clone());
+        lang = String::new();
+    }
+    (lang, filename)
+}
+
+fn comment_filename(code: &str) -> Option<String> {
+    let first = code.lines().next()?.trim();
+    let stripped = if let Some(s) = first.strip_prefix("<!--").and_then(|s| s.strip_suffix("-->")) {
+        s
+    } else if let Some(s) = first.strip_prefix("/*").and_then(|s| s.strip_suffix("*/")) {
+        s
+    } else if let Some(s) = first.strip_prefix("//") {
+        s
+    } else if let Some(s) = first.strip_prefix('#') {
+        s
+    } else {
+        return None;
+    };
+    let token = stripped.trim().split_whitespace().next()?;
+    if looks_like_filename(token) {
+        Some(token.trim_matches('"').trim_matches('\'').to_string())
+    } else {
+        None
+    }
+}
+
 fn parse_markdown(src: &str) -> ModelRc<Block> {
     let mut out: Vec<Block> = Vec::new();
+    let mut trailing: Option<String> = None;
     for (i, seg) in src.split("```").enumerate() {
         if i % 2 == 1 {
             let mut lines = seg.splitn(2, '\n');
-            let lang = lines.next().unwrap_or("").trim().to_string();
+            let info = lines.next().unwrap_or("").trim().to_string();
             let code = lines.next().unwrap_or("").trim_end().to_string();
+            let (mut lang, mut filename) = fence_parts(&info);
+            if filename.is_none() {
+                filename = comment_filename(&code);
+            }
+            if filename.is_none() {
+                filename = trailing.take();
+            } else {
+                trailing = None;
+            }
+            if filename.is_some() && lang.is_empty() {
+                lang = "код".into();
+            }
             out.push(Block {
                 kind: 1,
                 text: code.into(),
                 lang: lang.into(),
+                filename: filename.unwrap_or_default().into(),
             });
         } else {
+            trailing = if seg.trim().is_empty() {
+                trailing
+            } else {
+                trailing_filename(seg)
+            };
             push_text_blocks(seg, &mut out);
         }
     }
     ModelRc::from(Rc::new(VecModel::from(out)))
+}
+
+fn trailing_filename(text: &str) -> Option<String> {
+    let last = text.lines().rev().find(|l| !l.trim().is_empty())?.trim();
+    let t = last
+        .trim_end_matches(':')
+        .trim()
+        .trim_start_matches('*')
+        .trim_end_matches('*')
+        .trim_matches('`')
+        .trim()
+        .to_string();
+    if t.split_whitespace().count() == 1 && looks_like_filename(&t) {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+        .collect();
+    cleaned.trim_matches('.').to_string()
+}
+
+fn downloads_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        for name in ["Downloads", "Загрузки"] {
+            let dir = home.join(name);
+            if dir.is_dir() {
+                return dir;
+            }
+        }
+        let dir = home.join("Downloads");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+        return home;
+    }
+    PathBuf::from(".")
+}
+
+fn ask_save_path(fname: &str) -> Option<PathBuf> {
+    let suggested = downloads_dir().join(fname);
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--save",
+            "--confirm-overwrite",
+            format!("--filename={}", suggested.display()).as_str(),
+            "--title=Сохранить файл",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+            return None;
+        }
+    }
+    if let Ok(out) = Command::new("kdialog")
+        .args([
+            "--getsavefilename",
+            suggested.display().to_string().as_str(),
+            "*",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+            return None;
+        }
+    }
+    let mut target = downloads_dir().join(fname);
+    let stem = target
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let ext = target
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let mut n = 1;
+    while target.exists() {
+        target = if ext.is_empty() {
+            downloads_dir().join(format!("{stem} ({n})"))
+        } else {
+            downloads_dir().join(format!("{stem} ({n}).{ext}"))
+        };
+        n += 1;
+    }
+    Some(target)
+}
+
+#[derive(Clone)]
+struct ChatSession {
+    title: String,
+    messages: Vec<(String, String)>,
+}
+
+fn sessions_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".local/share/vireon");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("sessions.json"))
+}
+
+fn save_sessions(sessions: &[ChatSession], active: usize) {
+    let Some(path) = sessions_file() else {
+        return;
+    };
+    let chats: Vec<serde_json::Value> = sessions
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "title": s.title,
+                "messages": s
+                    .messages
+                    .iter()
+                    .map(|(r, m)| serde_json::json!([r, m]))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({ "active": active, "chats": chats });
+    let _ = std::fs::write(&path, doc.to_string());
+}
+
+fn load_sessions() -> (Vec<ChatSession>, usize) {
+    let empty: Vec<serde_json::Value> = Vec::new();
+    let Some(path) = sessions_file() else {
+        return (Vec::new(), 0);
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return (Vec::new(), 0);
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (Vec::new(), 0);
+    };
+    let mut out = Vec::new();
+    for chat in doc.get("chats").and_then(|c| c.as_array()).unwrap_or(&empty) {
+        let title = chat
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut messages = Vec::new();
+        for msg in chat
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .unwrap_or(&empty)
+        {
+            let Some(pair) = msg.as_array() else {
+                continue;
+            };
+            if pair.len() != 2 {
+                continue;
+            }
+            messages.push((
+                pair[0].as_str().unwrap_or("user").to_string(),
+                pair[1].as_str().unwrap_or("").to_string(),
+            ));
+        }
+        out.push(ChatSession { title, messages });
+    }
+    let active = doc.get("active").and_then(|a| a.as_u64()).unwrap_or(0) as usize;
+    (out, active)
+}
+
+fn chat_title_from(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = joined.chars().collect();
+    if chars.len() > 40 {
+        format!("{}…", chars[..40].iter().collect::<String>())
+    } else {
+        joined
+    }
+}
+
+fn load_chat_into_ui(ui: &AppWindow, s: &ChatSession) {
+    let msgs: Vec<ChatMsg> = s
+        .messages
+        .iter()
+        .map(|(role, content)| ChatMsg {
+            role: role.clone().into(),
+            blocks: if role == "user" {
+                ModelRc::from(Rc::new(VecModel::from(vec![Block {
+                    kind: 0,
+                    text: content.clone().into(),
+                    lang: "".into(),
+                    filename: "".into(),
+                }])))
+            } else {
+                parse_markdown(content)
+            },
+        })
+        .collect();
+    let model = ui.get_chat_history();
+    if let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() {
+        vm.set_vec(msgs);
+    }
+}
+
+fn refresh_chat_list(ui: &AppWindow, sessions: &[ChatSession], active: usize) {
+    let rows: Vec<ChatSessionInfo> = sessions
+        .iter()
+        .map(|s| ChatSessionInfo {
+            title: s.title.clone().into(),
+        })
+        .collect();
+    ui.set_chat_list(ModelRc::from(Rc::new(VecModel::from(rows))));
+    ui.set_active_chat(active as i32);
 }
 
 fn scroll_chat_to_bottom(ui: &AppWindow) {
@@ -228,7 +550,66 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_connected_models(ModelRc::from(models.clone()));
     let chat = Rc::new(VecModel::<ChatMsg>::default());
     ui.set_chat_history(ModelRc::from(chat.clone()));
-    let history: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let (loaded_sessions, loaded_active) = load_sessions();
+    let sessions = Arc::new(Mutex::new(if loaded_sessions.is_empty() {
+        vec![ChatSession {
+            title: String::new(),
+            messages: Vec::new(),
+        }]
+    } else {
+        loaded_sessions
+    }));
+    let active = Rc::new(std::cell::Cell::new(
+        loaded_active.min(sessions.lock().unwrap().len() - 1),
+    ));
+    {
+        let cur = sessions.lock().unwrap()[active.get()].clone();
+        load_chat_into_ui(&ui, &cur);
+        refresh_chat_list(&ui, &sessions.lock().unwrap(), active.get());
+    }
+
+    let ui_weak = ui.as_weak();
+    let sessions_new = sessions.clone();
+    let active_new = active.clone();
+    ui.on_new_chat(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        sessions_new.lock().unwrap().push(ChatSession {
+            title: String::new(),
+            messages: Vec::new(),
+        });
+        let idx = sessions_new.lock().unwrap().len() - 1;
+        active_new.set(idx);
+        ui.set_generating(false);
+        ui.set_status("".into());
+        ui.set_chat_content_y(0.0);
+        let cur = sessions_new.lock().unwrap()[idx].clone();
+        load_chat_into_ui(&ui, &cur);
+        refresh_chat_list(&ui, &sessions_new.lock().unwrap(), idx);
+        save_sessions(&sessions_new.lock().unwrap(), idx);
+    });
+
+    let ui_weak = ui.as_weak();
+    let sessions_sel = sessions.clone();
+    let active_sel = active.clone();
+    ui.on_select_chat(move |index| {
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        if index >= sessions_sel.lock().unwrap().len() {
+            return;
+        }
+        let ui = ui_weak.upgrade().unwrap();
+        active_sel.set(index);
+        ui.set_generating(false);
+        ui.set_status("".into());
+        ui.set_chat_content_y(0.0);
+        let cur = sessions_sel.lock().unwrap()[index].clone();
+        load_chat_into_ui(&ui, &cur);
+        refresh_chat_list(&ui, &sessions_sel.lock().unwrap(), index);
+        save_sessions(&sessions_sel.lock().unwrap(), index);
+    });
 
     let ui_weak = ui.as_weak();
     let models_add = models.clone();
@@ -253,6 +634,69 @@ fn main() -> Result<(), slint::PlatformError> {
             manual: true,
         });
         ui.set_selected_model(name.into());
+    });
+
+    let models_power = models.clone();
+    ui.on_set_model_power(move |index, power| {
+        let model_rc = ModelRc::from(models_power.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        if index >= vec_model.row_count() {
+            return;
+        }
+        let mut row = vec_model.row_data(index).unwrap();
+        row.power = power;
+        vec_model.set_row_data(index, row);
+    });
+
+    let ui_weak = ui.as_weak();
+    let models_remove = models.clone();
+    ui.on_remove_model(move |index| {
+        let ui = ui_weak.upgrade().unwrap();
+        let model_rc = ModelRc::from(models_remove.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        if index >= vec_model.row_count() {
+            return;
+        }
+        let removed = vec_model.remove(index);
+        if ui.get_selected_model() == removed.name {
+            let next = vec_model
+                .iter()
+                .next()
+                .map(|m| m.name)
+                .unwrap_or_default();
+            ui.set_selected_model(next);
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_download_file(move |filename, code| {
+        let ui = ui_weak.upgrade().unwrap();
+        let fname = sanitize_filename(&filename);
+        if fname.is_empty() {
+            ui.set_status("Не удалось определить имя файла".into());
+            return;
+        }
+        match ask_save_path(&fname) {
+            Some(path) => match std::fs::write(&path, code.as_str()) {
+                Ok(_) => ui.set_status(format!("Файл сохранён: {}", path.display()).into()),
+                Err(e) => ui.set_status(format!("Ошибка сохранения: {e}").into()),
+            },
+            None => ui.set_status("Сохранение отменено".into()),
+        }
     });
 
     let ui_weak = ui.as_weak();
@@ -334,7 +778,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_weak = ui.as_weak();
     let models_send = models.clone();
     let chat_send = chat.clone();
-    let history_send = history.clone();
+    let sessions_send = sessions.clone();
+    let active_send = active.clone();
     ui.on_send_message(move |text| {
         let ui = ui_weak.upgrade().unwrap();
         let text = text.trim().to_string();
@@ -354,18 +799,31 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_status("Модель не подключена — добавьте её в настройках".into());
             return;
         };
+        let send_idx = active_send.get();
+        if send_idx >= sessions_send.lock().unwrap().len() {
+            return;
+        }
+        {
+            let mut store = sessions_send.lock().unwrap();
+            if store[send_idx].title.is_empty() {
+                store[send_idx].title = chat_title_from(&text);
+            }
+            store[send_idx].messages.push(("user".into(), text.clone()));
+        }
         chat_send.push(ChatMsg {
             role: "user".into(),
             blocks: ModelRc::from(Rc::new(VecModel::from(vec![Block {
                 kind: 0,
                 text: text.clone().into(),
                 lang: "".into(),
+                filename: "".into(),
             }]))),
         });
-        history_send.lock().unwrap().push(("user".into(), text));
+        refresh_chat_list(&ui, &sessions_send.lock().unwrap(), send_idx);
+        save_sessions(&sessions_send.lock().unwrap(), send_idx);
         ui.set_generating(true);
         ui.set_status(format!("Отправка запроса к {}...", cfg.name).into());
-        let snapshot = history_send.lock().unwrap().clone();
+        let snapshot = sessions_send.lock().unwrap()[send_idx].messages.clone();
         let ui_weak2 = ui_weak.clone();
         {
             let ui_weak_s = ui_weak.clone();
@@ -375,7 +833,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             });
         }
-        let history_c = history_send.clone();
+        let sessions_answer = sessions_send.clone();
         thread::spawn(move || {
             let result = request_chat(&cfg, &snapshot);
             let _ = slint::invoke_from_event_loop(move || {
@@ -383,14 +841,23 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.set_generating(false);
                     match result {
                         Ok(answer) => {
-                            history_c
-                                .lock()
-                                .unwrap()
-                                .push(("assistant".into(), answer.clone()));
-                            let _ = ui.get_chat_history().push_row(ChatMsg {
-                                role: "assistant".into(),
-                                blocks: parse_markdown(&answer),
-                            });
+                            {
+                                let mut store = sessions_answer.lock().unwrap();
+                                if send_idx < store.len() {
+                                    store[send_idx]
+                                        .messages
+                                        .push(("assistant".into(), answer.clone()));
+                                }
+                            }
+                            let active_now = ui.get_active_chat() as usize;
+                            if active_now == send_idx {
+                                let _ = ui.get_chat_history().push_row(ChatMsg {
+                                    role: "assistant".into(),
+                                    blocks: parse_markdown(&answer),
+                                });
+                            }
+                            refresh_chat_list(&ui, &sessions_answer.lock().unwrap(), active_now);
+                            save_sessions(&sessions_answer.lock().unwrap(), active_now);
                             ui.set_status("".into());
                         }
                         Err(e) => {
