@@ -243,6 +243,16 @@ component ChevronIcon inherits Path {
     commands: root.up ? "M6 15l6-6 6 6" : "M6 9l6 6 6-6";
 }
 
+component TrashIcon inherits Path {
+    in property <color> icon-color: Theme.text-dim;
+    fill: transparent;
+    stroke: root.icon-color;
+    stroke-width: 2px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: "M3 6h18 M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6 M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2 M10 11v6 M14 11v6";
+}
+
 component DownloadIcon inherits Path {
     in property <color> icon-color: Theme.text-dim;
     fill: transparent;
@@ -1213,6 +1223,9 @@ component WelcomeView inherits Rectangle {
     callback send-message(string /* text */);
     callback download-request(string /* filename */, string /* code */);
     callback agent-stop;
+    in-out property <string> attached-file;
+    callback attach-file;
+    callback attach-clear;
 
     out property <length> chat-view-height: flick.height;
     out property <length> chat-content-height: flick.content-height;
@@ -1362,6 +1375,53 @@ component WelcomeView inherits Rectangle {
             drop-shadow-color: rgba(200, 126, 79, 0.10);
             drop-shadow-offset-y: 3px;
 
+            if root.attached-file != "": Rectangle {
+                x: 8px;
+                y: -32px;
+                height: 26px;
+                width: min(parent.width - 16px, att-chip-name.preferred-width + 44px);
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Theme.copper-deep;
+                background: Theme.chip-bg;
+
+                HorizontalLayout {
+                    padding-left: 9px;
+                    padding-right: 4px;
+                    spacing: 5px;
+
+                    att-chip-name := Text {
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        text: root.attached-file;
+                        font-size: 11px;
+                        overflow: elide;
+                        color: Theme.copper-light;
+                    }
+
+                    Rectangle {
+                        width: 18px;
+                        border-radius: 5px;
+                        background: att-clear-touch.has-hover ? Theme.del-hover-bg : transparent;
+
+                        att-clear-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.attach-clear(); }
+                        }
+
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                            text: "×";
+                            font-size: 13px;
+                            color: att-clear-touch.has-hover ? Theme.error : Theme.text-dim;
+                        }
+                    }
+                }
+            }
+
             HorizontalLayout {
                 padding-left: 8px;
                 padding-right: 8px;
@@ -1371,7 +1431,7 @@ component WelcomeView inherits Rectangle {
                     icon-type: 0;
                     size: 32px;
                     y: (parent.height - self.height) / 2;
-                    clicked => { }
+                    clicked => { root.attach-file(); }
                 }
 
                 // Текстовое поле
@@ -2451,8 +2511,12 @@ export component AppWindow inherits Window {
     in-out property <string> prompt-model-name: "";
     in-out property <string> prompt-model-text: "";
     in-out property <bool> prompt-model-on: false;
+    in-out property <string> attached-file: "";
 
     callback send-message(string /* text */);
+    callback attach-file;
+    callback attach-clear;
+    callback delete-chat(int /* index */);
     callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
     callback refresh-models(string /* url */, string /* key */);
     callback set-model-power(int /* index */, string /* power */);
@@ -2624,13 +2688,37 @@ export component AppWindow inherits Window {
 
                                 Text {
                                     x: 10px;
-                                    width: parent.width - 16px;
+                                    width: parent.width - 36px;
                                     height: parent.height;
                                     vertical-alignment: center;
                                     text: c.title == "" ? L10n.tr("Новый чат") : c.title;
                                     font-size: 11.5px;
                                     overflow: elide;
                                     color: root.active-chat == i ? Theme.text : Theme.text-dim;
+                                }
+
+                                chat-del := Rectangle {
+                                    x: parent.width - 26px;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 20px;
+                                    height: 20px;
+                                    border-radius: 6px;
+                                    opacity: chat-del-touch.has-hover ? 1 : 0;
+                                    background: chat-del-touch.has-hover ? Theme.del-hover-bg : transparent;
+                                    animate opacity { duration: 120ms; }
+
+                                    chat-del-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.delete-chat(i); }
+                                    }
+
+                                    TrashIcon {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        width: 12px;
+                                        height: 12px;
+                                        icon-color: chat-del-touch.has-hover ? Theme.error : Theme.text-faint;
+                                    }
                                 }
                             }
                         }
@@ -2802,6 +2890,9 @@ export component AppWindow inherits Window {
                 select-model(value) => { root.selected-model = value; }
                 send-message(text) => { root.send-message(text); }
                 download-request(f, c) => { root.download-file(f, c); }
+                attached-file <=> root.attached-file;
+                attach-file => { root.attach-file(); }
+                attach-clear => { root.attach-clear(); }
             }
 
             if root.settings-open: SettingsView {

@@ -466,6 +466,54 @@ fn ask_save_path(fname: &str) -> Option<PathBuf> {
     Some(target)
 }
 
+fn ask_open_path() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("zenity")
+        .args(["--file-selection", "--title=Прикрепить файл"])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+            return None;
+        }
+    }
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getopenfilename", ".", "*"])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    None
+}
+
+const ATTACH_MAX_CHARS: usize = 6000;
+
+fn attachment_block(path: &str) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let mut content = String::from_utf8_lossy(&bytes).to_string();
+    if content.chars().count() > ATTACH_MAX_CHARS {
+        content = content.chars().take(ATTACH_MAX_CHARS).collect();
+        content.push_str(&trs("\n… (файл обрезан)", "\n… (file truncated)"));
+    }
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string());
+    Some(format!(
+        "\n\n[{}: {}]\n```\n{}\n```\n",
+        trs("Вложение", "Attachment"),
+        name,
+        content
+    ))
+}
+
 #[derive(Clone)]
 struct ChatSession {
     title: String,
@@ -1837,6 +1885,63 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let ui_weak = ui.as_weak();
+    let sessions_del = sessions.clone();
+    let active_del = active.clone();
+    ui.on_delete_chat(move |index| {
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        let new_active;
+        {
+            let mut store = sessions_del.lock().unwrap();
+            if index >= store.len() {
+                return;
+            }
+            store.remove(index);
+            if store.is_empty() {
+                store.push(ChatSession {
+                    title: String::new(),
+                    messages: Vec::new(),
+                });
+            }
+            let len = store.len();
+            let old = active_del.get().min(len - 1);
+            new_active = if index == old {
+                old.min(len - 1)
+            } else if index < old {
+                old - 1
+            } else {
+                old
+            };
+        }
+        active_del.set(new_active);
+        let ui = ui_weak.upgrade().unwrap();
+        ui.set_generating(false);
+        ui.set_status("".into());
+        ui.set_chat_content_y(0.0);
+        let cur = sessions_del.lock().unwrap()[new_active].clone();
+        load_chat_into_ui(&ui, &cur);
+        refresh_chat_list(&ui, &sessions_del.lock().unwrap(), new_active);
+        save_sessions(&sessions_del.lock().unwrap(), new_active);
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_attach_file(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        match ask_open_path() {
+            Some(path) => ui.set_attached_file(path.display().to_string().into()),
+            None => {}
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_attach_clear(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        ui.set_attached_file("".into());
+    });
+
+    let ui_weak = ui.as_weak();
     let models_add = models.clone();
     let settings_add = app_settings.clone();
     ui.on_add_model(move |name, url, key, power| {
@@ -2051,6 +2156,21 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_send_message(move |text| {
         let ui = ui_weak.upgrade().unwrap();
         let text = text.trim().to_string();
+        let attach = ui.get_attached_file().to_string();
+        let text = if attach.is_empty() {
+            text
+        } else {
+            match attachment_block(&attach) {
+                Some(block) => {
+                    ui.set_attached_file("".into());
+                    format!("{text}{block}")
+                }
+                None => {
+                    ui.set_status(trf("Не удалось прочитать файл: {}", "Failed to read file: {}", &[&attach]).into());
+                    return;
+                }
+            }
+        };
         if text.is_empty() {
             return;
         }
