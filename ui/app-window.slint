@@ -21,6 +21,10 @@ export struct ChatMsg {
     blocks: [Block],
 }
 
+export struct ChatSessionInfo {
+    title: string,
+}
+
 export global Theme {
     out property <color> bg: #150d07;
     out property <color> surface: #1d120a;
@@ -140,6 +144,7 @@ component TabButton inherits Rectangle {
     in property <string> label;
     in property <bool> active;
     in property <int> icon-type;
+    in property <bool> disabled: false;
     callback clicked;
     horizontal-stretch: 0;
     vertical-stretch: 0;
@@ -180,13 +185,28 @@ component TabButton inherits Rectangle {
             font-weight: 600;
             overflow: elide;
             vertical-alignment: center;
-            color: root.active ? #ffe9d2 : Theme.text-dim;
+            color: root.disabled ? Theme.text-faint : (root.active ? #ffe9d2 : Theme.text-dim);
             animate color { duration: 140ms; }
+        }
+
+        if root.disabled: Rectangle {
+            height: 14px;
+            border-radius: 5px;
+            background: #352213;
+            Text {
+                x: 4px;
+                text: "Скоро";
+                font-size: 8px;
+                font-weight: 600;
+                vertical-alignment: center;
+                color: Theme.text-faint;
+            }
         }
     }
 
     TouchArea {
-        mouse-cursor: pointer;
+        enabled: !root.disabled;
+        mouse-cursor: root.disabled ? default : pointer;
         clicked => { root.clicked(); }
     }
 }
@@ -1510,6 +1530,8 @@ export component AppWindow inherits Window {
     in-out property <bool> settings-open: false;
     in-out property <[ChatMsg]> chat-history;
     in-out property <bool> generating: false;
+    in-out property <[ChatSessionInfo]> chat-list;
+    in-out property <int> active-chat: 0;
 
     callback send-message(string /* text */);
     callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
@@ -1517,13 +1539,15 @@ export component AppWindow inherits Window {
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
     callback download-file(string /* filename */, string /* code */);
+    callback new-chat;
+    callback select-chat(int /* index */);
 
     out property <length> chat-view-height: wv.chat-view-height;
     out property <length> chat-content-height: wv.chat-content-height;
     in-out property <length> chat-content-y <=> wv.chat-content-y;
 
     public function set-tab(index: int) {
-        root.current-tab = index;
+        root.current-tab = index == 1 ? root.current-tab : index;
     }
 
     HorizontalLayout {
@@ -1583,12 +1607,104 @@ export component AppWindow inherits Window {
                             label: "Многопоточность";
                             icon-type: 1;
                             active: root.current-tab == 1;
+                            disabled: true;
                             clicked => { root.set-tab(1); }
                         }
                     }
                 }
 
-                Rectangle { vertical-stretch: 1; }
+                Rectangle { height: 12px; }
+
+                // Новый чат
+                Rectangle {
+                    height: 32px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: new-chat-area.has-hover ? Theme.copper : #2c1d10;
+                    background: new-chat-area.has-hover ? #241710 : #1a1009;
+                    animate background { duration: 140ms; }
+                    animate border-color { duration: 140ms; }
+
+                    new-chat-area := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.new-chat(); }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 7px;
+                        alignment: start;
+
+                        Text {
+                            width: 14px;
+                            text: "+";
+                            font-size: 14px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                            color: new-chat-area.has-hover ? Theme.copper-light : Theme.text-dim;
+                            animate color { duration: 140ms; }
+                        }
+
+                        Text {
+                            text: "Новый чат";
+                            font-size: 12px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            color: new-chat-area.has-hover ? Theme.text : Theme.text-dim;
+                            animate color { duration: 140ms; }
+                        }
+                    }
+                }
+
+                Rectangle { height: 10px; }
+
+                // Список чатов
+                Rectangle {
+                    vertical-stretch: 1;
+                    clip: true;
+
+                    chat-flick := Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.width;
+                        content-height: max(self.height, chats-col.preferred-height);
+
+                        chats-col := VerticalLayout {
+                            padding-bottom: 8px;
+                            spacing: 3px;
+
+                            for c[i] in root.chat-list: Rectangle {
+                                height: 30px;
+                                border-radius: 8px;
+                                border-width: 1px;
+                                border-color: root.active-chat == i
+                                    ? #b06a3c
+                                    : (chat-item-touch.has-hover ? #2c1d10 : transparent);
+                                background: root.active-chat == i
+                                    ? #2c1c0e
+                                    : (chat-item-touch.has-hover ? #241710 : transparent);
+                                animate background { duration: 140ms; }
+
+                                chat-item-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.select-chat(i); }
+                                }
+
+                                Text {
+                                    x: 10px;
+                                    width: parent.width - 16px;
+                                    height: parent.height;
+                                    vertical-alignment: center;
+                                    text: c.title == "" ? "Новый чат" : c.title;
+                                    font-size: 11.5px;
+                                    overflow: elide;
+                                    color: root.active-chat == i ? Theme.text : Theme.text-dim;
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // Настройки
                 Rectangle {

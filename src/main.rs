@@ -379,6 +379,123 @@ fn ask_save_path(fname: &str) -> Option<PathBuf> {
     Some(target)
 }
 
+#[derive(Clone)]
+struct ChatSession {
+    title: String,
+    messages: Vec<(String, String)>,
+}
+
+fn sessions_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".local/share/vireon");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("sessions.json"))
+}
+
+fn save_sessions(sessions: &[ChatSession], active: usize) {
+    let Some(path) = sessions_file() else {
+        return;
+    };
+    let chats: Vec<serde_json::Value> = sessions
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "title": s.title,
+                "messages": s
+                    .messages
+                    .iter()
+                    .map(|(r, m)| serde_json::json!([r, m]))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({ "active": active, "chats": chats });
+    let _ = std::fs::write(&path, doc.to_string());
+}
+
+fn load_sessions() -> (Vec<ChatSession>, usize) {
+    let empty: Vec<serde_json::Value> = Vec::new();
+    let Some(path) = sessions_file() else {
+        return (Vec::new(), 0);
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return (Vec::new(), 0);
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (Vec::new(), 0);
+    };
+    let mut out = Vec::new();
+    for chat in doc.get("chats").and_then(|c| c.as_array()).unwrap_or(&empty) {
+        let title = chat
+            .get("title")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut messages = Vec::new();
+        for msg in chat
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .unwrap_or(&empty)
+        {
+            let Some(pair) = msg.as_array() else {
+                continue;
+            };
+            if pair.len() != 2 {
+                continue;
+            }
+            messages.push((
+                pair[0].as_str().unwrap_or("user").to_string(),
+                pair[1].as_str().unwrap_or("").to_string(),
+            ));
+        }
+        out.push(ChatSession { title, messages });
+    }
+    let active = doc.get("active").and_then(|a| a.as_u64()).unwrap_or(0) as usize;
+    (out, active)
+}
+
+fn chat_title_from(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = joined.chars().collect();
+    if chars.len() > 40 {
+        format!("{}…", chars[..40].iter().collect::<String>())
+    } else {
+        joined
+    }
+}
+
+fn load_chat_into_ui(ui: &AppWindow, s: &ChatSession) {
+    let msgs: Vec<ChatMsg> = s
+        .messages
+        .iter()
+        .map(|(role, content)| ChatMsg {
+            role: role.clone().into(),
+            blocks: if role == "user" {
+                ModelRc::from(Rc::new(VecModel::from(vec![Block {
+                    kind: 0,
+                    text: content.clone().into(),
+                    lang: "".into(),
+                    filename: "".into(),
+                }])))
+            } else {
+                parse_markdown(content)
+            },
+        })
+        .collect();
+    ui.set_chat_history(ModelRc::from(Rc::new(VecModel::from(msgs))));
+}
+
+fn refresh_chat_list(ui: &AppWindow, sessions: &[ChatSession], active: usize) {
+    let rows: Vec<ChatSessionInfo> = sessions
+        .iter()
+        .map(|s| ChatSessionInfo {
+            title: s.title.clone().into(),
+        })
+        .collect();
+    ui.set_chat_list(ModelRc::from(Rc::new(VecModel::from(rows))));
+    ui.set_active_chat(active as i32);
+}
+
 fn scroll_chat_to_bottom(ui: &AppWindow) {
     let view = ui.get_chat_view_height();
     let content = ui.get_chat_content_height();
@@ -392,7 +509,66 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_connected_models(ModelRc::from(models.clone()));
     let chat = Rc::new(VecModel::<ChatMsg>::default());
     ui.set_chat_history(ModelRc::from(chat.clone()));
-    let history: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let (loaded_sessions, loaded_active) = load_sessions();
+    let sessions = Arc::new(Mutex::new(if loaded_sessions.is_empty() {
+        vec![ChatSession {
+            title: String::new(),
+            messages: Vec::new(),
+        }]
+    } else {
+        loaded_sessions
+    }));
+    let active = Rc::new(std::cell::Cell::new(
+        loaded_active.min(sessions.lock().unwrap().len() - 1),
+    ));
+    {
+        let cur = sessions.lock().unwrap()[active.get()].clone();
+        load_chat_into_ui(&ui, &cur);
+        refresh_chat_list(&ui, &sessions.lock().unwrap(), active.get());
+    }
+
+    let ui_weak = ui.as_weak();
+    let sessions_new = sessions.clone();
+    let active_new = active.clone();
+    ui.on_new_chat(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        sessions_new.lock().unwrap().push(ChatSession {
+            title: String::new(),
+            messages: Vec::new(),
+        });
+        let idx = sessions_new.lock().unwrap().len() - 1;
+        active_new.set(idx);
+        ui.set_generating(false);
+        ui.set_status("".into());
+        ui.set_chat_content_y(0.0);
+        let cur = sessions_new.lock().unwrap()[idx].clone();
+        load_chat_into_ui(&ui, &cur);
+        refresh_chat_list(&ui, &sessions_new.lock().unwrap(), idx);
+        save_sessions(&sessions_new.lock().unwrap(), idx);
+    });
+
+    let ui_weak = ui.as_weak();
+    let sessions_sel = sessions.clone();
+    let active_sel = active.clone();
+    ui.on_select_chat(move |index| {
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        if index >= sessions_sel.lock().unwrap().len() {
+            return;
+        }
+        let ui = ui_weak.upgrade().unwrap();
+        active_sel.set(index);
+        ui.set_generating(false);
+        ui.set_status("".into());
+        ui.set_chat_content_y(0.0);
+        let cur = sessions_sel.lock().unwrap()[index].clone();
+        load_chat_into_ui(&ui, &cur);
+        refresh_chat_list(&ui, &sessions_sel.lock().unwrap(), index);
+        save_sessions(&sessions_sel.lock().unwrap(), index);
+    });
 
     let ui_weak = ui.as_weak();
     let models_add = models.clone();
@@ -561,7 +737,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_weak = ui.as_weak();
     let models_send = models.clone();
     let chat_send = chat.clone();
-    let history_send = history.clone();
+    let sessions_send = sessions.clone();
+    let active_send = active.clone();
     ui.on_send_message(move |text| {
         let ui = ui_weak.upgrade().unwrap();
         let text = text.trim().to_string();
@@ -581,6 +758,17 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_status("Модель не подключена — добавьте её в настройках".into());
             return;
         };
+        let send_idx = active_send.get();
+        if send_idx >= sessions_send.lock().unwrap().len() {
+            return;
+        }
+        {
+            let mut store = sessions_send.lock().unwrap();
+            if store[send_idx].title.is_empty() {
+                store[send_idx].title = chat_title_from(&text);
+            }
+            store[send_idx].messages.push(("user".into(), text.clone()));
+        }
         chat_send.push(ChatMsg {
             role: "user".into(),
             blocks: ModelRc::from(Rc::new(VecModel::from(vec![Block {
@@ -590,10 +778,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 filename: "".into(),
             }]))),
         });
-        history_send.lock().unwrap().push(("user".into(), text));
+        refresh_chat_list(&ui, &sessions_send.lock().unwrap(), send_idx);
+        save_sessions(&sessions_send.lock().unwrap(), send_idx);
         ui.set_generating(true);
         ui.set_status(format!("Отправка запроса к {}...", cfg.name).into());
-        let snapshot = history_send.lock().unwrap().clone();
+        let snapshot = sessions_send.lock().unwrap()[send_idx].messages.clone();
         let ui_weak2 = ui_weak.clone();
         {
             let ui_weak_s = ui_weak.clone();
@@ -603,7 +792,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             });
         }
-        let history_c = history_send.clone();
+        let sessions_answer = sessions_send.clone();
         thread::spawn(move || {
             let result = request_chat(&cfg, &snapshot);
             let _ = slint::invoke_from_event_loop(move || {
@@ -611,14 +800,23 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.set_generating(false);
                     match result {
                         Ok(answer) => {
-                            history_c
-                                .lock()
-                                .unwrap()
-                                .push(("assistant".into(), answer.clone()));
-                            let _ = ui.get_chat_history().push_row(ChatMsg {
-                                role: "assistant".into(),
-                                blocks: parse_markdown(&answer),
-                            });
+                            {
+                                let mut store = sessions_answer.lock().unwrap();
+                                if send_idx < store.len() {
+                                    store[send_idx]
+                                        .messages
+                                        .push(("assistant".into(), answer.clone()));
+                                }
+                            }
+                            let active_now = ui.get_active_chat() as usize;
+                            if active_now == send_idx {
+                                let _ = ui.get_chat_history().push_row(ChatMsg {
+                                    role: "assistant".into(),
+                                    blocks: parse_markdown(&answer),
+                                });
+                            }
+                            refresh_chat_list(&ui, &sessions_answer.lock().unwrap(), active_now);
+                            save_sessions(&sessions_answer.lock().unwrap(), active_now);
                             ui.set_status("".into());
                         }
                         Err(e) => {
