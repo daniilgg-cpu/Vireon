@@ -856,6 +856,7 @@ component CodeBlock inherits Rectangle {
             spacing: 8px;
 
             Text {
+                horizontal-stretch: 0;
                 text: root.filename != "" ? root.filename : (root.lang == "" ? L10n.tr("код") : root.lang);
                 font-size: 10px;
                 vertical-alignment: center;
@@ -865,6 +866,8 @@ component CodeBlock inherits Rectangle {
             Rectangle { horizontal-stretch: 1; }
 
             if root.filename != "": Rectangle {
+                horizontal-stretch: 0;
+                vertical-stretch: 0;
                 height: 20px;
                 border-radius: 6px;
                 border-width: 1px;
@@ -882,10 +885,15 @@ component CodeBlock inherits Rectangle {
                     padding-right: 8px;
                     spacing: 4px;
 
-                    DownloadIcon {
+                    Rectangle {
                         width: 10px;
-                        height: 10px;
-                        icon-color: Theme.copper-light;
+
+                        DownloadIcon {
+                            y: (parent.height - self.height) / 2;
+                            width: 10px;
+                            height: 10px;
+                            icon-color: Theme.copper-light;
+                        }
                     }
 
                     Text {
@@ -898,6 +906,8 @@ component CodeBlock inherits Rectangle {
             }
 
             Rectangle {
+                horizontal-stretch: 0;
+                vertical-stretch: 0;
                 height: 20px;
                 border-radius: 6px;
                 border-width: 1px;
@@ -927,6 +937,7 @@ component CodeBlock inherits Rectangle {
         }
 
         Rectangle {
+            max-width: 560px;
             height: min(420px, code-col.preferred-height + 4px);
             clip: true;
 
@@ -1059,6 +1070,7 @@ component ChatBubble inherits Rectangle {
             spacing: 4px;
 
             if b.kind == 0 || b.kind == 3: Text {
+                max-width: 520px;
                 text: b.text;
                 font-size: 12.5px;
                 color: root.is-user ? Theme.user-text : Theme.text;
@@ -1066,6 +1078,7 @@ component ChatBubble inherits Rectangle {
             }
 
             if b.kind == 2: Text {
+                max-width: 520px;
                 text: b.text;
                 font-size: 14px;
                 font-weight: 700;

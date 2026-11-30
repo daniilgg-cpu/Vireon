@@ -1033,6 +1033,18 @@ pip install requests
 Если зависимостей нет — явно укажи это: оставь блок install пустым или напиши в нём строку "зависимостей нет".
 Разрешены только команды установки пакетов (pip install). Никаких других системных команд."#;
 
+fn looks_like_code_task(text: &str) -> bool {
+    let t = text.to_lowercase();
+    const KEYS: &[&str] = &[
+        "напиши", "написать", "созда", "сдела", "реализу", "разработа", "сгенери",
+        "программ", "скрипт", "код", "приложени", "сайт", "игру", "бота", "функци",
+        "алгоритм", "калькулятор", "write", "create", "make", "build", "implement",
+        "develop", "program", "script", "code", "function", "app", "game", "bot",
+        "website", "generate",
+    ];
+    KEYS.iter().any(|k| t.contains(k))
+}
+
 fn agent_fix_prompt(
     task: &str,
     files: &[(String, String)],
@@ -1924,9 +1936,10 @@ fn main() -> Result<(), slint::PlatformError> {
         save_sessions(&sessions_send.lock().unwrap(), send_idx);
         ui.set_generating(true);
         ui.set_status(trf("Отправка запроса к {}...", "Sending request to {}...", &[&cfg.name]).into());
+        let is_code_task = looks_like_code_task(&text);
         let mut snapshot = sessions_send.lock().unwrap()[send_idx].messages.clone();
         if let Some(last) = snapshot.last_mut() {
-            if last.0 == "user" {
+            if last.0 == "user" && is_code_task {
                 last.1 = format!("{}\n\n{}", last.1, AGENT_CHAT_SUFFIX);
             }
         }
@@ -1984,7 +1997,8 @@ fn main() -> Result<(), slint::PlatformError> {
                             ui.set_status("".into());
                             if let Some(row) = agent_row {
                                 let plan = parse_agent_response(&answer);
-                                if !plan.files.is_empty()
+                                if is_code_task
+                                    && !plan.files.is_empty()
                                     && !AGENT_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst)
                                 {
                                     let aui = AgentUi {
@@ -2154,6 +2168,17 @@ mod agent_tests {
         let vm = model.as_any().downcast_ref::<VecModel<Block>>().unwrap();
         assert_eq!(vm.row_count(), 1);
         assert_eq!(vm.row_data(0).unwrap().filename, "code.py");
+    }
+
+    #[test]
+    fn code_task_detection() {
+        assert!(looks_like_code_task("Напиши калькулятор на Python"));
+        assert!(looks_like_code_task("Создай файл index.html"));
+        assert!(looks_like_code_task("Сделай бота для телеграма"));
+        assert!(looks_like_code_task("write a snake game"));
+        assert!(!looks_like_code_task("Кто ты?"));
+        assert!(!looks_like_code_task("Привет, как дела?"));
+        assert!(!looks_like_code_task("Что ты умеешь?"));
     }
 
     #[test]
