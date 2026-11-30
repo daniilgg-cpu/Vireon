@@ -156,6 +156,7 @@ fn flush_para(para: &mut Vec<String>, out: &mut Vec<Block>) {
             text: para.join("\n").into(),
             lang: "".into(),
             filename: "".into(),
+            code_lines: empty_code_lines(),
         });
         para.clear();
     }
@@ -178,6 +179,7 @@ fn push_text_blocks(s: &str, out: &mut Vec<Block>) {
                 text: inline_clean(after.trim()).into(),
                 lang: "".into(),
                 filename: "".into(),
+                code_lines: empty_code_lines(),
             });
             continue;
         }
@@ -301,11 +303,13 @@ fn parse_markdown(src: &str) -> ModelRc<Block> {
             if filename.is_some() && lang.is_empty() {
                 lang = "код".into();
             }
+            let code_lines = highlight_code(&code, &lang);
             out.push(Block {
                 kind: 1,
                 text: code.into(),
                 lang: lang.into(),
                 filename: filename.unwrap_or_default().into(),
+                code_lines: ModelRc::from(Rc::new(VecModel::from(code_lines))),
             });
         } else {
             trailing = if seg.trim().is_empty() {
@@ -559,6 +563,7 @@ fn load_chat_into_ui(ui: &AppWindow, s: &ChatSession) {
                     text: content.clone().into(),
                     lang: "".into(),
                     filename: "".into(),
+                    code_lines: empty_code_lines(),
                 }])))
             } else {
                 parse_markdown(content)
@@ -599,12 +604,410 @@ const AGENT_OUTPUT_TAIL: usize = 4000;
 
 static AGENT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static LANG_EN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn trs(ru: &str, en: &str) -> String {
+    if LANG_EN.load(std::sync::atomic::Ordering::Relaxed) {
+        en.to_string()
+    } else {
+        ru.to_string()
+    }
+}
+
+fn trf(ru: &str, en: &str, args: &[&dyn std::fmt::Display]) -> String {
+    let mut out = trs(ru, en);
+    for a in args {
+        out = out.replacen("{}", &a.to_string(), 1);
+    }
+    out
+}
+
+#[derive(Clone)]
+struct PromptEntry {
+    enabled: bool,
+    text: String,
+}
+
+#[derive(Clone)]
+struct AppSettings {
+    theme_dark: bool,
+    lang_en: bool,
+    auto_scroll: bool,
+    open_last_chat: bool,
+    sys_default: PromptEntry,
+    model_prompts: std::collections::BTreeMap<String, PromptEntry>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme_dark: true,
+            lang_en: false,
+            auto_scroll: true,
+            open_last_chat: true,
+            sys_default: PromptEntry {
+                enabled: false,
+                text: String::new(),
+            },
+            model_prompts: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+fn settings_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".local/share/vireon");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("settings.json"))
+}
+
+fn save_settings(s: &AppSettings) {
+    let Some(path) = settings_file() else {
+        return;
+    };
+    let prompts = |m: &PromptEntry| serde_json::json!({ "enabled": m.enabled, "text": m.text });
+    let doc = serde_json::json!({
+        "theme_dark": s.theme_dark,
+        "lang_en": s.lang_en,
+        "auto_scroll": s.auto_scroll,
+        "open_last_chat": s.open_last_chat,
+        "sys_default": prompts(&s.sys_default),
+        "model_prompts": s
+            .model_prompts
+            .iter()
+            .map(|(k, v)| (k.clone(), prompts(v)))
+            .collect::<serde_json::Map<String, serde_json::Value>>(),
+    });
+    let _ = std::fs::write(&path, doc.to_string());
+}
+
+fn load_prompt(v: Option<&serde_json::Value>) -> PromptEntry {
+    match v {
+        Some(v) => PromptEntry {
+            enabled: v.get("enabled").and_then(|e| e.as_bool()).unwrap_or(false),
+            text: v
+                .get("text")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string(),
+        },
+        None => PromptEntry {
+            enabled: false,
+            text: String::new(),
+        },
+    }
+}
+
+fn load_settings() -> AppSettings {
+    let Some(path) = settings_file() else {
+        return AppSettings::default();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return AppSettings::default();
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return AppSettings::default();
+    };
+    let mut prompts = std::collections::BTreeMap::new();
+    if let Some(map) = doc.get("model_prompts").and_then(|m| m.as_object()) {
+        for (k, v) in map {
+            prompts.insert(k.clone(), load_prompt(Some(v)));
+        }
+    }
+    AppSettings {
+        theme_dark: doc.get("theme_dark").and_then(|t| t.as_bool()).unwrap_or(true),
+        lang_en: doc.get("lang_en").and_then(|t| t.as_bool()).unwrap_or(false),
+        auto_scroll: doc.get("auto_scroll").and_then(|t| t.as_bool()).unwrap_or(true),
+        open_last_chat: doc
+            .get("open_last_chat")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(true),
+        sys_default: load_prompt(doc.get("sys_default")),
+        model_prompts: prompts,
+    }
+}
+
+fn system_prompt_for(s: &AppSettings, model: &str) -> Option<String> {
+    if let Some(p) = s.model_prompts.get(model) {
+        if p.enabled && !p.text.trim().is_empty() {
+            return Some(p.text.trim().to_string());
+        }
+    }
+    let d = &s.sys_default;
+    if d.enabled && !d.text.trim().is_empty() {
+        Some(d.text.trim().to_string())
+    } else {
+        None
+    }
+}
+
+fn with_system_prompt(history: &[(String, String)], sys: Option<&str>) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(history.len() + 1);
+    if let Some(sp) = sys {
+        if !sp.is_empty() {
+            out.push(("system".to_string(), sp.to_string()));
+        }
+    }
+    out.extend(history.iter().cloned());
+    out
+}
+
+fn apply_theme(ui: &AppWindow, dark: bool) {
+    use slint::Color;
+    let th = ui.global::<Theme>();
+    let c = |r: u8, g: u8, b: u8| Color::from_rgb_u8(r, g, b);
+    if dark {
+        th.set_bg(c(0x15, 0x0d, 0x07));
+        th.set_surface(c(0x1d, 0x12, 0x0a));
+        th.set_card(c(0x23, 0x17, 0x10));
+        th.set_card_hover(c(0x2d, 0x1d, 0x12));
+        th.set_stroke(c(0x46, 0x30, 0x1d));
+        th.set_stroke_soft(c(0x33, 0x22, 0x0f));
+        th.set_copper(c(0xc8, 0x7e, 0x4f));
+        th.set_copper_deep(c(0x8f, 0x4f, 0x28));
+        th.set_copper_light(c(0xe8, 0xa7, 0x6b));
+        th.set_text(c(0xf2, 0xdd, 0xc4));
+        th.set_text_dim(c(0xb3, 0x9a, 0x7e));
+        th.set_text_faint(c(0x7d, 0x68, 0x52));
+        th.set_error(c(0xe0, 0x76, 0x5a));
+        th.set_bg_grad_1(c(0x1c, 0x11, 0x09));
+        th.set_bg_grad_2(c(0x15, 0x0d, 0x07));
+        th.set_bg_grad_3(c(0x0f, 0x09, 0x04));
+        th.set_side_grad_1(c(0x1e, 0x13, 0x0b));
+        th.set_side_grad_2(c(0x17, 0x0e, 0x07));
+        th.set_menu_bg(c(0x14, 0x0c, 0x06));
+        th.set_menu_border(c(0x2c, 0x1d, 0x10));
+        th.set_hover_bg(c(0x2c, 0x1d, 0x10));
+        th.set_chip_bg(c(0x25, 0x18, 0x10));
+        th.set_chip_hover(c(0x31, 0x20, 0x0f));
+        th.set_code_bg(c(0x12, 0x0b, 0x06));
+        th.set_row_bg(c(0x1a, 0x10, 0x09));
+        th.set_row_hover(c(0x24, 0x17, 0x10));
+        th.set_row_active(c(0x2c, 0x1c, 0x0e));
+        th.set_input_grad_1(c(0x24, 0x18, 0x12));
+        th.set_input_grad_2(c(0x1d, 0x12, 0x0b));
+        th.set_badge_bg(Color::from_argb_u8(0x88, 0x35, 0x22, 0x13));
+        th.set_del_hover_bg(c(0x3a, 0x1d, 0x14));
+        th.set_btn_grad_1(c(0xe0, 0x8a, 0x4c));
+        th.set_btn_grad_2(c(0xb8, 0x5c, 0x2a));
+        th.set_btn_grad_hover_1(c(0xf0, 0x9a, 0x5c));
+        th.set_btn_grad_hover_2(c(0xc9, 0x6a, 0x32));
+        th.set_user_grad_1(c(0xa3, 0x5c, 0x2e));
+        th.set_user_grad_2(c(0x8f, 0x4f, 0x28));
+        th.set_user_border(c(0xb0, 0x6a, 0x3c));
+        th.set_user_text(c(0xff, 0xe9, 0xd2));
+        th.set_logo_grad_1(c(0xf5, 0xc0, 0x8b));
+        th.set_logo_grad_2(c(0xd9, 0x7a, 0x3e));
+        th.set_welcome_grad_1(c(0xf5, 0xc0, 0x8b));
+        th.set_welcome_grad_2(c(0xe0, 0x8a, 0x4c));
+        th.set_welcome_grad_3(c(0xc9, 0x6a, 0x32));
+        th.set_copper_btn_text(c(0xff, 0xf3, 0xe2));
+        th.set_mode_grad_1(c(0x3a, 0x24, 0x14));
+        th.set_mode_grad_2(c(0x2a, 0x1a, 0x0e));
+        th.set_mode_border(c(0x55, 0x3a, 0x22));
+        th.set_code_keyword(c(0xe8, 0xa7, 0x6b));
+        th.set_code_string(c(0xa9, 0xc1, 0x78));
+        th.set_code_number(c(0xd4, 0xb0, 0x6a));
+    } else {
+        th.set_bg(c(0xf2, 0xea, 0xdf));
+        th.set_surface(c(0xf4, 0xed, 0xe2));
+        th.set_card(c(0xfa, 0xf5, 0xec));
+        th.set_card_hover(c(0xf1, 0xe9, 0xdb));
+        th.set_stroke(c(0xc6, 0xb0, 0x96));
+        th.set_stroke_soft(c(0xdc, 0xcb, 0xb2));
+        th.set_copper(c(0xb9, 0x6a, 0x38));
+        th.set_copper_deep(c(0xa0, 0x5a, 0x2e));
+        th.set_copper_light(c(0xa8, 0x5c, 0x2e));
+        th.set_text(c(0x36, 0x2a, 0x1d));
+        th.set_text_dim(c(0x71, 0x5d, 0x47));
+        th.set_text_faint(c(0x9c, 0x88, 0x71));
+        th.set_error(c(0xc2, 0x54, 0x3c));
+        th.set_bg_grad_1(c(0xf6, 0xf0, 0xe7));
+        th.set_bg_grad_2(c(0xf2, 0xea, 0xdf));
+        th.set_bg_grad_3(c(0xec, 0xe2, 0xd3));
+        th.set_side_grad_1(c(0xfa, 0xf5, 0xec));
+        th.set_side_grad_2(c(0xf2, 0xeb, 0xe0));
+        th.set_menu_bg(c(0xe9, 0xdf, 0xcf));
+        th.set_menu_border(c(0xd8, 0xc8, 0xae));
+        th.set_hover_bg(c(0xe6, 0xd9, 0xc3));
+        th.set_chip_bg(c(0xee, 0xe3, 0xd2));
+        th.set_chip_hover(c(0xe0, 0xd2, 0xbd));
+        th.set_code_bg(c(0xfa, 0xf6, 0xee));
+        th.set_row_bg(c(0xf1, 0xe9, 0xda));
+        th.set_row_hover(c(0xea, 0xe0, 0xcc));
+        th.set_row_active(c(0xf2, 0xe2, 0xc8));
+        th.set_input_grad_1(c(0xf2, 0xeb, 0xdf));
+        th.set_input_grad_2(c(0xec, 0xe4, 0xd5));
+        th.set_badge_bg(Color::from_argb_u8(0xaa, 0xe3, 0xd3, 0xb8));
+        th.set_del_hover_bg(c(0xec, 0xd0, 0xc0));
+        th.set_btn_grad_1(c(0xe0, 0x8a, 0x4c));
+        th.set_btn_grad_2(c(0xb8, 0x5c, 0x2a));
+        th.set_btn_grad_hover_1(c(0xf0, 0x9a, 0x5c));
+        th.set_btn_grad_hover_2(c(0xc9, 0x6a, 0x32));
+        th.set_user_grad_1(c(0xa3, 0x5c, 0x2e));
+        th.set_user_grad_2(c(0x8f, 0x4f, 0x28));
+        th.set_user_border(c(0xb0, 0x6a, 0x3c));
+        th.set_user_text(c(0xff, 0xe9, 0xd2));
+        th.set_logo_grad_1(c(0xb9, 0x6a, 0x38));
+        th.set_logo_grad_2(c(0x8f, 0x4f, 0x28));
+        th.set_welcome_grad_1(c(0xb9, 0x6a, 0x38));
+        th.set_welcome_grad_2(c(0xa8, 0x5c, 0x2e));
+        th.set_welcome_grad_3(c(0x8f, 0x4f, 0x28));
+        th.set_copper_btn_text(c(0xff, 0xf3, 0xe2));
+        th.set_mode_grad_1(c(0xf0, 0xe4, 0xd2));
+        th.set_mode_grad_2(c(0xe4, 0xd6, 0xc0));
+        th.set_mode_border(c(0xd0, 0xbd, 0x9f));
+        th.set_code_keyword(c(0xb9, 0x6a, 0x38));
+        th.set_code_string(c(0x7d, 0x8f, 0x4a));
+        th.set_code_number(c(0xa3, 0x74, 0x2e));
+    }
+}
+
+// ---------- Подсветка синтаксиса кода ----------
+
+fn code_keyword(w: &str) -> bool {
+    matches!(
+        w,
+        "fn" | "let" | "mut" | "pub" | "use" | "mod" | "struct" | "enum" | "impl" | "trait"
+            | "const" | "static" | "match" | "if" | "else" | "for" | "while" | "loop" | "return"
+            | "break" | "continue" | "def" | "class" | "lambda" | "import" | "from" | "as"
+            | "pass" | "with" | "try" | "except" | "finally" | "raise" | "yield" | "async"
+            | "await" | "function" | "var" | "new" | "extends" | "implements" | "package"
+            | "interface" | "type" | "export" | "default" | "true" | "false" | "True" | "False"
+            | "None" | "null" | "nil" | "void" | "int" | "float" | "double" | "bool" | "string"
+            | "str" | "print" | "echo" | "end" | "do" | "then" | "elif" | "elseif" | "switch"
+            | "case" | "in" | "of" | "not" | "and" | "or" | "is" | "self" | "this" | "super"
+            | "public" | "private" | "protected" | "virtual" | "override" | "namespace"
+            | "using" | "template" | "typedef" | "unsafe" | "move" | "where" | "val" | "fun"
+            | "func" | "when" | "select" | "insert" | "update" | "delete"
+    )
+}
+
+fn highlight_line(
+    line: &str,
+    hash_cmt: bool,
+    dash_cmt: bool,
+    angle_cmt: bool,
+) -> Vec<CodeSpan> {
+    let t = line.trim_start();
+    let comment_line = (hash_cmt && t.starts_with('#'))
+        || (dash_cmt && t.starts_with("--"))
+        || (!hash_cmt && !dash_cmt && !angle_cmt && t.starts_with("//"))
+        || (angle_cmt && t.starts_with("<!--"));
+    if comment_line {
+        return vec![CodeSpan {
+            text: line.into(),
+            kind: 3,
+        }];
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut spans: Vec<CodeSpan> = Vec::new();
+    let mut buf = String::new();
+    let mut i = 0;
+    let mut in_str: Option<char> = None;
+    macro_rules! flush {
+        ($kind:expr) => {
+            if !buf.is_empty() {
+                spans.push(CodeSpan {
+                    text: buf.clone().into(),
+                    kind: $kind,
+                });
+                buf.clear();
+            }
+        };
+    }
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = in_str {
+            buf.push(c);
+            if c == q {
+                in_str = None;
+                flush!(2);
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            flush!(0);
+            in_str = Some(c);
+            buf.push(c);
+            i += 1;
+            continue;
+        }
+        if (hash_cmt && c == '#')
+            || (dash_cmt && c == '-' && chars.get(i + 1) == Some(&'-'))
+            || (!hash_cmt && c == '/' && chars.get(i + 1) == Some(&'/'))
+        {
+            flush!(0);
+            let rest: String = chars[i..].iter().collect();
+            spans.push(CodeSpan {
+                text: rest.into(),
+                kind: 3,
+            });
+            return spans;
+        }
+        if c.is_alphanumeric() || c == '_' {
+            flush!(0);
+            let mut j = i;
+            while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                buf.push(chars[j]);
+                j += 1;
+            }
+            let w = buf.clone();
+            let kind = if code_keyword(&w) {
+                1
+            } else if !w.is_empty()
+                && w.contains(|ch: char| ch.is_ascii_digit())
+                && w.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+            {
+                4
+            } else {
+                0
+            };
+            flush!(kind);
+            i = j;
+            continue;
+        }
+        buf.push(c);
+        i += 1;
+    }
+    flush!(if in_str.is_some() { 2 } else { 0 });
+    spans
+}
+
+fn highlight_code(code: &str, lang: &str) -> Vec<CodeLine> {
+    let l = lang.trim().to_ascii_lowercase();
+    let hash_cmt = matches!(
+        l.as_str(),
+        "python" | "py" | "python3" | "sh" | "bash" | "shell" | "zsh" | "ruby" | "rb" | "yaml"
+            | "yml" | "toml" | "ini" | "cfg" | "conf" | "powershell" | "ps1" | "perl" | "pl"
+            | "r" | "cmake"
+    );
+    let dash_cmt = l == "sql";
+    let angle_cmt = matches!(
+        l.as_str(),
+        "html" | "htm" | "xml" | "svg" | "vue" | "svelte" | "md" | "markdown"
+    );
+    let mut out: Vec<CodeLine> = Vec::new();
+    for line in code.split('\n') {
+        let spans = highlight_line(line, hash_cmt, dash_cmt, angle_cmt);
+        out.push(CodeLine {
+            spans: ModelRc::from(Rc::new(VecModel::from(spans))),
+        });
+    }
+    out
+}
+
+fn empty_code_lines() -> ModelRc<CodeLine> {
+    ModelRc::from(Rc::new(VecModel::from(Vec::<CodeLine>::new())))
+}
+
 fn agent_error_status(e: &str) -> String {
     let mut line = e.lines().next().unwrap_or("Ошибка").to_string();
     if line.chars().count() > 80 {
         line = line.chars().take(80).collect::<String>() + "…";
     }
-    format!("Ошибка · {line}")
+    format!("{}{line}", trs("Ошибка · ", "Error · "))
 }
 
 struct AgentPlan {
@@ -870,10 +1273,11 @@ fn agent_create_venv(dir: &std::path::Path, ui: &AgentUi) -> Result<(), String> 
         .args(["-m", "venv", ".venv"])
         .current_dir(dir)
         .output()
-        .map_err(|e| format!("Не удалось запустить python3 (нужен Python 3): {e}"))?;
+        .map_err(|e| format!("{}: {e}", trs("Не удалось запустить python3 (нужен Python 3)", "Failed to run python3 (Python 3 required)")))?;
     if !out.status.success() {
         return Err(format!(
-            "Не удалось создать окружение .venv: {}",
+            "{}: {}",
+            trs("Не удалось создать окружение .venv", "Failed to create the .venv environment"),
             String::from_utf8_lossy(&out.stderr).chars().take(500).collect::<String>()
         ));
     }
@@ -889,7 +1293,8 @@ fn agent_install(
         ui.log(
             4,
             &format!(
-                "Команда заблокирована (разрешён только pip install в .venv): {cmd}"
+                "{}: {cmd}",
+                trs("Команда заблокирована (разрешён только pip install в .venv)", "Command blocked (only pip install into .venv is allowed)")
             ),
         );
         return Ok(());
@@ -899,14 +1304,18 @@ fn agent_install(
         _ => (dir.join(".venv/bin/python"), toks[1..].to_vec()),
     };
     if !program.exists() {
-        return Err(format!("Не найден интерпретатор: {}", program.display()));
+        return Err(format!(
+        "{}: {}",
+        trs("Не найден интерпретатор", "Interpreter not found"),
+        program.display()
+    ));
     }
-    ui.log(2, &format!("$ {} (в .venv)", toks.join(" ")));
+    ui.log(2, &format!("$ {} ({})", toks.join(" "), trs("в .venv", "in .venv")));
     let out = Command::new(&program)
         .args(&args)
         .current_dir(dir)
         .output()
-        .map_err(|e| format!("Не удалось выполнить установку: {e}"))?;
+        .map_err(|e| format!("{}: {e}", trs("Не удалось выполнить установку", "Failed to run installation")))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     for line in stdout.lines().last().into_iter() {
@@ -916,7 +1325,7 @@ fn agent_install(
     }
     if !out.status.success() {
         let tail: String = stderr.chars().rev().take(300).collect::<String>().chars().rev().collect();
-        ui.log(4, &format!("Установка завершилась с ошибкой: {tail}"));
+        ui.log(4, &format!("{}: {tail}", trs("Установка завершилась с ошибкой", "Installation failed")));
     }
     Ok(())
 }
@@ -932,7 +1341,7 @@ fn agent_run(
     use std::sync::atomic::Ordering;
     let program = dir.join(".venv/bin/python");
     if !program.exists() {
-        return Err("Виртуальное окружение .venv не найдено".into());
+        return Err(trs("Виртуальное окружение .venv не найдено", "The .venv virtual environment was not found").into());
     }
     ui.log(2, &format!("$ .venv/bin/python {entry}"));
     let out = Arc::new(Mutex::new(String::new()));
@@ -943,7 +1352,7 @@ fn agent_run(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .map_err(|e| format!("Не удалось запустить программу: {e}"))?;
+        .map_err(|e| format!("{}: {e}", trs("Не удалось запустить программу", "Failed to start the program")))?;
     let stdout: Box<dyn Read + Send> = Box::new(child.stdout.take().unwrap());
     let stderr: Box<dyn Read + Send> = Box::new(child.stderr.take().unwrap());
     for (reader, kind) in [(stdout, 3), (stderr, 4)] {
@@ -990,12 +1399,19 @@ fn agent_run(
             .as_mut()
             .unwrap()
             .try_wait()
-            .map_err(|e| format!("Ошибка ожидания процесса: {e}"))?;
+            .map_err(|e| format!("{}: {e}", trs("Ошибка ожидания процесса", "Error waiting for the process")))?;
         if let Some(st) = st {
             break Some(st);
         }
         if start.elapsed() > Duration::from_secs(AGENT_RUN_TIMEOUT_SECS) {
-            ui.log(4, &format!("Превышен лимит времени ({AGENT_RUN_TIMEOUT_SECS} с) — процесс остановлен"));
+            ui.log(
+                4,
+                &trf(
+                    "Превышен лимит времени ({}) с — процесс остановлен",
+                    "Time limit exceeded ({}) s — process stopped",
+                    &[&AGENT_RUN_TIMEOUT_SECS.to_string()],
+                ),
+            );
             break None;
         }
         thread::sleep(Duration::from_millis(100));
@@ -1008,12 +1424,12 @@ fn agent_run(
     }
     *child_slot.lock().unwrap() = None;
     if cancelled {
-        out.lock().unwrap().push_str("\n[выполнение остановлено пользователем]\n");
+        out.lock().unwrap().push_str(&format!("\n{}\n", trs("выполнение остановлено пользователем", "execution stopped by the user")));
         return Ok((-1, out.lock().unwrap().clone()));
     }
     let code = status.and_then(|s| s.code()).unwrap_or(-1);
     if code == -1 {
-        out.lock().unwrap().push_str("\n[превышен лимит времени выполнения]\n");
+        out.lock().unwrap().push_str(&format!("\n{}\n", trs("превышен лимит времени выполнения", "execution time limit exceeded")));
     }
     let text = out.lock().unwrap().clone();
     Ok((code, text))
@@ -1024,12 +1440,13 @@ fn agent_task_new(
     cancel: &std::sync::atomic::AtomicBool,
     child_slot: &Arc<Mutex<Option<std::process::Child>>>,
     cfg: &ModelCfg,
+    sys_prompt: Option<&str>,
     task: &str,
     first_answer: &str,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     let dir = agent_task_dir()?;
-    ui.log(0, &format!("Рабочая папка: {}", dir.display()));
+    ui.log(0, &trf("Рабочая папка: {}", "Working folder: {}", &[&dir.display().to_string()]));
     let mut history: Vec<(String, String)> = vec![
         ("user".into(), task.to_string()),
         ("assistant".into(), first_answer.to_string()),
@@ -1040,25 +1457,28 @@ fn agent_task_new(
     let mut commands: usize = 0;
     let mut venv_ready = false;
     loop {
-        ui.status("Выполняю…", true);
+        ui.status(&trs("Выполняю…", "Running…"), true);
         if plan.files.is_empty() {
             if attempt >= AGENT_MAX_ATTEMPTS {
-                ui.status("Ошибка · модель не вернула файлов", false);
-                return Err("Модель не вернула файлов — лимит попыток исчерпан".into());
+                ui.status(&trs("Ошибка · модель не вернула файлов", "Error · model returned no files"), false);
+                return Err(trs("Модель не вернула файлов — лимит попыток исчерпан", "Model returned no files — attempt limit exhausted").into());
             }
-            ui.log(4, "Модель не вернула файлов, запрашиваю исправление");
+            ui.log(4, &trs("Модель не вернула файлов, запрашиваю исправление", "Model returned no files, requesting a fix"));
             history = vec![
                 ("user".into(), task.to_string()),
                 ("assistant".into(), answer.clone()),
                 (
                     "user".into(),
-                    agent_fix_prompt(task, &[], "В ответе не было код-блоков с именами файлов.", attempt + 1),
+                    agent_fix_prompt(task, &[], &trs("В ответе не было код-блоков с именами файлов.", "The response contained no code blocks with file names."), attempt + 1),
                 ),
             ];
-            ui.status(&format!("Исправление · попытка {}/{}", attempt + 1, AGENT_MAX_ATTEMPTS), true);
-            answer = request_chat(cfg, &history)?;
+            ui.status(
+                &trf("Исправление · попытка {}/{}", "Fixing · attempt {}/{}", &[&(attempt + 1).to_string(), &AGENT_MAX_ATTEMPTS.to_string()]),
+                true,
+            );
+            answer = request_chat(cfg, &with_system_prompt(&history, sys_prompt))?;
             if cancel.load(Ordering::SeqCst) {
-                ui.status("Остановлено", false);
+                ui.status(&trs("Остановлено", "Stopped"), false);
                 return Ok(());
             }
             plan = parse_agent_response(&answer);
@@ -1068,8 +1488,8 @@ fn agent_task_new(
         for (name, code) in &plan.files {
             let path = dir.join(name);
             std::fs::write(&path, code)
-                .map_err(|e| format!("Не удалось записать {}: {e}", path.display()))?;
-            ui.log(5, &format!("Файл: {} ({} байт)", name, code.len()));
+                .map_err(|e| format!("{} {}: {e}", trs("Не удалось записать", "Failed to write"), path.display()))?;
+            ui.log(5, &trf("Файл: {} ({} байт)", "File: {} ({} bytes)", &[name, &code.len().to_string()]));
         }
         if !venv_ready {
             commands += 1;
@@ -1077,22 +1497,22 @@ fn agent_task_new(
             venv_ready = true;
         }
         if plan.install.is_empty() {
-            ui.log(1, "Зависимости не требуются");
+            ui.log(1, &trs("Зависимости не требуются", "No dependencies required"));
         }
         for cmd in &plan.install {
             commands += 1;
             agent_install(&dir, cmd, ui)?;
             if cancel.load(Ordering::SeqCst) {
-                ui.status("Остановлено", false);
+                ui.status(&trs("Остановлено", "Stopped"), false);
                 return Ok(());
             }
         }
         let Some(entry) = agent_entry_file(&plan.files) else {
             if attempt >= AGENT_MAX_ATTEMPTS {
-                ui.status("Ошибка · нет файла для запуска", false);
-                return Err("В ответе нет Python-файла для запуска — лимит попыток исчерпан".into());
+                ui.status(&trs("Ошибка · нет файла для запуска", "Error · no file to run"), false);
+                return Err(trs("В ответе нет Python-файла для запуска — лимит попыток исчерпан", "No Python file to run in the response — attempt limit exhausted").into());
             }
-            ui.log(4, "В ответе нет Python-файла для запуска, запрашиваю исправление");
+            ui.log(4, &trs("В ответе нет Python-файла для запуска, запрашиваю исправление", "No Python file to run in the response, requesting a fix"));
             history = vec![
                 ("user".into(), task.to_string()),
                 ("assistant".into(), answer.clone()),
@@ -1101,15 +1521,18 @@ fn agent_task_new(
                     agent_fix_prompt(
                         task,
                         &plan.files,
-                        "Нет исполняемого Python-файла (нужен main.py).",
+                        &trs("Нет исполняемого Python-файла (нужен main.py).", "No executable Python file (main.py required)."),
                         attempt + 1,
                     ),
                 ),
             ];
-            ui.status(&format!("Исправление · попытка {}/{}", attempt + 1, AGENT_MAX_ATTEMPTS), true);
-            answer = request_chat(cfg, &history)?;
+            ui.status(
+                &trf("Исправление · попытка {}/{}", "Fixing · attempt {}/{}", &[&(attempt + 1).to_string(), &AGENT_MAX_ATTEMPTS.to_string()]),
+                true,
+            );
+            answer = request_chat(cfg, &with_system_prompt(&history, sys_prompt))?;
             if cancel.load(Ordering::SeqCst) {
-                ui.status("Остановлено", false);
+                ui.status(&trs("Остановлено", "Stopped"), false);
                 return Ok(());
             }
             plan = parse_agent_response(&answer);
@@ -1119,28 +1542,31 @@ fn agent_task_new(
         commands += 1;
         let (code, output) = agent_run(&dir, &entry, cancel, child_slot, ui)?;
         if cancel.load(Ordering::SeqCst) {
-            ui.status("Остановлено", false);
+            ui.status(&trs("Остановлено", "Stopped"), false);
             return Ok(());
         }
         if code == 0 {
-            ui.log(6, "Программа успешно завершилась (код 0)");
+            ui.log(6, &trs("Программа успешно завершилась (код 0)", "Program finished successfully (code 0)"));
             ui.status(&format!("Ran {commands} commands"), false);
             return Ok(());
         }
         if code < 0 {
-            ui.status("Ошибка · превышен лимит времени выполнения", false);
+            ui.status(&trs("Ошибка · превышен лимит времени выполнения", "Error · execution time limit exceeded"), false);
             return Err(format!(
-                "Программа не завершилась штатно (таймаут или сбой). Вывод:\n{output}"
+                "{}\n{output}",
+                trs("Программа не завершилась штатно (таймаут или сбой). Вывод:", "Program did not exit normally (timeout or crash). Output:")
             ));
         }
-        ui.log(4, &format!("Программа завершилась с кодом {code}"));
+        ui.log(4, &trf("Программа завершилась с кодом {}", "Program exited with code {}", &[&code.to_string()]));
         if attempt >= AGENT_MAX_ATTEMPTS {
-            ui.status(&format!("Ошибка · код {code}"), false);
-            return Err(format!(
-                "Программа завершилась с кодом {code} — лимит попыток ({AGENT_MAX_ATTEMPTS}) исчерпан"
+            ui.status(&trf("Ошибка · код {}", "Error · code {}", &[&code.to_string()]), false);
+            return Err(trf(
+                "Программа завершилась с кодом {code} — лимит попыток ({max}) исчерпан",
+                "Program exited with code {code} — attempt limit ({max}) exhausted",
+                &[&code.to_string(), &AGENT_MAX_ATTEMPTS.to_string()],
             ));
         }
-        ui.log(0, &format!("Отправляю ошибку модели (попытка {}/{AGENT_MAX_ATTEMPTS})…", attempt + 1));
+        ui.log(0, &trf("Отправляю ошибку модели (попытка {}/{})…", "Sending the error to the model (attempt {}/{})…", &[&(attempt + 1).to_string(), &AGENT_MAX_ATTEMPTS.to_string()]));
         history = vec![
             ("user".into(), task.to_string()),
             ("assistant".into(), answer.clone()),
@@ -1149,10 +1575,13 @@ fn agent_task_new(
                 agent_fix_prompt(task, &plan.files, &output, attempt + 1),
             ),
         ];
-        ui.status(&format!("Исправление · попытка {}/{}", attempt + 1, AGENT_MAX_ATTEMPTS), true);
-        answer = request_chat(cfg, &history)?;
+        ui.status(
+                &trf("Исправление · попытка {}/{}", "Fixing · attempt {}/{}", &[&(attempt + 1).to_string(), &AGENT_MAX_ATTEMPTS.to_string()]),
+                true,
+            );
+        answer = request_chat(cfg, &with_system_prompt(&history, sys_prompt))?;
         if cancel.load(Ordering::SeqCst) {
-            ui.status("Остановлено", false);
+            ui.status(&trs("Остановлено", "Stopped"), false);
             return Ok(());
         }
         plan = parse_agent_response(&answer);
@@ -1184,6 +1613,31 @@ fn main() -> Result<(), slint::PlatformError> {
         let cur = sessions.lock().unwrap()[active.get()].clone();
         load_chat_into_ui(&ui, &cur);
         refresh_chat_list(&ui, &sessions.lock().unwrap(), active.get());
+    }
+
+    let app_settings = Arc::new(Mutex::new(load_settings()));
+    {
+        let s = app_settings.lock().unwrap().clone();
+        LANG_EN.store(s.lang_en, std::sync::atomic::Ordering::SeqCst);
+        apply_theme(&ui, s.theme_dark);
+        ui.global::<L10n>().set_en(s.lang_en);
+        ui.set_theme_dark(s.theme_dark);
+        ui.set_lang_en(s.lang_en);
+        ui.set_opt_auto_scroll(s.auto_scroll);
+        ui.set_opt_open_last(s.open_last_chat);
+        ui.set_sys_prompt_default(s.sys_default.text.clone().into());
+        ui.set_sys_prompt_default_on(s.sys_default.enabled);
+    }
+    if !ui.get_opt_open_last() {
+        sessions.lock().unwrap().push(ChatSession {
+            title: String::new(),
+            messages: Vec::new(),
+        });
+        let idx = sessions.lock().unwrap().len() - 1;
+        active.set(idx);
+        load_chat_into_ui(&ui, &sessions.lock().unwrap()[idx].clone());
+        refresh_chat_list(&ui, &sessions.lock().unwrap(), idx);
+        save_sessions(&sessions.lock().unwrap(), idx);
     }
 
     let ui_weak = ui.as_weak();
@@ -1235,11 +1689,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let name = name.trim().to_string();
         let url = url.trim().to_string();
         if name.is_empty() || url.is_empty() {
-            ui.set_settings_error("Заполните название и адрес".into());
+            ui.set_settings_error(trs("Заполните название и адрес", "Fill in the name and address").into());
             return;
         }
         if models_add.iter().any(|m| m.name.as_str() == name) {
-            ui.set_settings_error("Модель с таким названием уже подключена".into());
+            ui.set_settings_error(trs("Модель с таким названием уже подключена", "A model with this name is already connected").into());
             return;
         }
         ui.set_settings_error("".into());
@@ -1249,6 +1703,7 @@ fn main() -> Result<(), slint::PlatformError> {
             url: url.into(),
             key: key.trim().to_string().into(),
             manual: true,
+            prompt_set: false,
         });
         ui.set_selected_model(name.into());
     });
@@ -1274,6 +1729,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let ui_weak = ui.as_weak();
     let models_remove = models.clone();
+    let settings_remove = app_settings.clone();
     ui.on_remove_model(move |index| {
         let ui = ui_weak.upgrade().unwrap();
         let model_rc = ModelRc::from(models_remove.clone());
@@ -1289,6 +1745,12 @@ fn main() -> Result<(), slint::PlatformError> {
             return;
         }
         let removed = vec_model.remove(index);
+        {
+            let mut s = settings_remove.lock().unwrap();
+            if s.model_prompts.remove(removed.name.as_str()).is_some() {
+                save_settings(&s);
+            }
+        }
         if ui.get_selected_model() == removed.name {
             let next = vec_model
                 .iter()
@@ -1304,20 +1766,23 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui = ui_weak.upgrade().unwrap();
         let fname = sanitize_filename(&filename);
         if fname.is_empty() {
-            ui.set_status("Не удалось определить имя файла".into());
+            ui.set_status(trs("Не удалось определить имя файла", "Could not determine the file name").into());
             return;
         }
         match ask_save_path(&fname) {
             Some(path) => match std::fs::write(&path, code.as_str()) {
-                Ok(_) => ui.set_status(format!("Файл сохранён: {}", path.display()).into()),
-                Err(e) => ui.set_status(format!("Ошибка сохранения: {e}").into()),
+                Ok(_) => ui.set_status(
+                    trf("Файл сохранён: {}", "File saved: {}", &[&path.display().to_string()]).into(),
+                ),
+                Err(e) => ui.set_status(trf("Ошибка сохранения: {}", "Save error: {}", &[&e.to_string()]).into()),
             },
-            None => ui.set_status("Сохранение отменено".into()),
+            None => ui.set_status(trs("Сохранение отменено", "Save cancelled").into()),
         }
     });
 
     let ui_weak = ui.as_weak();
     let models_refresh = models.clone();
+    let settings_refresh = app_settings.clone();
     ui.on_refresh_models(move |url_in, key_in| {
         let ui = ui_weak.upgrade().unwrap();
         let mut url = url_in.trim().to_string();
@@ -1332,14 +1797,15 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
         if url.is_empty() {
-            ui.set_settings_error("Укажите адрес провайдера или подключите модель".into());
+            ui.set_settings_error(trs("Укажите адрес провайдера или подключите модель", "Specify the provider address or connect a model").into());
             return;
         }
         ui.set_settings_error("".into());
-        ui.set_settings_status("Загрузка списка моделей...".into());
+        ui.set_settings_status(trs("Загрузка списка моделей...", "Loading model list...").into());
         let ui_weak2 = ui_weak.clone();
         let url_c = url.clone();
         let key_c = key.clone();
+        let settings_models = settings_refresh.clone();
         thread::spawn(move || {
             let result = fetch_models(&url, &key);
             let _ = slint::invoke_from_event_loop(move || {
@@ -1365,14 +1831,22 @@ fn main() -> Result<(), slint::PlatformError> {
                                     url: url_c.clone().into(),
                                     key: key_c.clone().into(),
                                     manual: false,
+                                    prompt_set: settings_models
+                                        .lock()
+                                        .unwrap()
+                                        .model_prompts
+                                        .get(id.as_str())
+                                        .map(|p| p.enabled && !p.text.trim().is_empty())
+                                        .unwrap_or(false),
                                 });
                             }
                             let added = rows.len() - manual.len();
                             vec_model.set_vec(rows);
                             ui.set_settings_status(
-                                format!(
-                                    "Найдено моделей: {added} (всего: {})",
-                                    vec_model.row_count()
+                                trf(
+                                    "Найдено моделей: {} (всего: {})",
+                                    "Found {} models (total: {})",
+                                    &[&added.to_string(), &vec_model.row_count().to_string()],
                                 )
                                 .into(),
                             );
@@ -1384,7 +1858,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                         Err(e) => {
                             ui.set_settings_status("".into());
-                            ui.set_settings_error(format!("Ошибка: {e}").into());
+                            ui.set_settings_error(trf("Ошибка: {}", "Error: {}", &[&e]).into());
                         }
                     }
                 }
@@ -1402,6 +1876,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let chat_send = chat.clone();
     let sessions_send = sessions.clone();
     let active_send = active.clone();
+    let settings_send = app_settings.clone();
     ui.on_send_message(move |text| {
         let ui = ui_weak.upgrade().unwrap();
         let text = text.trim().to_string();
@@ -1418,7 +1893,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 key: m.key.to_string(),
             });
         let Some(cfg) = cfg else {
-            ui.set_status("Модель не подключена — добавьте её в настройках".into());
+            ui.set_status(trs("Модель не подключена — добавьте её в настройках", "No model connected — add one in Settings").into());
             return;
         };
         let send_idx = active_send.get();
@@ -1439,6 +1914,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 text: text.clone().into(),
                 lang: "".into(),
                 filename: "".into(),
+                code_lines: empty_code_lines(),
             }]))),
             agent_log: ModelRc::from(Rc::new(VecModel::from(Vec::<AgentLogLine>::new()))),
             agent_status: "".into(),
@@ -1447,19 +1923,23 @@ fn main() -> Result<(), slint::PlatformError> {
         refresh_chat_list(&ui, &sessions_send.lock().unwrap(), send_idx);
         save_sessions(&sessions_send.lock().unwrap(), send_idx);
         ui.set_generating(true);
-        ui.set_status(format!("Отправка запроса к {}...", cfg.name).into());
+        ui.set_status(trf("Отправка запроса к {}...", "Sending request to {}...", &[&cfg.name]).into());
         let mut snapshot = sessions_send.lock().unwrap()[send_idx].messages.clone();
         if let Some(last) = snapshot.last_mut() {
             if last.0 == "user" {
                 last.1 = format!("{}\n\n{}", last.1, AGENT_CHAT_SUFFIX);
             }
         }
+        let sys_prompt = system_prompt_for(&settings_send.lock().unwrap(), &cfg.name);
+        let msgs = with_system_prompt(&snapshot, sys_prompt.as_deref());
         let ui_weak2 = ui_weak.clone();
         {
             let ui_weak_s = ui_weak.clone();
             slint::Timer::single_shot(Duration::from_millis(50), move || {
                 if let Some(ui) = ui_weak_s.upgrade() {
-                    scroll_chat_to_bottom(&ui);
+                    if ui.get_opt_auto_scroll() {
+                        scroll_chat_to_bottom(&ui);
+                    }
                 }
             });
         }
@@ -1467,7 +1947,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let cancel_run = cancel_send.clone();
         let child_run = child_send.clone();
         thread::spawn(move || {
-            let result = request_chat(&cfg, &snapshot);
+            let result = request_chat(&cfg, &msgs);
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak2.upgrade() {
                     ui.set_generating(false);
@@ -1512,15 +1992,17 @@ fn main() -> Result<(), slint::PlatformError> {
                                         row,
                                         active_chat: send_idx,
                                     };
-                                    aui.status("Выполняю…", true);
+                                    aui.status(&trs("Выполняю…", "Running…"), true);
                                     let cancel = cancel_run.clone();
                                     let child = child_run.clone();
                                     let cfg_a = cfg.clone();
                                     let task_text = format!("{text}\n\n{AGENT_CHAT_SUFFIX}");
                                     let answer_a = answer.clone();
+                                    let sys_agent = sys_prompt.clone();
                                     thread::spawn(move || {
                                         if let Err(e) = agent_task_new(
-                                            &aui, &cancel, &child, &cfg_a, &task_text, &answer_a,
+                                            &aui, &cancel, &child, &cfg_a, sys_agent.as_deref(),
+                                            &task_text, &answer_a,
                                         ) {
                                             aui.log(4, &e);
                                             aui.status(&agent_error_status(&e), false);
@@ -1531,13 +2013,15 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                         }
                         Err(e) => {
-                            ui.set_status(format!("Ошибка: {e}").into());
+                            ui.set_status(trf("Ошибка: {}", "Error: {}", &[&e]).into());
                         }
                     }
                     let ui_weak_s = ui_weak2.clone();
                     slint::Timer::single_shot(Duration::from_millis(50), move || {
                         if let Some(ui) = ui_weak_s.upgrade() {
-                            scroll_chat_to_bottom(&ui);
+                            if ui.get_opt_auto_scroll() {
+                                scroll_chat_to_bottom(&ui);
+                            }
                         }
                     });
                 }
@@ -1554,12 +2038,139 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    let ui_weak = ui.as_weak();
+    let settings_theme = app_settings.clone();
+    ui.on_theme_changed(move |dark| {
+        let ui = ui_weak.upgrade().unwrap();
+        apply_theme(&ui, dark);
+        ui.set_theme_dark(dark);
+        let mut s = settings_theme.lock().unwrap();
+        s.theme_dark = dark;
+        save_settings(&s);
+    });
+
+    let ui_weak = ui.as_weak();
+    let settings_lang = app_settings.clone();
+    ui.on_lang_changed(move |en| {
+        let ui = ui_weak.upgrade().unwrap();
+        LANG_EN.store(en, std::sync::atomic::Ordering::SeqCst);
+        ui.global::<L10n>().set_en(en);
+        ui.set_lang_en(en);
+        let mut s = settings_lang.lock().unwrap();
+        s.lang_en = en;
+        save_settings(&s);
+    });
+
+    let ui_weak = ui.as_weak();
+    let settings_opts = app_settings.clone();
+    ui.on_opts_changed(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let mut s = settings_opts.lock().unwrap();
+        s.auto_scroll = ui.get_opt_auto_scroll();
+        s.open_last_chat = ui.get_opt_open_last();
+        save_settings(&s);
+    });
+
+    let settings_def = app_settings.clone();
+    ui.on_save_default_prompt(move |text, enabled| {
+        let mut s = settings_def.lock().unwrap();
+        s.sys_default = PromptEntry {
+            enabled,
+            text: text.to_string(),
+        };
+        save_settings(&s);
+    });
+
+    let ui_weak = ui.as_weak();
+    let settings_sel = app_settings.clone();
+    ui.on_select_prompt_model(move |name| {
+        let ui = ui_weak.upgrade().unwrap();
+        ui.set_prompt_model_name(name.clone());
+        let s = settings_sel.lock().unwrap();
+        match s.model_prompts.get(name.as_str()) {
+            Some(p) => {
+                ui.set_prompt_model_text(p.text.clone().into());
+                ui.set_prompt_model_on(p.enabled);
+            }
+            None => {
+                ui.set_prompt_model_text("".into());
+                ui.set_prompt_model_on(false);
+            }
+        }
+    });
+
+    let models_prompt = models.clone();
+    let settings_mp = app_settings.clone();
+    ui.on_save_model_prompt(move |name, text, enabled| {
+        let name = name.to_string();
+        {
+            let mut s = settings_mp.lock().unwrap();
+            s.model_prompts.insert(
+                name.clone(),
+                PromptEntry {
+                    enabled,
+                    text: text.to_string(),
+                },
+            );
+            save_settings(&s);
+        }
+        let model_rc = ModelRc::from(models_prompt.clone());
+        if let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>() {
+            for i in 0..vec_model.row_count() {
+                let mut row = vec_model.row_data(i).unwrap();
+                if row.name == name {
+                    row.prompt_set = enabled;
+                    vec_model.set_row_data(i, row);
+                    break;
+                }
+            }
+        }
+    });
+
     ui.run()
 }
 
 #[cfg(test)]
 mod agent_tests {
     use super::*;
+
+    #[test]
+    fn parse_markdown_keeps_text_around_code() {
+        let md = "Объяснение перед кодом.\n\n```python main.py\nprint('hi')\n```\n\nТекст после кода.\n";
+        let model = parse_markdown(md);
+        let vm = model.as_any().downcast_ref::<VecModel<Block>>().unwrap();
+        assert!(vm.row_count() >= 3);
+        assert_eq!(vm.row_data(0).unwrap().kind, 0);
+        assert!(vm.row_data(0).unwrap().text.contains("Объяснение перед кодом"));
+        assert_eq!(vm.row_data(1).unwrap().kind, 1);
+        assert_eq!(vm.row_data(vm.row_count() - 1).unwrap().kind, 0);
+        assert!(vm.row_data(vm.row_count() - 1).unwrap().text.contains("Текст после кода"));
+    }
+
+    #[test]
+    fn parse_markdown_default_filename_for_code() {
+        let md = "```python\nprint('hi')\n```\n";
+        let model = parse_markdown(md);
+        let vm = model.as_any().downcast_ref::<VecModel<Block>>().unwrap();
+        assert_eq!(vm.row_count(), 1);
+        assert_eq!(vm.row_data(0).unwrap().filename, "code.py");
+    }
+
+    #[test]
+    fn highlight_code_kinds() {
+        let lines = highlight_code("print(1)  # счётчик", "python");
+        assert_eq!(lines.len(), 1);
+        let spans = &lines[0];
+        let kinds: Vec<i32> = spans.spans.iter().map(|sp| sp.kind).collect();
+        assert!(kinds.contains(&4));
+        assert!(kinds.contains(&3));
+        assert!(kinds.contains(&1));
+        let lines = highlight_code("let s = \"ok\";", "rust");
+        assert_eq!(lines.len(), 1);
+        let kinds: Vec<i32> = lines[0].spans.iter().map(|sp| sp.kind).collect();
+        assert!(kinds.contains(&2));
+        assert!(kinds.contains(&1));
+    }
 
     #[test]
     fn parse_files_and_install() {
