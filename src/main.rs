@@ -409,6 +409,37 @@ fn downloads_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
+fn ask_dir_path() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--directory",
+            "--title=Выбор папки проекта",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+            return None;
+        }
+    }
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getexistingdirectory", std::env::var("HOME").unwrap_or_default().as_str()])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    None
+}
+
 fn ask_save_path(fname: &str) -> Option<PathBuf> {
     let suggested = downloads_dir().join(fname);
     if let Ok(out) = Command::new("zenity")
@@ -470,6 +501,16 @@ fn ask_save_path(fname: &str) -> Option<PathBuf> {
 struct ChatSession {
     title: String,
     messages: Vec<(String, String)>,
+    project: String,
+}
+
+#[derive(Clone)]
+struct Project {
+    name: String,
+    description: String,
+    instructions: String,
+    folder: String,
+    expanded: bool,
 }
 
 fn sessions_file() -> Option<PathBuf> {
@@ -479,7 +520,7 @@ fn sessions_file() -> Option<PathBuf> {
     Some(dir.join("sessions.json"))
 }
 
-fn save_sessions(sessions: &[ChatSession], active: usize) {
+fn save_sessions(sessions: &[ChatSession], projects: &[Project], active: usize) {
     let Some(path) = sessions_file() else {
         return;
     };
@@ -488,6 +529,7 @@ fn save_sessions(sessions: &[ChatSession], active: usize) {
         .map(|s| {
             serde_json::json!({
                 "title": s.title,
+                "project": s.project,
                 "messages": s
                     .messages
                     .iter()
@@ -496,26 +538,43 @@ fn save_sessions(sessions: &[ChatSession], active: usize) {
             })
         })
         .collect();
-    let doc = serde_json::json!({ "active": active, "chats": chats });
+    let projs: Vec<serde_json::Value> = projects
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "name": p.name,
+                "description": p.description,
+                "instructions": p.instructions,
+                "folder": p.folder,
+                "expanded": p.expanded,
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({ "active": active, "projects": projs, "chats": chats });
     let _ = std::fs::write(&path, doc.to_string());
 }
 
-fn load_sessions() -> (Vec<ChatSession>, usize) {
+fn load_sessions() -> (Vec<ChatSession>, Vec<Project>, usize) {
     let empty: Vec<serde_json::Value> = Vec::new();
     let Some(path) = sessions_file() else {
-        return (Vec::new(), 0);
+        return (Vec::new(), Vec::new(), 0);
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
-        return (Vec::new(), 0);
+        return (Vec::new(), Vec::new(), 0);
     };
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return (Vec::new(), 0);
+        return (Vec::new(), Vec::new(), 0);
     };
     let mut out = Vec::new();
     for chat in doc.get("chats").and_then(|c| c.as_array()).unwrap_or(&empty) {
         let title = chat
             .get("title")
             .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        let project = chat
+            .get("project")
+            .and_then(|p| p.as_str())
             .unwrap_or("")
             .to_string();
         let mut messages = Vec::new();
@@ -535,10 +594,24 @@ fn load_sessions() -> (Vec<ChatSession>, usize) {
                 pair[1].as_str().unwrap_or("").to_string(),
             ));
         }
-        out.push(ChatSession { title, messages });
+        out.push(ChatSession { title, messages, project });
+    }
+    let mut projects = Vec::new();
+    for pr in doc.get("projects").and_then(|p| p.as_array()).unwrap_or(&empty) {
+        let name = pr.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        projects.push(Project {
+            name,
+            description: pr.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            instructions: pr.get("instructions").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            folder: pr.get("folder").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            expanded: pr.get("expanded").and_then(|v| v.as_bool()).unwrap_or(false),
+        });
     }
     let active = doc.get("active").and_then(|a| a.as_u64()).unwrap_or(0) as usize;
-    (out, active)
+    (out, projects, active)
 }
 
 fn chat_title_from(text: &str) -> String {
@@ -579,15 +652,70 @@ fn load_chat_into_ui(ui: &AppWindow, s: &ChatSession) {
     }
 }
 
-fn refresh_chat_list(ui: &AppWindow, sessions: &[ChatSession], active: usize) {
-    let rows: Vec<ChatSessionInfo> = sessions
+fn refresh_sidebar(
+    ui: &AppWindow,
+    projects: &[Project],
+    sessions: &[ChatSession],
+    active_chat: usize,
+) {
+    let mut items: Vec<SidebarItem> = Vec::new();
+    for (pi, p) in projects.iter().enumerate() {
+        let proj_active = sessions
+            .get(active_chat)
+            .map(|s| s.project == p.name)
+            .unwrap_or(false);
+        items.push(SidebarItem {
+            kind: 0,
+            title: p.name.clone().into(),
+            index: pi as i32,
+            active: proj_active.into(),
+        });
+        if p.expanded {
+            for (si, s) in sessions.iter().enumerate() {
+                if s.project == p.name {
+                    items.push(SidebarItem {
+                        kind: 1,
+                        title: s.title.clone().into(),
+                        index: si as i32,
+                        active: (si == active_chat).into(),
+                    });
+                }
+            }
+        }
+    }
+    // Заголовок раздела обычных чатов
+    items.push(SidebarItem {
+        kind: 3,
+        title: "Чаты".into(),
+        index: -1,
+        active: false.into(),
+    });
+    for (si, s) in sessions.iter().enumerate() {
+        if s.project.is_empty() {
+            items.push(SidebarItem {
+                kind: 2,
+                title: s.title.clone().into(),
+                index: si as i32,
+                active: (si == active_chat).into(),
+            });
+        }
+    }
+    ui.set_sidebar_items(ModelRc::from(Rc::new(VecModel::from(items))));
+    ui.set_active_chat(active_chat as i32);
+}
+
+fn merge_system_prompts(parts: &[Option<String>]) -> Option<String> {
+    let joined: Vec<String> = parts
         .iter()
-        .map(|s| ChatSessionInfo {
-            title: s.title.clone().into(),
-        })
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
         .collect();
-    ui.set_chat_list(ModelRc::from(Rc::new(VecModel::from(rows))));
-    ui.set_active_chat(active as i32);
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined.join("\n\n"))
+    }
 }
 
 fn scroll_chat_to_bottom(ui: &AppWindow) {
@@ -1284,12 +1412,17 @@ fn agent_tasks_root() -> PathBuf {
     root
 }
 
-fn agent_task_dir() -> Result<PathBuf, String> {
+fn agent_task_dir(base: Option<&str>) -> Result<PathBuf, String> {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let dir = agent_tasks_root().join(format!("task-{secs}"));
+    let dir = match base {
+        Some(f) if !f.trim().is_empty() => {
+            PathBuf::from(f.trim()).join(format!("vireon-task-{secs}"))
+        }
+        _ => agent_tasks_root().join(format!("task-{secs}")),
+    };
     std::fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать рабочую папку: {e}"))?;
     Ok(dir)
 }
@@ -1580,9 +1713,10 @@ fn agent_task_new(
     sys_prompt: Option<&str>,
     task: &str,
     first_answer: &str,
+    base_dir: Option<&str>,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
-    let dir = agent_task_dir()?;
+    let dir = agent_task_dir(base_dir)?;
     ui.log(0, &trf("Рабочая папка: {}", "Working folder: {}", &[&dir.display().to_string()]));
     let mut history: Vec<(String, String)> = vec![
         ("user".into(), task.to_string()),
@@ -1734,22 +1868,24 @@ fn main() -> Result<(), slint::PlatformError> {
     let chat = Rc::new(VecModel::<ChatMsg>::default());
     ui.set_chat_history(ModelRc::from(chat.clone()));
 
-    let (loaded_sessions, loaded_active) = load_sessions();
+    let (loaded_sessions, loaded_projects, loaded_active) = load_sessions();
     let sessions = Arc::new(Mutex::new(if loaded_sessions.is_empty() {
         vec![ChatSession {
             title: String::new(),
             messages: Vec::new(),
+            project: String::new(),
         }]
     } else {
         loaded_sessions
     }));
+    let projects = Arc::new(Mutex::new(loaded_projects));
     let active = Rc::new(std::cell::Cell::new(
         loaded_active.min(sessions.lock().unwrap().len() - 1),
     ));
     {
         let cur = sessions.lock().unwrap()[active.get()].clone();
         load_chat_into_ui(&ui, &cur);
-        refresh_chat_list(&ui, &sessions.lock().unwrap(), active.get());
+        refresh_sidebar(&ui, &projects.lock().unwrap(), &sessions.lock().unwrap(), active.get());
     }
 
     let app_settings = Arc::new(Mutex::new(load_settings()));
@@ -1786,22 +1922,25 @@ fn main() -> Result<(), slint::PlatformError> {
         sessions.lock().unwrap().push(ChatSession {
             title: String::new(),
             messages: Vec::new(),
+            project: String::new(),
         });
         let idx = sessions.lock().unwrap().len() - 1;
         active.set(idx);
         load_chat_into_ui(&ui, &sessions.lock().unwrap()[idx].clone());
-        refresh_chat_list(&ui, &sessions.lock().unwrap(), idx);
-        save_sessions(&sessions.lock().unwrap(), idx);
+        refresh_sidebar(&ui, &projects.lock().unwrap(), &sessions.lock().unwrap(), idx);
+        save_sessions(&sessions.lock().unwrap(), &projects.lock().unwrap(), idx);
     }
 
     let ui_weak = ui.as_weak();
     let sessions_new = sessions.clone();
+    let projects_new = projects.clone();
     let active_new = active.clone();
     ui.on_new_chat(move || {
         let ui = ui_weak.upgrade().unwrap();
         sessions_new.lock().unwrap().push(ChatSession {
             title: String::new(),
             messages: Vec::new(),
+            project: String::new(),
         });
         let idx = sessions_new.lock().unwrap().len() - 1;
         active_new.set(idx);
@@ -1810,18 +1949,43 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_chat_content_y(0.0);
         let cur = sessions_new.lock().unwrap()[idx].clone();
         load_chat_into_ui(&ui, &cur);
-        refresh_chat_list(&ui, &sessions_new.lock().unwrap(), idx);
-        save_sessions(&sessions_new.lock().unwrap(), idx);
+        refresh_sidebar(&ui, &projects_new.lock().unwrap(), &sessions_new.lock().unwrap(), idx);
+        save_sessions(&sessions_new.lock().unwrap(), &projects_new.lock().unwrap(), idx);
     });
 
     let ui_weak = ui.as_weak();
     let sessions_sel = sessions.clone();
+    let projects_sel = projects.clone();
     let active_sel = active.clone();
-    ui.on_select_chat(move |index| {
+    ui.on_sidebar_click(move |kind, index| {
         if index < 0 {
             return;
         }
         let index = index as usize;
+        if kind == 0 {
+            {
+                let mut st = projects_sel.lock().unwrap();
+                if let Some(p) = st.get_mut(index) {
+                    p.expanded = !p.expanded;
+                }
+            }
+            let ui = ui_weak.upgrade().unwrap();
+            refresh_sidebar(
+                &ui,
+                &projects_sel.lock().unwrap(),
+                &sessions_sel.lock().unwrap(),
+                active_sel.get(),
+            );
+            save_sessions(
+                &sessions_sel.lock().unwrap(),
+                &projects_sel.lock().unwrap(),
+                active_sel.get(),
+            );
+            return;
+        }
+        if kind != 1 && kind != 2 {
+            return;
+        }
         if index >= sessions_sel.lock().unwrap().len() {
             return;
         }
@@ -1832,8 +1996,142 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_chat_content_y(0.0);
         let cur = sessions_sel.lock().unwrap()[index].clone();
         load_chat_into_ui(&ui, &cur);
-        refresh_chat_list(&ui, &sessions_sel.lock().unwrap(), index);
-        save_sessions(&sessions_sel.lock().unwrap(), index);
+        refresh_sidebar(
+            &ui,
+            &projects_sel.lock().unwrap(),
+            &sessions_sel.lock().unwrap(),
+            index,
+        );
+        save_sessions(
+            &sessions_sel.lock().unwrap(),
+            &projects_sel.lock().unwrap(),
+            index,
+        );
+    });
+
+    let ui_weak = ui.as_weak();
+    let sessions_pchat = sessions.clone();
+    let projects_pchat = projects.clone();
+    let active_pchat = active.clone();
+    ui.on_new_project_chat(move |project_index| {
+        if project_index < 0 {
+            return;
+        }
+        let project_index = project_index as usize;
+        let pname = {
+            let st = projects_pchat.lock().unwrap();
+            match st.get(project_index) {
+                Some(p) => p.name.clone(),
+                None => return,
+            }
+        };
+        {
+            let mut st = projects_pchat.lock().unwrap();
+            if let Some(p) = st.get_mut(project_index) {
+                p.expanded = true;
+            }
+        }
+        let ui = ui_weak.upgrade().unwrap();
+        sessions_pchat.lock().unwrap().push(ChatSession {
+            title: String::new(),
+            messages: Vec::new(),
+            project: pname.clone(),
+        });
+        let idx = sessions_pchat.lock().unwrap().len() - 1;
+        active_pchat.set(idx);
+        ui.set_generating(false);
+        ui.set_status("".into());
+        ui.set_chat_content_y(0.0);
+        load_chat_into_ui(
+            &ui,
+            &ChatSession { title: String::new(), messages: Vec::new(), project: pname.clone() },
+        );
+        refresh_sidebar(
+            &ui,
+            &projects_pchat.lock().unwrap(),
+            &sessions_pchat.lock().unwrap(),
+            idx,
+        );
+        save_sessions(
+            &sessions_pchat.lock().unwrap(),
+            &projects_pchat.lock().unwrap(),
+            idx,
+        );
+    });
+
+    let ui_weak = ui.as_weak();
+    let projects_wiz = projects.clone();
+    let sessions_wiz = sessions.clone();
+    let active_wiz = active.clone();
+    ui.on_pick_project_folder(move || ask_dir_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+        .into());
+    ui.on_wizard_advance(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let step = ui.get_wizard_step();
+        let name = ui.get_wizard_name().trim().to_string();
+        if step == 0 {
+            if name.is_empty() {
+                ui.set_wizard_error(trs("Укажите название проекта", "Specify the project name").into());
+                return;
+            }
+            if projects_wiz.lock().unwrap().iter().any(|p| p.name == name) {
+                ui.set_wizard_error(
+                    trs("Проект с таким названием уже существует", "A project with this name already exists").into(),
+                );
+                return;
+            }
+            ui.set_wizard_error("".into());
+            ui.set_wizard_step(1);
+            return;
+        }
+        if step == 1 {
+            ui.set_wizard_error("".into());
+            ui.set_wizard_step(2);
+            return;
+        }
+        let folder = ui.get_wizard_folder().trim().to_string();
+        if !folder.is_empty() && !std::path::Path::new(&folder).is_dir() {
+            ui.set_wizard_error(
+                trs("Папка недоступна — проверьте путь", "Folder is unavailable — check the path").into(),
+            );
+            return;
+        }
+        let description = ui.get_wizard_description().to_string();
+        let instructions = ui.get_wizard_instructions().to_string();
+        projects_wiz.lock().unwrap().push(Project {
+            name: name.clone(),
+            description,
+            instructions,
+            folder,
+            expanded: true,
+        });
+        let pidx = projects_wiz.lock().unwrap().len() - 1;
+        let pname = projects_wiz.lock().unwrap()[pidx].name.clone();
+        sessions_wiz.lock().unwrap().push(ChatSession {
+            title: String::new(),
+            messages: Vec::new(),
+            project: pname.clone(),
+        });
+        let idx = sessions_wiz.lock().unwrap().len() - 1;
+        active_wiz.set(idx);
+        ui.set_generating(false);
+        ui.set_status("".into());
+        ui.set_chat_content_y(0.0);
+        load_chat_into_ui(
+            &ui,
+            &ChatSession { title: String::new(), messages: Vec::new(), project: pname },
+        );
+        refresh_sidebar(&ui, &projects_wiz.lock().unwrap(), &sessions_wiz.lock().unwrap(), idx);
+        save_sessions(&sessions_wiz.lock().unwrap(), &projects_wiz.lock().unwrap(), idx);
+        ui.set_wizard_open(false);
+        ui.set_wizard_step(0);
+        ui.set_wizard_name("".into());
+        ui.set_wizard_description("".into());
+        ui.set_wizard_instructions("".into());
+        ui.set_wizard_folder("".into());
+        ui.set_wizard_error("".into());
     });
 
     let ui_weak = ui.as_weak();
@@ -2046,6 +2344,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let models_send = models.clone();
     let chat_send = chat.clone();
     let sessions_send = sessions.clone();
+    let projects_send = projects.clone();
     let active_send = active.clone();
     let settings_send = app_settings.clone();
     ui.on_send_message(move |text| {
@@ -2091,8 +2390,8 @@ fn main() -> Result<(), slint::PlatformError> {
             agent_status: "".into(),
             agent_running: false,
         });
-        refresh_chat_list(&ui, &sessions_send.lock().unwrap(), send_idx);
-        save_sessions(&sessions_send.lock().unwrap(), send_idx);
+        refresh_sidebar(&ui, &projects_send.lock().unwrap(), &sessions_send.lock().unwrap(), send_idx);
+        save_sessions(&sessions_send.lock().unwrap(), &projects_send.lock().unwrap(), send_idx);
         ui.set_generating(true);
         ui.set_status(trf("Отправка запроса к {}...", "Sending request to {}...", &[&cfg.name]).into());
         let is_code_task = looks_like_code_task(&text);
@@ -2102,7 +2401,21 @@ fn main() -> Result<(), slint::PlatformError> {
                 last.1 = format!("{}\n\n{}", last.1, AGENT_CHAT_SUFFIX);
             }
         }
-        let sys_prompt = system_prompt_for(&settings_send.lock().unwrap(), &cfg.name);
+        let (proj_instr, proj_folder) = {
+            let store = sessions_send.lock().unwrap();
+            let pname = store[send_idx].project.clone();
+            projects_send
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|p| p.name == pname)
+                .map(|p| (p.instructions.clone(), p.folder.clone()))
+                .unwrap_or_default()
+        };
+        let sys_prompt = merge_system_prompts(&[
+            Some(proj_instr),
+            system_prompt_for(&settings_send.lock().unwrap(), &cfg.name),
+        ]);
         let msgs = with_system_prompt(&snapshot, sys_prompt.as_deref());
         let ui_weak2 = ui_weak.clone();
         {
@@ -2118,6 +2431,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let sessions_answer = sessions_send.clone();
         let cancel_run = cancel_send.clone();
         let child_run = child_send.clone();
+        let projects_answer = projects_send.clone();
         thread::spawn(move || {
             let result = request_chat(&cfg, &msgs);
             let _ = slint::invoke_from_event_loop(move || {
@@ -2151,8 +2465,8 @@ fn main() -> Result<(), slint::PlatformError> {
                                     agent_row = Some(row);
                                 }
                             }
-                            refresh_chat_list(&ui, &sessions_answer.lock().unwrap(), active_now);
-                            save_sessions(&sessions_answer.lock().unwrap(), active_now);
+                            refresh_sidebar(&ui, &projects_answer.lock().unwrap(), &sessions_answer.lock().unwrap(), active_now);
+                            save_sessions(&sessions_answer.lock().unwrap(), &projects_answer.lock().unwrap(), active_now);
                             ui.set_status("".into());
                             if let Some(row) = agent_row {
                                 let plan = parse_agent_response(&answer);
@@ -2172,10 +2486,11 @@ fn main() -> Result<(), slint::PlatformError> {
                                     let task_text = format!("{text}\n\n{AGENT_CHAT_SUFFIX}");
                                     let answer_a = answer.clone();
                                     let sys_agent = sys_prompt.clone();
+                                    let base_dir = proj_folder.clone();
                                     thread::spawn(move || {
                                         if let Err(e) = agent_task_new(
                                             &aui, &cancel, &child, &cfg_a, sys_agent.as_deref(),
-                                            &task_text, &answer_a,
+                                            &task_text, &answer_a, Some(base_dir.as_str()),
                                         ) {
                                             aui.log(4, &e);
                                             aui.status(&agent_error_status(&e), false);

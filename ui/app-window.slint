@@ -41,8 +41,11 @@ export struct ChatMsg {
     agent-running: bool,
 }
 
-export struct ChatSessionInfo {
+export struct SidebarItem {
+    kind: int,
     title: string,
+    index: int,
+    active: bool,
 }
 
 export global Theme {
@@ -176,6 +179,24 @@ export global L10n {
         if (s == "Включён") { return "Enabled"; }
         if (s == "код") { return "code"; }
         if (s == "Подключение AI-моделей (OpenAI-совместимый API)") { return "Connect AI models (OpenAI-compatible API)"; }
+        if (s == "Проекты") { return "Projects"; }
+        if (s == "Чаты") { return "Chats"; }
+        if (s == "Создание проекта") { return "Create project"; }
+        if (s == "Название проекта") { return "Project name"; }
+        if (s == "Введите название проекта") { return "Enter project name"; }
+        if (s == "Описание проекта") { return "Project description"; }
+        if (s == "Назначение, цели и контекст проекта...") { return "Purpose, goals and context of the project..."; }
+        if (s == "Инструкции проекта") { return "Project instructions"; }
+        if (s == "Роль нейросети, правила работы, технологии, ограничения...") { return "AI role, working rules, technologies, constraints..."; }
+        if (s == "Папка проекта") { return "Project folder"; }
+        if (s == "Выбрать папку") { return "Choose folder"; }
+        if (s == "Папка не выбрана") { return "No folder selected"; }
+        if (s == "Отмена") { return "Cancel"; }
+        if (s == "Назад") { return "Back"; }
+        if (s == "Далее") { return "Next"; }
+        if (s == "Создать проект") { return "Create project"; }
+        if (s == "Применяется ко всем чатам внутри проекта") { return "Applied to all chats inside the project"; }
+        if (s == "Агент создаёт рабочие папки задач внутри выбранной директории") { return "The agent creates task working folders inside the chosen directory"; }
         return s;
     }
 }
@@ -501,6 +522,40 @@ component FieldInput inherits Rectangle {
                 color: Theme.text-faint;
             }
         }
+    }
+}
+
+component WizardArea inherits Rectangle {
+    in property <string> placeholder;
+    in property <length> area-height: 90px;
+    in-out property <string> text <=> area-input.text;
+
+    height: area-height;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: area-input.has-focus ? Theme.copper : Theme.stroke-soft;
+    background: Theme.row-bg;
+    animate border-color { duration: 120ms; }
+    clip: true;
+
+    area-input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        vertical-alignment: top;
+        font-size: 12px;
+        color: Theme.text;
+        wrap: word-wrap;
+    }
+
+    if area-input.text == "" && !area-input.has-focus: Text {
+        x: 10px;
+        y: 8px;
+        width: parent.width - 20px;
+        text: root.placeholder;
+        font-size: 12px;
+        color: Theme.text-faint;
+        wrap: word-wrap;
     }
 }
 
@@ -2439,8 +2494,15 @@ export component AppWindow inherits Window {
     in-out property <bool> settings-open: false;
     in-out property <[ChatMsg]> chat-history;
     in-out property <bool> generating: false;
-    in-out property <[ChatSessionInfo]> chat-list;
+    in-out property <[SidebarItem]> sidebar-items;
     in-out property <int> active-chat: 0;
+    in-out property <bool> wizard-open: false;
+    in-out property <int> wizard-step: 0;
+    in-out property <string> wizard-name;
+    in-out property <string> wizard-description;
+    in-out property <string> wizard-instructions;
+    in-out property <string> wizard-folder;
+    in-out property <string> wizard-error;
     in-out property <string> settings-page: "models";
     in-out property <bool> theme-dark: true;
     in-out property <bool> lang-en: false;
@@ -2459,7 +2521,10 @@ export component AppWindow inherits Window {
     callback remove-model(int /* index */);
     callback download-file(string /* filename */, string /* code */);
     callback new-chat;
-    callback select-chat(int /* index */);
+    callback sidebar-click(int /* kind: 0 project, 1 project chat, 2 root chat */, int /* index */);
+    callback new-project-chat(int /* project index */);
+    callback pick-project-folder() -> string;
+    callback wizard-advance;
     callback agent-stop;
     callback theme-changed(bool /* dark */);
     callback lang-changed(bool /* english */);
@@ -2546,91 +2611,200 @@ export component AppWindow inherits Window {
 
                 Rectangle { height: 12px; }
 
-                // Новый чат
+                // Раздел «Проекты»
                 Rectangle {
-                    height: 32px;
-                    border-radius: 9px;
-                    border-width: 1px;
-                    border-color: new-chat-area.has-hover ? Theme.copper : Theme.menu-border;
-                    background: new-chat-area.has-hover ? Theme.row-hover : Theme.row-bg;
+                    height: 26px;
+                    border-radius: 8px;
+                    background: proj-head-touch.has-hover ? Theme.row-hover : transparent;
                     animate background { duration: 140ms; }
-                    animate border-color { duration: 140ms; }
 
-                    new-chat-area := TouchArea {
+                    proj-head-touch := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.new-chat(); }
+                        clicked => {
+                            root.wizard-open = true;
+                            root.wizard-step = 0;
+                            root.wizard-name = "";
+                            root.wizard-description = "";
+                            root.wizard-instructions = "";
+                            root.wizard-folder = "";
+                            root.wizard-error = "";
+                        }
                     }
 
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        spacing: 7px;
-                        alignment: start;
+                    Text {
+                        x: 10px;
+                        width: parent.width - 36px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: L10n.tr("Проекты");
+                        font-size: 11px;
+                        font-weight: 700;
+                        overflow: elide;
+                        color: Theme.text-faint;
+                    }
 
-                        Text {
-                            width: 14px;
-                            text: "+";
-                            font-size: 14px;
-                            font-weight: 700;
-                            vertical-alignment: center;
-                            color: new-chat-area.has-hover ? Theme.copper-light : Theme.text-dim;
-                            animate color { duration: 140ms; }
+                    Rectangle {
+                        x: parent.width - 22px;
+                        y: (parent.height - 18px) / 2;
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 5px;
+                        background: proj-plus-touch.has-hover ? Theme.chip-hover : transparent;
+                        visible: proj-head-touch.has-hover;
+                        animate background { duration: 140ms; }
+
+                        proj-plus-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.wizard-open = true;
+                                root.wizard-step = 0;
+                                root.wizard-name = "";
+                                root.wizard-description = "";
+                                root.wizard-instructions = "";
+                                root.wizard-folder = "";
+                                root.wizard-error = "";
+                            }
                         }
 
                         Text {
-                            text: L10n.tr("Новый чат");
-                            font-size: 12px;
-                            font-weight: 600;
+                            width: 100%;
+                            height: 100%;
+                            text: "+";
+                            font-size: 13px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
                             vertical-alignment: center;
-                            color: new-chat-area.has-hover ? Theme.text : Theme.text-dim;
+                            color: proj-plus-touch.has-hover ? Theme.copper-light : Theme.text-dim;
                             animate color { duration: 140ms; }
                         }
                     }
                 }
 
-                Rectangle { height: 10px; }
+                Rectangle { height: 4px; }
 
-                // Список чатов
+                // Проекты и чаты (плоский список)
                 Rectangle {
                     vertical-stretch: 1;
                     clip: true;
 
-                    chat-flick := Flickable {
+                    Flickable {
                         width: 100%;
                         height: 100%;
                         content-width: self.width;
-                        content-height: max(self.height, chats-col.preferred-height);
+                        content-height: max(self.height, side-col.preferred-height);
 
-                        chats-col := VerticalLayout {
+                        side-col := VerticalLayout {
                             padding-bottom: 8px;
-                            spacing: 3px;
+                            spacing: 2px;
 
-                            for c[i] in root.chat-list: Rectangle {
-                                height: 30px;
+                            for it[i] in root.sidebar-items: Rectangle {
+                                height: it.kind == 0 || it.kind == 3 ? 26px : 30px;
                                 border-radius: 8px;
                                 border-width: 1px;
-                                border-color: root.active-chat == i
+                                border-color: it.active && it.kind != 0 && it.kind != 3
                                     ? Theme.user-border
-                                    : (chat-item-touch.has-hover ? Theme.hover-bg : transparent);
-                                background: root.active-chat == i
+                                    : (side-touch.has-hover ? Theme.hover-bg : transparent);
+                                background: it.active && it.kind != 0 && it.kind != 3
                                     ? Theme.row-active
-                                    : (chat-item-touch.has-hover ? Theme.row-hover : transparent);
+                                    : (side-touch.has-hover ? Theme.row-hover : transparent);
                                 animate background { duration: 140ms; }
 
-                                chat-item-touch := TouchArea {
+                                side-touch := TouchArea {
                                     mouse-cursor: pointer;
-                                    clicked => { root.select-chat(i); }
+                                    clicked => { root.sidebar-click(it.kind, it.index); }
+                                }
+
+                                // Иконка папки у проекта
+                                if it.kind == 0: Rectangle {
+                                    x: 10px;
+                                    y: (parent.height - 8px) / 2;
+                                    width: 12px;
+                                    height: 8px;
+                                    border-radius: 2px;
+                                    border-width: 1px;
+                                    border-color: side-touch.has-hover ? Theme.copper : Theme.text-faint;
+                                    animate border-color { duration: 140ms; }
+
+                                    Rectangle {
+                                        x: 0;
+                                        y: -3px;
+                                        width: 5px;
+                                        height: 3px;
+                                        border-radius: 1px;
+                                        border-width: 1px;
+                                        border-color: parent.border-color;
+                                    }
                                 }
 
                                 Text {
-                                    x: 10px;
-                                    width: parent.width - 16px;
+                                    x: it.kind == 0 ? 27px : (it.kind == 1 ? 24px : 10px);
+                                    width: parent.width - (it.kind == 0 ? 40px : (it.kind == 1 ? 34px : 20px));
                                     height: parent.height;
                                     vertical-alignment: center;
-                                    text: c.title == "" ? L10n.tr("Новый чат") : c.title;
-                                    font-size: 11.5px;
+                                    text: it.kind == 3 ? L10n.tr("Чаты")
+                                        : (it.title == "" ? L10n.tr("Новый чат") : it.title);
+                                    font-size: 11px;
+                                    font-weight: it.kind == 0 || it.kind == 3 ? 700 : 400;
                                     overflow: elide;
-                                    color: root.active-chat == i ? Theme.text : Theme.text-dim;
+                                    color: it.active && it.kind != 0 && it.kind != 3 ? Theme.text : Theme.text-dim;
+                                }
+
+                                // «+» у проекта — новый чат внутри проекта
+                                if it.kind == 0: Rectangle {
+                                    x: parent.width - 24px;
+                                    y: (parent.height - 18px) / 2;
+                                    width: 18px;
+                                    height: 18px;
+                                    border-radius: 5px;
+                                    background: side-plus-touch.has-hover ? Theme.chip-hover : transparent;
+                                    visible: side-touch.has-hover;
+                                    animate background { duration: 140ms; }
+
+                                    side-plus-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.new-project-chat(it.index); }
+                                    }
+
+                                    Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: "+";
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        color: side-plus-touch.has-hover ? Theme.copper-light : Theme.text-dim;
+                                        animate color { duration: 140ms; }
+                                    }
+                                }
+
+                                // «+» у заголовка «Чаты» — новый обычный чат
+                                if it.kind == 3: Rectangle {
+                                    x: parent.width - 24px;
+                                    y: (parent.height - 18px) / 2;
+                                    width: 18px;
+                                    height: 18px;
+                                    border-radius: 5px;
+                                    background: side-chats-plus.has-hover ? Theme.chip-hover : transparent;
+                                    visible: side-touch.has-hover;
+                                    animate background { duration: 140ms; }
+
+                                    side-chats-plus := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.new-chat(); }
+                                    }
+
+                                    Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: "+";
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        color: side-chats-plus.has-hover ? Theme.copper-light : Theme.text-dim;
+                                        animate color { duration: 140ms; }
+                                    }
                                 }
                             }
                         }
@@ -2831,6 +3005,271 @@ export component AppWindow inherits Window {
                 select-prompt-model(name) => { root.select-prompt-model(name); }
                 save-model-prompt(name, text, enabled) => { root.save-model-prompt(name, text, enabled); }
                 close => { root.settings-open = false; }
+            }
+        }
+    }
+
+    // ===== Мастер создания проекта =====
+    if root.wizard-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000080;
+
+        // Блокирует клики в нижние слои
+        TouchArea { }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 440px;
+            height: 360px;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.menu-border;
+            background: Theme.card;
+            clip: true;
+
+            wizard-card := VerticalLayout {
+                x: 18px;
+                y: 16px;
+                width: parent.width - 36px;
+                height: parent.height - 32px;
+                spacing: 10px;
+
+                if root.wizard-step == 0: VerticalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: L10n.tr("Создание проекта");
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: Theme.copper-light;
+                    }
+
+                    Text {
+                        text: L10n.tr("Название проекта");
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text-dim;
+                    }
+
+                    FieldInput {
+                        placeholder: L10n.tr("Введите название проекта");
+                        text <=> root.wizard-name;
+                    }
+
+                    Text {
+                        text: L10n.tr("Описание проекта");
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: Theme.text-dim;
+                    }
+
+                    WizardArea {
+                        area-height: 90px;
+                        placeholder: L10n.tr("Назначение, цели и контекст проекта...");
+                        text <=> root.wizard-description;
+                    }
+
+                    if root.wizard-error != "": Text {
+                        text: root.wizard-error;
+                        font-size: 11px;
+                        color: Theme.error;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+
+                        Rectangle {
+                            width: 100px;
+                            height: 32px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: w0-cancel.has-hover ? Theme.copper : Theme.menu-border;
+                            background: w0-cancel.has-hover ? Theme.row-hover : Theme.row-bg;
+                            animate background { duration: 140ms; }
+
+                            w0-cancel := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.wizard-open = false; }
+                            }
+
+                            Text {
+                                text: L10n.tr("Отмена");
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                color: w0-cancel.has-hover ? Theme.text : Theme.text-dim;
+                                animate color { duration: 140ms; }
+                            }
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        CopperButton {
+                            width: 110px;
+                            height: 32px;
+                            label: L10n.tr("Далее");
+                            clicked => { root.wizard-advance(); }
+                        }
+                    }
+                }
+
+                if root.wizard-step == 1: VerticalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: L10n.tr("Инструкции проекта");
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: Theme.copper-light;
+                    }
+
+                    Text {
+                        text: L10n.tr("Применяется ко всем чатам внутри проекта");
+                        font-size: 10.5px;
+                        color: Theme.text-faint;
+                        wrap: word-wrap;
+                    }
+
+                    WizardArea {
+                        area-height: 170px;
+                        placeholder: L10n.tr("Роль нейросети, правила работы, технологии, ограничения...");
+                        text <=> root.wizard-instructions;
+                    }
+
+                    if root.wizard-error != "": Text {
+                        text: root.wizard-error;
+                        font-size: 11px;
+                        color: Theme.error;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+
+                        Rectangle {
+                            width: 100px;
+                            height: 32px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: w1-back.has-hover ? Theme.copper : Theme.menu-border;
+                            background: w1-back.has-hover ? Theme.row-hover : Theme.row-bg;
+                            animate background { duration: 140ms; }
+
+                            w1-back := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.wizard-step = 0; }
+                            }
+
+                            Text {
+                                text: L10n.tr("Назад");
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                color: w1-back.has-hover ? Theme.text : Theme.text-dim;
+                                animate color { duration: 140ms; }
+                            }
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        CopperButton {
+                            width: 110px;
+                            height: 32px;
+                            label: L10n.tr("Далее");
+                            clicked => { root.wizard-advance(); }
+                        }
+                    }
+                }
+
+                if root.wizard-step == 2: VerticalLayout {
+                    spacing: 10px;
+
+                    Text {
+                        text: L10n.tr("Папка проекта");
+                        font-size: 15px;
+                        font-weight: 700;
+                        color: Theme.copper-light;
+                    }
+
+                    Text {
+                        text: L10n.tr("Агент создаёт рабочие папки задач внутри выбранной директории");
+                        font-size: 10.5px;
+                        color: Theme.text-faint;
+                        wrap: word-wrap;
+                    }
+
+                    CopperButton {
+                        width: 140px;
+                        height: 32px;
+                        label: L10n.tr("Выбрать папку");
+                        clicked => { root.wizard-folder = root.pick-project-folder(); }
+                    }
+
+                    Text {
+                        height: 30px;
+                        text: root.wizard-folder == "" ? L10n.tr("Папка не выбрана") : root.wizard-folder;
+                        font-size: 11px;
+                        color: root.wizard-folder == "" ? Theme.text-faint : Theme.text-dim;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if root.wizard-error != "": Text {
+                        text: root.wizard-error;
+                        font-size: 11px;
+                        color: Theme.error;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle { vertical-stretch: 1; }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+
+                        Rectangle {
+                            width: 100px;
+                            height: 32px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: w2-back.has-hover ? Theme.copper : Theme.menu-border;
+                            background: w2-back.has-hover ? Theme.row-hover : Theme.row-bg;
+                            animate background { duration: 140ms; }
+
+                            w2-back := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.wizard-step = 1; }
+                            }
+
+                            Text {
+                                text: L10n.tr("Назад");
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                color: w2-back.has-hover ? Theme.text : Theme.text-dim;
+                                animate color { duration: 140ms; }
+                            }
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        CopperButton {
+                            width: 140px;
+                            height: 32px;
+                            label: L10n.tr("Создать проект");
+                            clicked => { root.wizard-advance(); }
+                        }
+                    }
+                }
             }
         }
     }
