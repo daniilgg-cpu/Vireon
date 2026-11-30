@@ -16,7 +16,8 @@ export struct CodeSpan {
 }
 
 export struct CodeLine {
-    spans: [CodeSpan],
+    text: string,
+    kind: int,
 }
 
 export struct Block {
@@ -135,8 +136,11 @@ export global L10n {
         if (s == "Модели не подключены") { return "No models connected"; }
         if (s == "авто") { return "auto"; }
         if (s == "Подключить") { return "Connect"; }
-        if (s == "Скрыть форму") { return "Hide form"; }
-        if (s == "Обновить список") { return "Refresh list"; }
+        if (s == "Подключение") { return "Connection"; }
+        if (s == "Автоподключение") { return "Auto-connect"; }
+        if (s == "Загрузить список моделей") { return "Load model list"; }
+        if (s == "Сервер с моделями (URL или IP)") { return "Model server (URL or IP)"; }
+        if (s == "Найденные модели добавятся в список автоматически") { return "Discovered models are added to the list automatically"; }
         if (s == "Новая модель") { return "New model"; }
         if (s == "Добавить") { return "Add"; }
         if (s == "Мощность:") { return "Power:"; }
@@ -935,17 +939,16 @@ component CodeBlock inherits Rectangle {
                 code-col := VerticalLayout {
                     spacing: 0;
 
-                    for line in root.code-lines: HorizontalLayout {
-                        for sp in line.spans: Text {
-                            text: sp.text == "" ? " " : sp.text;
-                            font-size: 11px;
-                            font-family: "DejaVu Sans Mono";
-                            color: sp.kind == 1 ? Theme.code-keyword
-                                : sp.kind == 2 ? Theme.code-string
-                                : sp.kind == 3 ? Theme.text-faint
-                                : sp.kind == 4 ? Theme.code-number
-                                : Theme.text;
-                        }
+                    for line in root.code-lines: Text {
+                        vertical-stretch: 0;
+                        text: line.text == "" ? " " : line.text;
+                        font-size: 11.5px;
+                        font-family: "DejaVu Sans Mono";
+                        color: line.kind == 1 ? Theme.code-keyword
+                            : line.kind == 2 ? Theme.code-string
+                            : line.kind == 3 ? Theme.text-faint
+                            : line.kind == 4 ? Theme.code-number
+                            : Theme.text;
                     }
                 }
             }
@@ -1583,11 +1586,12 @@ component SettingsView inherits Rectangle {
     callback close;
 
     property <bool> models-open: true;
-    property <bool> form-open: false;
     property <string> new-name;
     property <string> new-url;
     property <string> new-key;
     property <string> new-power: "Средняя";
+    property <string> auto-url;
+    property <string> auto-key;
     property <bool> def-saved: false;
     property <bool> model-saved: false;
 
@@ -2137,6 +2141,138 @@ component SettingsView inherits Rectangle {
                 if root.models-open: VerticalLayout {
                     spacing: 10px;
 
+                    // Ручное подключение
+                    Rectangle {
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: Theme.stroke-soft;
+                        background: Theme.row-bg;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+
+                            Text {
+                                text: L10n.tr("Подключение");
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: Theme.copper-light;
+                            }
+
+                            FieldInput {
+                                placeholder: L10n.tr("Название (напр. gpt-4o)");
+                                text <=> root.new-name;
+                            }
+                            FieldInput {
+                                placeholder: L10n.tr("Адрес (URL или IP, напр. http://localhost:1234/v1)");
+                                text <=> root.new-url;
+                            }
+                            FieldInput {
+                                placeholder: L10n.tr("API-ключ (необязательно)");
+                                text <=> root.new-key;
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+
+                                Text {
+                                    text: L10n.tr("Мощность:");
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    color: Theme.text-dim;
+                                }
+
+                                PowerSelect {
+                                    value <=> root.new-power;
+                                }
+                            }
+
+                            Rectangle {
+                                height: 32px;
+                                width: 110px;
+                                CopperButton {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    label: L10n.tr("Добавить");
+                                    clicked => {
+                                        root.add-model(root.new-name, root.new-url, root.new-key, root.new-power);
+                                        root.new-name = "";
+                                        root.new-url = "";
+                                        root.new-key = "";
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Автоподключение
+                    Rectangle {
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: Theme.stroke-soft;
+                        background: Theme.row-bg;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                spacing: 8px;
+
+                                Text {
+                                    text: L10n.tr("Автоподключение");
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    color: Theme.copper-light;
+                                }
+
+                                Rectangle {
+                                    width: 44px;
+                                    height: 18px;
+                                    border-radius: 6px;
+                                    background: Theme.badge-bg;
+                                    Text {
+                                        text: L10n.tr("авто");
+                                        font-size: 10px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        color: Theme.copper-light;
+                                    }
+                                }
+                            }
+
+                            FieldInput {
+                                placeholder: L10n.tr("Сервер с моделями (URL или IP)");
+                                text <=> root.auto-url;
+                            }
+                            FieldInput {
+                                placeholder: L10n.tr("API-ключ (необязательно)");
+                                text <=> root.auto-key;
+                            }
+
+                            Rectangle {
+                                height: 32px;
+                                width: 200px;
+                                CopperButton {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    label: L10n.tr("Загрузить список моделей");
+                                    clicked => { root.refresh-models(root.auto-url, root.auto-key); }
+                                }
+                            }
+
+                            Text {
+                                text: L10n.tr("Найденные модели добавятся в список автоматически");
+                                font-size: 11px;
+                                color: Theme.text-faint;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+
+                    // Подключённые модели
                     Text {
                         text: L10n.tr("Подключённые модели");
                         font-size: 12px;
@@ -2200,7 +2336,7 @@ component SettingsView inherits Rectangle {
                                 border-radius: 6px;
                                 background: Theme.badge-bg;
                                 Text {
-                                    text: "авто";
+                                    text: L10n.tr("авто");
                                     font-size: 10px;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
@@ -2245,33 +2381,6 @@ component SettingsView inherits Rectangle {
                         }
                     }
 
-                    HorizontalLayout {
-                        spacing: 10px;
-                        alignment: start;
-
-                        Rectangle {
-                            height: 32px;
-                            width: 130px;
-                            CopperButton {
-                                width: parent.width;
-                                height: parent.height;
-                                label: root.form-open ? L10n.tr("Скрыть форму") : L10n.tr("Подключить");
-                                clicked => { root.form-open = !root.form-open; }
-                            }
-                        }
-
-                        Rectangle {
-                            height: 32px;
-                            width: 140px;
-                            CopperButton {
-                                width: parent.width;
-                                height: parent.height;
-                                label: L10n.tr("Обновить список");
-                                clicked => { root.refresh-models(root.new-url, root.new-key); }
-                            }
-                        }
-                    }
-
                     if root.status != "": Text {
                         text: root.status;
                         font-size: 11.5px;
@@ -2284,71 +2393,6 @@ component SettingsView inherits Rectangle {
                         font-size: 11.5px;
                         color: Theme.error;
                         wrap: word-wrap;
-                    }
-
-                    // Форма добавления модели
-                    if root.form-open: Rectangle {
-                        border-radius: 12px;
-                        border-width: 1px;
-                        border-color: Theme.stroke-soft;
-                        background: Theme.row-bg;
-
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 10px;
-
-                            Text {
-                                text: L10n.tr("Новая модель");
-                                font-size: 13px;
-                                font-weight: 700;
-                                color: Theme.copper-light;
-                            }
-
-                            FieldInput {
-                                placeholder: L10n.tr("Название (напр. gpt-4o)");
-                                text <=> root.new-name;
-                            }
-                            FieldInput {
-                                placeholder: L10n.tr("Адрес (URL или IP, напр. http://localhost:1234/v1)");
-                                text <=> root.new-url;
-                            }
-                            FieldInput {
-                                placeholder: L10n.tr("API-ключ (необязательно)");
-                                text <=> root.new-key;
-                            }
-
-                            HorizontalLayout {
-                                spacing: 10px;
-                                alignment: start;
-
-                                Text {
-                                    text: L10n.tr("Мощность:");
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    color: Theme.text-dim;
-                                }
-
-                                PowerSelect {
-                                    value <=> root.new-power;
-                                }
-                            }
-
-                            Rectangle {
-                                height: 32px;
-                                width: 110px;
-                                CopperButton {
-                                    width: parent.width;
-                                    height: parent.height;
-                                    label: L10n.tr("Добавить");
-                                    clicked => {
-                                        root.add-model(root.new-name, root.new-url, root.new-key, root.new-power);
-                                        root.new-name = "";
-                                        root.new-url = "";
-                                        root.new-key = "";
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
             }
@@ -2586,6 +2630,7 @@ export component AppWindow inherits Window {
 
                     // Кнопка возврата к чатам
                     Rectangle {
+                        vertical-stretch: 0;
                         height: 32px;
                         border-radius: 9px;
                         border-width: 1px;
@@ -2624,9 +2669,10 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    Rectangle { height: 16px; }
+                    Rectangle { vertical-stretch: 0; height: 16px; }
 
                     Text {
+                        vertical-stretch: 0;
                         text: L10n.tr("Общее");
                         font-size: 10.5px;
                         font-weight: 700;
@@ -2634,27 +2680,31 @@ export component AppWindow inherits Window {
                         color: Theme.text-faint;
                     }
 
-                    Rectangle { height: 6px; }
+                    Rectangle { vertical-stretch: 0; height: 6px; }
 
                     NavItem {
+                        vertical-stretch: 0;
                         label: L10n.tr("Тема оформления");
                         active: root.settings-page == "theme";
                         open => { root.settings-page = "theme"; }
                     }
                     NavItem {
+                        vertical-stretch: 0;
                         label: L10n.tr("Язык интерфейса");
                         active: root.settings-page == "lang";
                         open => { root.settings-page = "lang"; }
                     }
                     NavItem {
+                        vertical-stretch: 0;
                         label: L10n.tr("Поведение приложения");
                         active: root.settings-page == "behavior";
                         open => { root.settings-page = "behavior"; }
                     }
 
-                    Rectangle { height: 16px; }
+                    Rectangle { vertical-stretch: 0; height: 16px; }
 
                     Text {
+                        vertical-stretch: 0;
                         text: L10n.tr("Модели");
                         font-size: 10.5px;
                         font-weight: 700;
@@ -2662,18 +2712,22 @@ export component AppWindow inherits Window {
                         color: Theme.text-faint;
                     }
 
-                    Rectangle { height: 6px; }
+                    Rectangle { vertical-stretch: 0; height: 6px; }
 
                     NavItem {
+                        vertical-stretch: 0;
                         label: L10n.tr("Подключённые");
                         active: root.settings-page == "models";
                         open => { root.settings-page = "models"; }
                     }
                     NavItem {
+                        vertical-stretch: 0;
                         label: L10n.tr("Системный промпт");
                         active: root.settings-page == "prompt";
                         open => { root.settings-page = "prompt"; }
                     }
+
+                    Rectangle { vertical-stretch: 1; }
                 }
 
                 // Настройки

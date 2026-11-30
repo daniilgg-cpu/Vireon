@@ -991,9 +991,9 @@ fn highlight_code(code: &str, lang: &str) -> Vec<CodeLine> {
     let mut out: Vec<CodeLine> = Vec::new();
     for line in code.split('\n') {
         let spans = highlight_line(line, hash_cmt, dash_cmt, angle_cmt);
-        out.push(CodeLine {
-            spans: ModelRc::from(Rc::new(VecModel::from(spans))),
-        });
+        let kind = if spans.len() == 1 { spans[0].kind } else { 0 };
+        let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+        out.push(CodeLine { text: text.into(), kind });
     }
     out
 }
@@ -2160,16 +2160,14 @@ mod agent_tests {
     fn highlight_code_kinds() {
         let lines = highlight_code("print(1)  # счётчик", "python");
         assert_eq!(lines.len(), 1);
-        let spans = &lines[0];
-        let kinds: Vec<i32> = spans.spans.iter().map(|sp| sp.kind).collect();
-        assert!(kinds.contains(&4));
-        assert!(kinds.contains(&3));
-        assert!(kinds.contains(&1));
+        assert_eq!(lines[0].text, "print(1)  # счётчик");
+        assert_eq!(lines[0].kind, 0);
+        let lines = highlight_code("# комментарий", "python");
+        assert_eq!(lines[0].text, "# комментарий");
+        assert_eq!(lines[0].kind, 3);
         let lines = highlight_code("let s = \"ok\";", "rust");
-        assert_eq!(lines.len(), 1);
-        let kinds: Vec<i32> = lines[0].spans.iter().map(|sp| sp.kind).collect();
-        assert!(kinds.contains(&2));
-        assert!(kinds.contains(&1));
+        assert_eq!(lines[0].text, "let s = \"ok\";");
+        assert_eq!(lines[0].kind, 0);
     }
 
     #[test]
