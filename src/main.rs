@@ -234,6 +234,16 @@ fn fence_parts(info: &str) -> (String, Option<String>) {
     let first = tokens.next().unwrap_or("").to_string();
     let mut lang = first.clone();
     let mut filename = None;
+    if let Some((l, f)) = first.split_once(':') {
+        if !l.is_empty()
+            && l.chars().all(|c| c.is_ascii_alphanumeric())
+            && looks_like_filename(f.trim_matches('"').trim_matches('\''))
+        {
+            lang = l.to_string();
+            filename = Some(f.trim_matches('"').trim_matches('\'').to_string());
+            return (lang, filename);
+        }
+    }
     for t in tokens {
         if looks_like_filename(t) {
             filename = Some(t.trim_matches('"').trim_matches('\'').to_string());
@@ -270,6 +280,7 @@ fn comment_filename(code: &str) -> Option<String> {
 
 fn parse_markdown(src: &str) -> ModelRc<Block> {
     let mut out: Vec<Block> = Vec::new();
+    let mut trailing: Option<String> = None;
     for (i, seg) in src.split("```").enumerate() {
         if i % 2 == 1 {
             let mut lines = seg.splitn(2, '\n');
@@ -278,6 +289,11 @@ fn parse_markdown(src: &str) -> ModelRc<Block> {
             let (mut lang, mut filename) = fence_parts(&info);
             if filename.is_none() {
                 filename = comment_filename(&code);
+            }
+            if filename.is_none() {
+                filename = trailing.take();
+            } else {
+                trailing = None;
             }
             if filename.is_some() && lang.is_empty() {
                 lang = "код".into();
@@ -289,10 +305,32 @@ fn parse_markdown(src: &str) -> ModelRc<Block> {
                 filename: filename.unwrap_or_default().into(),
             });
         } else {
+            trailing = if seg.trim().is_empty() {
+                trailing
+            } else {
+                trailing_filename(seg)
+            };
             push_text_blocks(seg, &mut out);
         }
     }
     ModelRc::from(Rc::new(VecModel::from(out)))
+}
+
+fn trailing_filename(text: &str) -> Option<String> {
+    let last = text.lines().rev().find(|l| !l.trim().is_empty())?.trim();
+    let t = last
+        .trim_end_matches(':')
+        .trim()
+        .trim_start_matches('*')
+        .trim_end_matches('*')
+        .trim_matches('`')
+        .trim()
+        .to_string();
+    if t.split_whitespace().count() == 1 && looks_like_filename(&t) {
+        Some(t)
+    } else {
+        None
+    }
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -482,7 +520,10 @@ fn load_chat_into_ui(ui: &AppWindow, s: &ChatSession) {
             },
         })
         .collect();
-    ui.set_chat_history(ModelRc::from(Rc::new(VecModel::from(msgs))));
+    let model = ui.get_chat_history();
+    if let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() {
+        vm.set_vec(msgs);
+    }
 }
 
 fn refresh_chat_list(ui: &AppWindow, sessions: &[ChatSession], active: usize) {
