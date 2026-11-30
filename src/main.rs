@@ -295,6 +295,9 @@ fn parse_markdown(src: &str) -> ModelRc<Block> {
             } else {
                 trailing = None;
             }
+            if filename.is_none() {
+                filename = Some(default_filename(&lang));
+            }
             if filename.is_some() && lang.is_empty() {
                 lang = "код".into();
             }
@@ -331,6 +334,48 @@ fn trailing_filename(text: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+fn default_filename(lang: &str) -> String {
+    let ext = match lang.trim().to_ascii_lowercase().as_str() {
+        "python" | "py" | "python3" => "py",
+        "rust" | "rs" => "rs",
+        "javascript" | "js" | "node" => "js",
+        "typescript" | "ts" => "ts",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "scss" => "scss",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yml",
+        "xml" => "xml",
+        "markdown" | "md" => "md",
+        "bash" | "sh" | "shell" | "zsh" => "sh",
+        "powershell" | "ps1" => "ps1",
+        "bat" | "cmd" => "bat",
+        "c" => "c",
+        "h" => "h",
+        "cpp" | "c++" | "cc" | "cxx" => "cpp",
+        "hpp" => "hpp",
+        "java" => "java",
+        "kotlin" | "kt" => "kt",
+        "go" | "golang" => "go",
+        "ruby" | "rb" => "rb",
+        "php" => "php",
+        "sql" => "sql",
+        "swift" => "swift",
+        "dart" => "dart",
+        "lua" => "lua",
+        "csharp" | "cs" | "c#" => "cs",
+        "slint" => "slint",
+        "ini" => "ini",
+        "csv" => "csv",
+        "svg" => "svg",
+        "jsx" => "jsx",
+        "tsx" => "tsx",
+        _ => "txt",
+    };
+    format!("code.{ext}")
 }
 
 fn sanitize_filename(name: &str) -> String {
