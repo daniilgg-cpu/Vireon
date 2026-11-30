@@ -195,12 +195,14 @@ AppWindow
   (`normalize_endpoint` понимает `…/v1`, `…/chat/completions`, голый хост).
 - Yandex Cloud AI Studio (определяется по `yandex.net`/`yandex.cloud` в URL):
   авторизация `Authorization: Api-Key <API_KEY>`, каталог `OpenAI-Project: <Folder ID>`;
-  основной путь — Responses API `POST {base}/responses` (body:
-  `{"model": "gpt://<FOLDER_ID>/<MODEL_NAME>", "input": [{role, content}…], "stream": false}`),
-  парсинг `output_text` / `output[*].content[*].text`; при 404/405/501 — откат на
-  `/v1/chat/completions`; `GET /models` для списка, при 404/405 —
-  `yandexgpt`/`yandexgpt-lite`. Folder ID необязателен: без него заголовок не
-  отправляется и модель передаётся без префикса `gpt://`.
+  основной путь — OpenAI-совместимый `POST {base}/chat/completions` с моделью
+  `gpt://<FOLDER_ID>/<MODEL_NAME>`; Responses API `POST {base}/responses`
+  (body: `{"model": "gpt://…", "input": [{role, content}…], "stream": false}`,
+  парсинг `output_text` / `output[*].content[*].text`) — резерв при 404/405/501;
+  реальные ошибки API (401/403/5xx) возвращаются пользователю без подмены;
+  `GET /models` для списка, при 403/404/405 — базовый список
+  `yandexgpt`/`yandexgpt-lite` с видимым предупреждением в статусе. Без Folder ID
+  (и имени вида `gpt://…`) — ранняя понятная ошибка, запрос не отправляется.
 
 ## 6. Форматы данных
 
@@ -332,10 +334,10 @@ Folder ID, мощность, ручная/авто): сохраняется пр
 - Реальные API-запросы (OpenAI-совместимые), мульти-turn история передаётся
   модели при каждом запросе.
 - Yandex Cloud AI Studio: поле Folder ID в обеих карточках подключения,
-  авторизация `Api-Key`, каталог через `OpenAI-Project`, Responses API
-  (`/responses`) с автоматическим откатом на `/chat/completions`, идентификаторы
-  `gpt://<FOLDER_ID>/<MODEL_NAME>`, список моделей через `GET /models` (при 404/405 —
-  yandexgpt/yandexgpt-lite).
+  авторизация `Api-Key`, каталог через `OpenAI-Project`, основной путь —
+  `/chat/completions` с откатом на Responses API (`/responses`) при 404/405/501,
+  идентификаторы `gpt://<FOLDER_ID>/<MODEL_NAME>`, список моделей через `GET /models`
+  (при 403/404/405 — yandexgpt/yandexgpt-lite с предупреждением).
 - AI-агент (встроен в чат, без вкладки): при ответе с код-блоками автоматически
   сохраняет файлы, ставит зависимости в изолированный `.venv`, запускает
   программу; под ответом — компактная раскрывающаяся панель «Ran N commands»;
@@ -432,3 +434,4 @@ Folder ID, мощность, ручная/авто): сохраняется пр
   сборка единого ответа главным агентом.
 - Прикрепление файлов к сообщению (кнопка-скрепка пока без логики).
 - Копирование через системный буфер (сейчас — скрытый TextInput-прокси).
+17. **Диагностика Yandex Cloud AI Studio (PR #9)** — реальные запросы (ureq-зонд) показали: ключ валиден (без `gpt://` API отвечает 400 «Failed to parse model URI»), но сервис-аккаунт ключа не имеет ролей на каталог (403 rpc PermissionDenied на folder/cloud/organization) — отсюда ошибки GET /models, POST /chat/completions; POST /responses требует роль `ai.assistants.editor` (403 EXEC denied). Исправления в коде: приоритет для Yandex перевёрнут — сначала chat/completions, /responses только при 404/405/501; фолбэк списка моделей расширен на 403 с видимым предупреждением; ранняя ошибка при пустом Folder ID у Yandex-модели.

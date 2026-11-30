@@ -121,7 +121,13 @@ fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String,
         .timeout_write(Duration::from_secs(30))
         .build();
     if is_yandex(&cfg.url) {
-        match request_responses(&agent, cfg, messages) {
+        if cfg.folder.trim().is_empty() && !cfg.name.starts_with("gpt://") {
+            return Err(trs(
+                "Для Yandex Cloud укажите Folder ID в настройках подключения (или имя модели вида gpt://<FOLDER_ID>/<MODEL_NAME>)",
+                "For Yandex Cloud specify Folder ID in connection settings (or a model name like gpt://<FOLDER_ID>/<MODEL_NAME>)",
+            ));
+        }
+        match request_chat_completions(&agent, cfg, messages) {
             Ok(text) => return Ok(text),
             Err(e) => {
                 let endpoint_missing =
@@ -131,6 +137,7 @@ fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String,
                 }
             }
         }
+        return request_responses(&agent, cfg, messages);
     }
     request_chat_completions(&agent, cfg, messages)
 }
@@ -190,12 +197,20 @@ fn request_chat_completions(
     response_text(&v).ok_or_else(|| "Неожиданный формат ответа".to_string())
 }
 
-fn fetch_models(base: &str, key: &str, folder: &str) -> Result<Vec<String>, String> {
+fn fetch_models(base: &str, key: &str, folder: &str) -> Result<(Vec<String>, String), String> {
     match fetch_models_request(base, key, folder) {
-        Ok(list) => Ok(list),
+        Ok(list) => Ok((list, String::new())),
         Err(e) => {
-            if is_yandex(base) && (e.starts_with("HTTP 404") || e.starts_with("HTTP 405")) {
-                Ok(vec!["yandexgpt".to_string(), "yandexgpt-lite".to_string()])
+            let limited = e.starts_with("HTTP 403")
+                || e.starts_with("HTTP 404")
+                || e.starts_with("HTTP 405");
+            if is_yandex(base) && limited {
+                let note = trs(
+                    "Список моделей недоступен, показан базовый список Yandex — причина: ",
+                    "Model list unavailable, showing Yandex default list — reason: ",
+                );
+                let list = vec!["yandexgpt".to_string(), "yandexgpt-lite".to_string()];
+                Ok((list, format!("{}{}", note, e)))
             } else {
                 Err(e)
             }
@@ -2113,7 +2128,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak2.upgrade() {
                     match result {
-                        Ok(list) => {
+                        Ok((list, note)) => {
                             let model_rc = ui.get_connected_models();
                             let Some(vec_model) =
                                 model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
@@ -2150,14 +2165,16 @@ fn main() -> Result<(), slint::PlatformError> {
                                 sync_models_settings(&vec_model, &mut st);
                                 save_settings(&st);
                             }
-                            ui.set_settings_status(
-                                trf(
-                                    "Найдено моделей: {} (всего: {})",
-                                    "Found {} models (total: {})",
-                                    &[&added.to_string(), &vec_model.row_count().to_string()],
-                                )
-                                .into(),
+                            let found = trf(
+                                "Найдено моделей: {} (всего: {})",
+                                "Found {} models (total: {})",
+                                &[&added.to_string(), &vec_model.row_count().to_string()],
                             );
+                            if note.is_empty() {
+                                ui.set_settings_status(found.into());
+                            } else {
+                                ui.set_settings_status(format!("{}; {}", note, found).into());
+                            }
                             if ui.get_selected_model().is_empty() {
                                 if let Some(first) = vec_model.iter().next() {
                                     ui.set_selected_model(first.name.clone());

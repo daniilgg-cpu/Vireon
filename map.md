@@ -34,11 +34,11 @@ Vireon/
 | 72–78 | `yandex_model_uri` | Идентификатор модели Yandex `gpt://<FOLDER_ID>/<MODEL_NAME>` (полный `gpt://…` передаётся как есть; без folder — имя без изменений) |
 | 80–102 | `response_text` | Извлечение текста ответа: `output_text` → `output[*].content[*].text` (Responses API) → `choices[0].message.content` (chat/completions) |
 | 104–116 | `http_err` | Единый формат ошибки сети: `HTTP <код>: <текст>` либо «Сеть: …» |
-| 118–136 | `request_chat` | Единая точка запроса: для Yandex — сначала Responses API (`request_responses`), при 404/405/501 — откат на `/v1/chat/completions`; для остальных провайдеров — сразу chat/completions |
-| 138–163 | `request_responses` | POST `{base}/responses` (Responses API): заголовки `Authorization: Api-Key <ключ>` и `OpenAI-Project: <Folder ID>`, body с моделью `gpt://<folder>/<model>`, `input` = сообщения, `stream: false` |
-| 165–191 | `request_chat_completions` | POST `…/v1/chat/completions`: `Bearer` (для Yandex — `Api-Key`), `OpenAI-Project` для Yandex, парсинг через `response_text` |
-| 193–204 | `fetch_models` | Обёртка над `fetch_models_request`: для Yandex при 404/405 — список по умолчанию `yandexgpt`, `yandexgpt-lite` |
-| 206–269 | `fetch_models_request` | GET `…/v1/models`: `Bearer` (для Yandex — `Api-Key`) + `OpenAI-Project: <Folder ID>`, парсинг `data[].id` |
+| 118–143 | `request_chat` | Единая точка запроса: для Yandex — сначала проверка Folder ID (понятная ошибка, если пуст), затем `/v1/chat/completions` (`request_chat_completions`), при 404/405/501 — откат на Responses API (`request_responses`); реальные ошибки (401/403/5xx) возвращаются пользователю без подмены; для остальных провайдеров — сразу chat/completions |
+| 145–170 | `request_responses` | POST `{base}/responses` (Responses API): заголовки `Authorization: Api-Key <ключ>` и `OpenAI-Project: <Folder ID>`, body с моделью `gpt://<folder>/<model>`, `input` = сообщения, `stream: false` |
+| 172–198 | `request_chat_completions` | POST `…/v1/chat/completions`: `Bearer` (для Yandex — `Api-Key`), `OpenAI-Project` для Yandex, парсинг через `response_text` |
+| 200–219 | `fetch_models` | Обёртка над `fetch_models_request`: возвращает `(список, примечание)`; для Yandex при 403/404/405 — базовый список `yandexgpt`, `yandexgpt-lite` и примечание с исходной ошибкой API (ошибка не скрывается) |
+| 221–284 | `fetch_models_request` | GET `…/v1/models`: `Bearer` (для Yandex — `Api-Key`) + `OpenAI-Project: <Folder ID>`, парсинг `data[].id` |
 | 87–146 | `fetch_models` | GET `…/v1/models`, парсинг `data[].id` — автозагрузка списка моделей провайдера |
 | 271–326 | `inline_clean`, `flush_para`, `push_text_blocks` | Разбор Markdown-текста на блоки: параграфы (kind 0), заголовки `#` (kind 2), inline-элементы (kind 3) |
 | 328–355 | `looks_like_filename` | Белый список ~60 расширений (py, rs, html, toml…); решает, является ли токен именем файла |
@@ -98,7 +98,7 @@ Vireon/
 | `on_set_model_power(index, power)` | Смена мощности подключённой модели (`downcast_ref::<VecModel<ModelInfo>>`); сохранение в settings.json |
 | `on_remove_model(index)` | Удаление модели; если удалили выбранную — сброс выбора; сохранение в settings.json |
 | `on_download_file(filename, code)` | Скачивание файла из код-блока: `ask_save_path` → `std::fs::write` (содержимое без изменений); статус «Файл сохранён: …» |
-| `on_refresh_models(url, key, folder)` | Автозагрузка моделей провайдера (`fetch_models`; для Yandex при недоступном GET /models — список по умолчанию yandexgpt/yandexgpt-lite), в отдельном потоке, мерж с ручными (без дубликатов), бейдж «авто»; сохранение списка в settings.json |
+| `on_refresh_models(url, key, folder)` | Автозагрузка моделей провайдера (`fetch_models`; для Yandex при 403/404/405 GET /models — базовый список yandexgpt/yandexgpt-lite и предупреждение с текстом ошибки API в статусе), в отдельном потоке, мерж с ручными (без дубликатов), бейдж «авто»; сохранение списка в settings.json |
 | `on_send_message(text)` | Отправка: заголовок чата из первого сообщения, push user-сообщения в sessions + UI, snapshot истории; суффикс `AGENT_CHAT_SUFFIX` у последнего user-сообщения — только если `looks_like_code_task` (в sessions хранится оригинал), запрос в фоне (`thread::spawn` + `invoke_from_event_loop`); ответ пишется в чат `send_idx`, а в UI — только если пользователь не переключил чат; если запрос — задача на код (`looks_like_code_task`), в ответе есть код-блоки и агент свободен (`AGENT_BUSY.swap`) — строке ответа задаётся статус «Выполняю…» и запускается `agent_task_new` в фоне |
 | `on_agent_stop()` | Остановка агента (кнопка «■ Остановить» в панели под ответом): cancel-флаг + kill активного child-процесса из слота |
 | `on_theme_changed(dark)` | Смена темы: `apply_theme` + сохранение в settings.json |
