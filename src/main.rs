@@ -641,9 +641,6 @@ fn load_chat_into_ui(ui: &AppWindow, s: &ChatSession) {
             } else {
                 parse_markdown(content)
             },
-            agent_log: ModelRc::from(Rc::new(VecModel::from(Vec::<AgentLogLine>::new()))),
-            agent_status: "".into(),
-            agent_running: false,
         })
         .collect();
     let model = ui.get_chat_history();
@@ -724,14 +721,6 @@ fn scroll_chat_to_bottom(ui: &AppWindow) {
     ui.set_chat_content_y((view - content).min(0.0));
 }
 
-// ---------- AI-агент ----------
-
-const AGENT_MAX_ATTEMPTS: usize = 3;
-const AGENT_RUN_TIMEOUT_SECS: u64 = 120;
-const AGENT_GUI_STOP_SECS: u64 = 3;
-const AGENT_OUTPUT_TAIL: usize = 4000;
-
-static AGENT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static LANG_EN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -1199,667 +1188,6 @@ fn empty_code_lines() -> ModelRc<CodeLine> {
     ModelRc::from(Rc::new(VecModel::from(Vec::<CodeLine>::new())))
 }
 
-fn agent_error_status(e: &str) -> String {
-    let mut line = e.lines().next().unwrap_or("Ошибка").to_string();
-    if line.chars().count() > 80 {
-        line = line.chars().take(80).collect::<String>() + "…";
-    }
-    format!("{}{line}", trs("Ошибка · ", "Error · "))
-}
-
-struct AgentPlan {
-    files: Vec<(String, String)>,
-    install: Vec<String>,
-}
-
-const AGENT_CHAT_SUFFIX: &str = r#"
-
-При ответе соблюдай формат:
-1. Для КАЖДОГО создаваемого файла — отдельный код-блок, где после языка указано имя файла с расширением, например:
-
-```python main.py
-<полный код файла>
-```
-
-2. В самом конце ответа — отдельный код-блок с командами установки библиотек и зависимостей, язык блока — install:
-
-```install
-pip install requests
-```
-
-Если зависимостей нет — явно укажи это: оставь блок install пустым или напиши в нём строку "зависимостей нет".
-Разрешены только команды установки пакетов (pip install). Никаких других системных команд."#;
-
-fn is_display_error(out: &str) -> bool {
-    let low = out.to_lowercase();
-    [
-        "no display",
-        "cannot open display",
-        "couldn't connect to display",
-        "could not connect to display",
-        "no display name",
-        "display environment variable",
-        "tclerror",
-        "qt.qpa.plugin",
-        "cannot open display",
-        "xcb",
-        "egl platform",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
-}
-
-fn looks_like_code_task(text: &str) -> bool {
-    let t = text.to_lowercase();
-    const KEYS: &[&str] = &[
-        "напиши", "написать", "созда", "сдела", "реализу", "разработа", "сгенери",
-        "программ", "скрипт", "код", "приложени", "сайт", "игру", "бота", "функци",
-        "алгоритм", "калькулятор", "write", "create", "make", "build", "implement",
-        "develop", "program", "script", "code", "function", "app", "game", "bot",
-        "website", "generate",
-    ];
-    KEYS.iter().any(|k| t.contains(k))
-}
-
-fn agent_fix_prompt(
-    task: &str,
-    files: &[(String, String)],
-    output: &str,
-    attempt: usize,
-) -> String {
-    let files_txt = files
-        .iter()
-        .map(|(name, code)| format!("--- {name} ---\n{code}"))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let out_tail: String = output.chars().rev().take(AGENT_OUTPUT_TAIL).collect::<String>().chars().rev().collect();
-    format!(
-        r#"Программа завершается с ошибкой. Проанализируй проблему и верни ИСПРАВЛЕННЫЕ ПОЛНЫЕ версии всех файлов в том же формате (код-блоки с именами файлов и блок install, если зависимости изменились). Попытка исправления: {attempt}.
-
-Задача: {task}
-
-Текущие файлы:
-{files_txt}
-
-Вывод программы (stdout и stderr):
-{out_tail}"#
-    )
-}
-
-fn parse_agent_response(md: &str) -> AgentPlan {
-    let mut install: Vec<String> = Vec::new();
-    let mut raw: Vec<(String, Option<String>, String)> = Vec::new();
-    let mut trailing: Option<String> = None;
-    for (i, seg) in md.split("```").enumerate() {
-        if i % 2 == 1 {
-            let mut lines = seg.splitn(2, '\n');
-            let info = lines.next().unwrap_or("").trim().to_string();
-            let code = lines.next().unwrap_or("").trim_end().to_string();
-            let (lang, mut filename) = fence_parts(&info);
-            if filename.is_none() {
-                filename = trailing.take();
-            } else {
-                trailing = None;
-            }
-            raw.push((lang.to_ascii_lowercase(), filename, code));
-        } else {
-            trailing = if seg.trim().is_empty() {
-                trailing
-            } else {
-                trailing_filename(seg)
-            };
-            for line in seg.lines() {
-                agent_collect_install_line(line, &mut install);
-            }
-        }
-    }
-    let code_blocks: Vec<(String, Option<String>, String)> = raw
-        .into_iter()
-        .filter(|(lang, _, code)| {
-            let is_install_lang =
-                matches!(lang.as_str(), "install" | "deps" | "dependencies");
-            let is_shell = matches!(lang.as_str(), "bash" | "sh" | "shell" | "zsh");
-            if is_install_lang {
-                for line in code.lines() {
-                    agent_collect_install_line(line, &mut install);
-                }
-                return false;
-            }
-            if is_shell {
-                for line in code.lines() {
-                    agent_collect_install_line(line, &mut install);
-                }
-                return false;
-            }
-            !code.trim().is_empty()
-        })
-        .collect();
-    let mut files: Vec<(String, String)> = Vec::new();
-    let total = code_blocks.len();
-    for (idx, (lang, filename, code)) in code_blocks.into_iter().enumerate() {
-        let mut name = filename
-            .or_else(|| if total == 1 { Some(default_filename(&lang)) } else { None })
-            .unwrap_or_else(|| format!("file{}.{}", idx + 1, agent_ext_of(&lang)));
-        name = sanitize_filename(&name);
-        if name.is_empty() {
-            name = format!("file{}.txt", idx + 1);
-        }
-        while files.iter().any(|(n, _)| *n == name) {
-            name = agent_unique_name(&name);
-        }
-        files.push((name, code));
-    }
-    install.dedup();
-    AgentPlan { files, install }
-}
-
-fn agent_ext_of(lang: &str) -> String {
-    let f = default_filename(lang);
-    f.trim_start_matches("code.").to_string()
-}
-
-fn agent_unique_name(name: &str) -> String {
-    match name.rfind('.') {
-        Some(dot) if dot > 0 => format!("{}-2{}", &name[..dot], &name[dot..]),
-        _ => format!("{name}-2"),
-    }
-}
-
-fn agent_collect_install_line(line: &str, out: &mut Vec<String>) {
-    let t = line.trim();
-    if t.starts_with("pip install")
-        || t.starts_with("pip3 install")
-        || (t.starts_with("python") && t.contains(" -m pip install"))
-    {
-        out.push(t.to_string());
-    }
-}
-
-fn install_command_args(cmd: &str) -> Option<Vec<String>> {
-    let c = cmd.trim();
-    if c.is_empty() || c.starts_with('#') {
-        return None;
-    }
-    if c.chars().any(|ch| ";|&><`$\\".contains(ch)) {
-        return None;
-    }
-    let toks: Vec<String> = c.split_whitespace().map(str::to_string).collect();
-    match toks[0].as_str() {
-        "pip" | "pip3" => {
-            if toks.len() > 2 && toks[1] == "install" {
-                Some(toks)
-            } else {
-                None
-            }
-        }
-        t if t.starts_with("python") => {
-            if toks.len() > 4 && toks[1] == "-m" && toks[2] == "pip" && toks[3] == "install" {
-                Some(toks)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn agent_tasks_root() -> PathBuf {
-    let root = sessions_file()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .map(|p| p.join("agent"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/vireon-agent"));
-    let _ = std::fs::create_dir_all(&root);
-    root
-}
-
-fn agent_task_dir(base: Option<&str>) -> Result<PathBuf, String> {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let dir = match base {
-        Some(f) if !f.trim().is_empty() => {
-            PathBuf::from(f.trim()).join(format!("vireon-task-{secs}"))
-        }
-        _ => agent_tasks_root().join(format!("task-{secs}")),
-    };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать рабочую папку: {e}"))?;
-    Ok(dir)
-}
-
-fn agent_entry_file(files: &[(String, String)]) -> Option<String> {
-    let py: Vec<&String> = files
-        .iter()
-        .map(|(n, _)| n)
-        .filter(|n| n.ends_with(".py"))
-        .collect();
-    if py.is_empty() {
-        return None;
-    }
-    for pref in ["main.py", "app.py", "run.py"] {
-        if py.iter().any(|n| n.as_str() == pref) {
-            return Some(pref.to_string());
-        }
-    }
-    Some(py[0].clone())
-}
-
-#[derive(Clone)]
-struct AgentUi {
-    ui: slint::Weak<AppWindow>,
-    row: usize,
-    active_chat: usize,
-}
-
-impl AgentUi {
-    fn with_msg(&self, f: impl FnOnce(&mut ChatMsg) + Send + 'static) {
-        let ui = self.ui.clone();
-        let row = self.row;
-        let active_chat = self.active_chat;
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = ui.upgrade() else { return };
-            if ui.get_active_chat() as usize != active_chat {
-                return;
-            }
-            let model = ui.get_chat_history();
-            let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() else {
-                return;
-            };
-            if row >= vm.row_count() {
-                return;
-            }
-            let mut msg = vm.row_data(row).unwrap();
-            f(&mut msg);
-            vm.set_row_data(row, msg);
-        });
-    }
-
-    fn log(&self, kind: i32, text: &str) {
-        let text = text.to_string();
-        self.with_msg(move |msg| {
-            let model = msg.agent_log.clone();
-            if let Some(vm) = model.as_any().downcast_ref::<VecModel<AgentLogLine>>() {
-                vm.push(AgentLogLine {
-                    kind,
-                    text: text.into(),
-                });
-            }
-        });
-    }
-
-    fn status(&self, status: &str, running: bool) {
-        let status = status.to_string();
-        self.with_msg(move |msg| {
-            msg.agent_status = status.into();
-            msg.agent_running = running;
-        });
-    }
-}
-
-fn agent_create_venv(dir: &std::path::Path, ui: &AgentUi) -> Result<(), String> {
-    let venv = dir.join(".venv");
-    if venv.exists() {
-        return Ok(());
-    }
-    ui.log(2, "$ python3 -m venv .venv");
-    let out = Command::new("python3")
-        .args(["-m", "venv", ".venv"])
-        .current_dir(dir)
-        .output()
-        .map_err(|e| format!("{}: {e}", trs("Не удалось запустить python3 (нужен Python 3)", "Failed to run python3 (Python 3 required)")))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{}: {}",
-            trs("Не удалось создать окружение .venv", "Failed to create the .venv environment"),
-            String::from_utf8_lossy(&out.stderr).chars().take(500).collect::<String>()
-        ));
-    }
-    Ok(())
-}
-
-fn agent_install(
-    dir: &std::path::Path,
-    cmd: &str,
-    ui: &AgentUi,
-) -> Result<(), String> {
-    let Some(toks) = install_command_args(cmd) else {
-        ui.log(
-            4,
-            &format!(
-                "{}: {cmd}",
-                trs("Команда заблокирована (разрешён только pip install в .venv)", "Command blocked (only pip install into .venv is allowed)")
-            ),
-        );
-        return Ok(());
-    };
-    let (program, args) = match toks[0].as_str() {
-        "pip" | "pip3" => (dir.join(".venv/bin/pip"), toks[1..].to_vec()),
-        _ => (dir.join(".venv/bin/python"), toks[1..].to_vec()),
-    };
-    if !program.exists() {
-        return Err(format!(
-        "{}: {}",
-        trs("Не найден интерпретатор", "Interpreter not found"),
-        program.display()
-    ));
-    }
-    ui.log(2, &format!("$ {} ({})", toks.join(" "), trs("в .venv", "in .venv")));
-    let out = Command::new(&program)
-        .args(&args)
-        .current_dir(dir)
-        .output()
-        .map_err(|e| format!("{}: {e}", trs("Не удалось выполнить установку", "Failed to run installation")))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    for line in stdout.lines().last().into_iter() {
-        if !line.trim().is_empty() {
-            ui.log(3, line);
-        }
-    }
-    if !out.status.success() {
-        let tail: String = stderr.chars().rev().take(300).collect::<String>().chars().rev().collect();
-        ui.log(4, &format!("{}: {tail}", trs("Установка завершилась с ошибкой", "Installation failed")));
-    }
-    Ok(())
-}
-
-fn agent_run(
-    dir: &std::path::Path,
-    entry: &str,
-    cancel: &std::sync::atomic::AtomicBool,
-    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
-    ui: &AgentUi,
-) -> Result<(i32, String), String> {
-    use std::io::Read;
-    use std::sync::atomic::Ordering;
-    let program = dir.join(".venv/bin/python");
-    if !program.exists() {
-        return Err(trs("Виртуальное окружение .venv не найдено", "The .venv virtual environment was not found").into());
-    }
-    ui.log(2, &format!("$ .venv/bin/python {entry}"));
-    let out = Arc::new(Mutex::new(String::new()));
-    let err_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut child = Command::new(&program)
-        .arg(entry)
-        .current_dir(dir)
-        .env("PYTHONUNBUFFERED", "1")
-        .env("DISPLAY", "")
-        .env("WAYLAND_DISPLAY", "")
-        .env("SDL_VIDEODRIVER", "dummy")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{}: {e}", trs("Не удалось запустить программу", "Failed to start the program")))?;
-    let stdout: Box<dyn Read + Send> = Box::new(child.stdout.take().unwrap());
-    let stderr: Box<dyn Read + Send> = Box::new(child.stderr.take().unwrap());
-    for (reader, kind) in [(stdout, 3), (stderr, 4)] {
-        let ui_p = ui.clone();
-        let out_p = out.clone();
-        let err_p = err_seen.clone();
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let mut reader = reader;
-            loop {
-                buf.clear();
-                let mut byte = [0u8; 1];
-                match reader.read(&mut byte) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if byte[0] == b'\n' {
-                            let line = buf.clone();
-                            if kind == 4 {
-                                err_p.store(true, Ordering::SeqCst);
-                            }
-                            out_p.lock().unwrap().push_str(&line);
-                            out_p.lock().unwrap().push('\n');
-                            ui_p.log(kind, line.trim_end());
-                            buf.clear();
-                        } else {
-                            buf.push(byte[0] as char);
-                        }
-                    }
-                }
-            }
-            if !buf.trim().is_empty() {
-                if kind == 4 {
-                    err_p.store(true, Ordering::SeqCst);
-                }
-                out_p.lock().unwrap().push_str(&buf);
-                ui_p.log(kind, buf.trim_end());
-            }
-        });
-    }
-    *child_slot.lock().unwrap() = Some(child);
-    let start = std::time::Instant::now();
-    let mut cancelled = false;
-    let mut auto_stopped = false;
-    let status = loop {
-        if cancel.load(Ordering::SeqCst) {
-            cancelled = true;
-            break None;
-        }
-        let st = child_slot
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .try_wait()
-            .map_err(|e| format!("{}: {e}", trs("Ошибка ожидания процесса", "Error waiting for the process")))?;
-        if let Some(st) = st {
-            break Some(st);
-        }
-        if start.elapsed() > Duration::from_secs(AGENT_GUI_STOP_SECS) && !err_seen.load(Ordering::SeqCst) {
-            auto_stopped = true;
-            break None;
-        }
-        if start.elapsed() > Duration::from_secs(AGENT_RUN_TIMEOUT_SECS) {
-            ui.log(
-                4,
-                &trf(
-                    "Превышен лимит времени ({}) с — процесс остановлен",
-                    "Time limit exceeded ({}) s — process stopped",
-                    &[&AGENT_RUN_TIMEOUT_SECS.to_string()],
-                ),
-            );
-            break None;
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
-    if let Some(child) = child_slot.lock().unwrap().as_mut() {
-        let _ = child.kill();
-    }
-    if let Some(mut child) = child_slot.lock().unwrap().take() {
-        let _ = child.wait();
-    }
-    *child_slot.lock().unwrap() = None;
-    if cancelled {
-        out.lock().unwrap().push_str(&format!("\n{}\n", trs("выполнение остановлено пользователем", "execution stopped by the user")));
-        return Ok((-1, out.lock().unwrap().clone()));
-    }
-    if auto_stopped {
-        ui.log(
-            6,
-            &trf(
-                "Программа работает без ошибок — тестовый запуск остановлен через {} с",
-                "Program runs without errors — test run stopped after {} s",
-                &[&AGENT_GUI_STOP_SECS.to_string()],
-            ),
-        );
-        return Ok((0, out.lock().unwrap().clone()));
-    }
-    let code = status.and_then(|s| s.code()).unwrap_or(-1);
-    if code == -1 {
-        out.lock().unwrap().push_str(&format!("\n{}\n", trs("превышен лимит времени выполнения", "execution time limit exceeded")));
-    }
-    let text = out.lock().unwrap().clone();
-    if code != 0 && is_display_error(&text) {
-        ui.log(
-            1,
-            &trs(
-                "Окно приложения подавлено (нет доступа к дисплею) — код считается рабочим",
-                "Application window suppressed (no display access) — code treated as working",
-            ),
-        );
-        return Ok((0, text));
-    }
-    Ok((code, text))
-}
-
-fn agent_task_new(
-    ui: &AgentUi,
-    cancel: &std::sync::atomic::AtomicBool,
-    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
-    cfg: &ModelCfg,
-    sys_prompt: Option<&str>,
-    task: &str,
-    first_answer: &str,
-    base_dir: Option<&str>,
-) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
-    let dir = agent_task_dir(base_dir)?;
-    ui.log(0, &trf("Рабочая папка: {}", "Working folder: {}", &[&dir.display().to_string()]));
-    let mut history: Vec<(String, String)> = vec![
-        ("user".into(), task.to_string()),
-        ("assistant".into(), first_answer.to_string()),
-    ];
-    let mut answer = first_answer.to_string();
-    let mut plan = parse_agent_response(first_answer);
-    let mut attempt: usize = 0;
-    let mut commands: usize = 0;
-    let mut venv_ready = false;
-    loop {
-        ui.status(&trs("Выполняю…", "Running…"), true);
-        if plan.files.is_empty() {
-            if attempt >= AGENT_MAX_ATTEMPTS {
-                ui.status(&trs("Ошибка · модель не вернула файлов", "Error · model returned no files"), false);
-                return Err(trs("Модель не вернула файлов — лимит попыток исчерпан", "Model returned no files — attempt limit exhausted").into());
-            }
-            ui.log(4, &trs("Модель не вернула файлов, запрашиваю исправление", "Model returned no files, requesting a fix"));
-            history = vec![
-                ("user".into(), task.to_string()),
-                ("assistant".into(), answer.clone()),
-                (
-                    "user".into(),
-                    agent_fix_prompt(task, &[], &trs("В ответе не было код-блоков с именами файлов.", "The response contained no code blocks with file names."), attempt + 1),
-                ),
-            ];
-            ui.status(
-                &trf("Исправление · попытка {}/{}", "Fixing · attempt {}/{}", &[&(attempt + 1).to_string(), &AGENT_MAX_ATTEMPTS.to_string()]),
-                true,
-            );
-            answer = request_chat(cfg, &with_system_prompt(&history, sys_prompt))?;
-            if cancel.load(Ordering::SeqCst) {
-                ui.status(&trs("Остановлено", "Stopped"), false);
-                return Ok(());
-            }
-            plan = parse_agent_response(&answer);
-            attempt += 1;
-            continue;
-        }
-        for (name, code) in &plan.files {
-            let path = dir.join(name);
-            std::fs::write(&path, code)
-                .map_err(|e| format!("{} {}: {e}", trs("Не удалось записать", "Failed to write"), path.display()))?;
-            ui.log(5, &trf("Файл: {} ({} байт)", "File: {} ({} bytes)", &[name, &code.len().to_string()]));
-        }
-        if !venv_ready {
-            commands += 1;
-            agent_create_venv(&dir, ui)?;
-            venv_ready = true;
-        }
-        if plan.install.is_empty() {
-            ui.log(1, &trs("Зависимости не требуются", "No dependencies required"));
-        }
-        for cmd in &plan.install {
-            commands += 1;
-            agent_install(&dir, cmd, ui)?;
-            if cancel.load(Ordering::SeqCst) {
-                ui.status(&trs("Остановлено", "Stopped"), false);
-                return Ok(());
-            }
-        }
-        let Some(entry) = agent_entry_file(&plan.files) else {
-            if attempt >= AGENT_MAX_ATTEMPTS {
-                ui.status(&trs("Ошибка · нет файла для запуска", "Error · no file to run"), false);
-                return Err(trs("В ответе нет Python-файла для запуска — лимит попыток исчерпан", "No Python file to run in the response — attempt limit exhausted").into());
-            }
-            ui.log(4, &trs("В ответе нет Python-файла для запуска, запрашиваю исправление", "No Python file to run in the response, requesting a fix"));
-            history = vec![
-                ("user".into(), task.to_string()),
-                ("assistant".into(), answer.clone()),
-                (
-                    "user".into(),
-                    agent_fix_prompt(
-                        task,
-                        &plan.files,
-                        &trs("Нет исполняемого Python-файла (нужен main.py).", "No executable Python file (main.py required)."),
-                        attempt + 1,
-                    ),
-                ),
-            ];
-            ui.status(
-                &trf("Исправление · попытка {}/{}", "Fixing · attempt {}/{}", &[&(attempt + 1).to_string(), &AGENT_MAX_ATTEMPTS.to_string()]),
-                true,
-            );
-            answer = request_chat(cfg, &with_system_prompt(&history, sys_prompt))?;
-            if cancel.load(Ordering::SeqCst) {
-                ui.status(&trs("Остановлено", "Stopped"), false);
-                return Ok(());
-            }
-            plan = parse_agent_response(&answer);
-            attempt += 1;
-            continue;
-        };
-        commands += 1;
-        let (code, output) = agent_run(&dir, &entry, cancel, child_slot, ui)?;
-        if cancel.load(Ordering::SeqCst) {
-            ui.status(&trs("Остановлено", "Stopped"), false);
-            return Ok(());
-        }
-        if code == 0 {
-            ui.log(6, &trs("Программа успешно завершилась (код 0)", "Program finished successfully (code 0)"));
-            ui.status(&format!("Ran {commands} commands"), false);
-            return Ok(());
-        }
-        if code < 0 {
-            ui.status(&trs("Ошибка · превышен лимит времени выполнения", "Error · execution time limit exceeded"), false);
-            return Err(format!(
-                "{}\n{output}",
-                trs("Программа не завершилась штатно (таймаут или сбой). Вывод:", "Program did not exit normally (timeout or crash). Output:")
-            ));
-        }
-        ui.log(4, &trf("Программа завершилась с кодом {}", "Program exited with code {}", &[&code.to_string()]));
-        if attempt >= AGENT_MAX_ATTEMPTS {
-            ui.status(&trf("Ошибка · код {}", "Error · code {}", &[&code.to_string()]), false);
-            return Err(trf(
-                "Программа завершилась с кодом {code} — лимит попыток ({max}) исчерпан",
-                "Program exited with code {code} — attempt limit ({max}) exhausted",
-                &[&code.to_string(), &AGENT_MAX_ATTEMPTS.to_string()],
-            ));
-        }
-        ui.log(0, &trf("Отправляю ошибку модели (попытка {}/{})…", "Sending the error to the model (attempt {}/{})…", &[&(attempt + 1).to_string(), &AGENT_MAX_ATTEMPTS.to_string()]));
-        history = vec![
-            ("user".into(), task.to_string()),
-            ("assistant".into(), answer.clone()),
-            (
-                "user".into(),
-                agent_fix_prompt(task, &plan.files, &output, attempt + 1),
-            ),
-        ];
-        ui.status(
-                &trf("Исправление · попытка {}/{}", "Fixing · attempt {}/{}", &[&(attempt + 1).to_string(), &AGENT_MAX_ATTEMPTS.to_string()]),
-                true,
-            );
-        answer = request_chat(cfg, &with_system_prompt(&history, sys_prompt))?;
-        if cancel.load(Ordering::SeqCst) {
-            ui.status(&trs("Остановлено", "Stopped"), false);
-            return Ok(());
-        }
-        plan = parse_agent_response(&answer);
-        attempt += 1;
-    }
-}
-
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
 
@@ -2006,6 +1334,55 @@ fn main() -> Result<(), slint::PlatformError> {
             &sessions_sel.lock().unwrap(),
             &projects_sel.lock().unwrap(),
             index,
+        );
+    });
+
+    let sessions_del = sessions.clone();
+    let projects_del = projects.clone();
+    let active_del = active.clone();
+    let ui_weak_del = ui.as_weak();
+    ui.on_delete_chat(move |kind, index| {
+        if (kind != 1 && kind != 2) || index < 0 {
+            return;
+        }
+        let index = index as usize;
+        let mut st = sessions_del.lock().unwrap();
+        if index >= st.len() {
+            return;
+        }
+        st.remove(index);
+        let new_active = if st.is_empty() {
+            st.push(ChatSession {
+                title: String::new(),
+                messages: Vec::new(),
+                project: String::new(),
+            });
+            0
+        } else if index == active_del.get() {
+            index.min(st.len() - 1)
+        } else if active_del.get() > index {
+            active_del.get() - 1
+        } else {
+            active_del.get()
+        };
+        drop(st);
+        active_del.set(new_active);
+        let ui = ui_weak_del.upgrade().unwrap();
+        ui.set_generating(false);
+        ui.set_status("".into());
+        ui.set_chat_content_y(0.0);
+        let cur = sessions_del.lock().unwrap()[new_active].clone();
+        load_chat_into_ui(&ui, &cur);
+        refresh_sidebar(
+            &ui,
+            &projects_del.lock().unwrap(),
+            &sessions_del.lock().unwrap(),
+            new_active,
+        );
+        save_sessions(
+            &sessions_del.lock().unwrap(),
+            &projects_del.lock().unwrap(),
+            new_active,
         );
     });
 
@@ -2335,11 +1712,6 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
 
-    let agent_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let agent_child = Arc::new(Mutex::new(None::<std::process::Child>));
-    let cancel_send = agent_cancel.clone();
-    let child_send = agent_child.clone();
-
     let ui_weak = ui.as_weak();
     let models_send = models.clone();
     let chat_send = chat.clone();
@@ -2386,22 +1758,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 filename: "".into(),
                 code_lines: empty_code_lines(),
             }]))),
-            agent_log: ModelRc::from(Rc::new(VecModel::from(Vec::<AgentLogLine>::new()))),
-            agent_status: "".into(),
-            agent_running: false,
         });
         refresh_sidebar(&ui, &projects_send.lock().unwrap(), &sessions_send.lock().unwrap(), send_idx);
         save_sessions(&sessions_send.lock().unwrap(), &projects_send.lock().unwrap(), send_idx);
         ui.set_generating(true);
         ui.set_status(trf("Отправка запроса к {}...", "Sending request to {}...", &[&cfg.name]).into());
-        let is_code_task = looks_like_code_task(&text);
-        let mut snapshot = sessions_send.lock().unwrap()[send_idx].messages.clone();
-        if let Some(last) = snapshot.last_mut() {
-            if last.0 == "user" && is_code_task {
-                last.1 = format!("{}\n\n{}", last.1, AGENT_CHAT_SUFFIX);
-            }
-        }
-        let (proj_instr, proj_folder) = {
+        let snapshot = sessions_send.lock().unwrap()[send_idx].messages.clone();
+        let proj_instr = {
             let store = sessions_send.lock().unwrap();
             let pname = store[send_idx].project.clone();
             projects_send
@@ -2409,7 +1772,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .unwrap()
                 .iter()
                 .find(|p| p.name == pname)
-                .map(|p| (p.instructions.clone(), p.folder.clone()))
+                .map(|p| p.instructions.clone())
                 .unwrap_or_default()
         };
         let sys_prompt = merge_system_prompts(&[
@@ -2429,8 +1792,6 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         }
         let sessions_answer = sessions_send.clone();
-        let cancel_run = cancel_send.clone();
-        let child_run = child_send.clone();
         let projects_answer = projects_send.clone();
         thread::spawn(move || {
             let result = request_chat(&cfg, &msgs);
@@ -2448,57 +1809,18 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                             }
                             let active_now = ui.get_active_chat() as usize;
-                            let mut agent_row: Option<usize> = None;
                             if active_now == send_idx {
                                 let model = ui.get_chat_history();
                                 if let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() {
-                                    let row = vm.row_count();
                                     vm.push(ChatMsg {
                                         role: "assistant".into(),
                                         blocks: parse_markdown(&answer),
-                                        agent_log: ModelRc::from(Rc::new(VecModel::from(
-                                            Vec::<AgentLogLine>::new(),
-                                        ))),
-                                        agent_status: "".into(),
-                                        agent_running: false,
                                     });
-                                    agent_row = Some(row);
                                 }
                             }
                             refresh_sidebar(&ui, &projects_answer.lock().unwrap(), &sessions_answer.lock().unwrap(), active_now);
                             save_sessions(&sessions_answer.lock().unwrap(), &projects_answer.lock().unwrap(), active_now);
                             ui.set_status("".into());
-                            if let Some(row) = agent_row {
-                                let plan = parse_agent_response(&answer);
-                                if is_code_task
-                                    && !plan.files.is_empty()
-                                    && !AGENT_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst)
-                                {
-                                    let aui = AgentUi {
-                                        ui: ui_weak2.clone(),
-                                        row,
-                                        active_chat: send_idx,
-                                    };
-                                    aui.status(&trs("Выполняю…", "Running…"), true);
-                                    let cancel = cancel_run.clone();
-                                    let child = child_run.clone();
-                                    let cfg_a = cfg.clone();
-                                    let task_text = format!("{text}\n\n{AGENT_CHAT_SUFFIX}");
-                                    let answer_a = answer.clone();
-                                    let sys_agent = sys_prompt.clone();
-                                    let base_dir = proj_folder.clone();
-                                    thread::spawn(move || {
-                                        if let Err(e) = agent_task_new(
-                                            &aui, &cancel, &child, &cfg_a, sys_agent.as_deref(),
-                                            &task_text, &answer_a, Some(base_dir.as_str()),
-                                        ) {
-                                            aui.log(4, &e);
-                                            aui.status(&agent_error_status(&e), false);
-                                        }
-                                        AGENT_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
-                                    });
-                                }
-                            }
                         }
                         Err(e) => {
                             ui.set_status(trf("Ошибка: {}", "Error: {}", &[&e]).into());
@@ -2515,15 +1837,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             });
         });
-    });
-
-    let cancel_agent = agent_cancel.clone();
-    let child_agent = agent_child.clone();
-    ui.on_agent_stop(move || {
-        cancel_agent.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(child) = child_agent.lock().unwrap().as_mut() {
-            let _ = child.kill();
-        }
     });
 
     let ui_weak = ui.as_weak();
@@ -2619,7 +1932,7 @@ fn main() -> Result<(), slint::PlatformError> {
 }
 
 #[cfg(test)]
-mod agent_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -2644,14 +1957,6 @@ mod agent_tests {
         assert_eq!(vm.row_data(0).unwrap().filename, "code.py");
     }
 
-    #[test]
-    fn display_error_detection() {
-        assert!(is_display_error("_tkinter.TclError: no display name and no $DISPLAY environment variable"));
-        assert!(is_display_error("qt.qpa.plugin: could not connect to display"));
-        assert!(is_display_error("cannot open display"));
-        assert!(!is_display_error("Traceback (most recent call last):\nZeroDivisionError: division by zero"));
-        assert!(!is_display_error(""));
-    }
 
     #[test]
     fn settings_models_roundtrip() {
@@ -2698,17 +2003,6 @@ mod agent_tests {
     }
 
     #[test]
-    fn code_task_detection() {
-        assert!(looks_like_code_task("Напиши калькулятор на Python"));
-        assert!(looks_like_code_task("Создай файл index.html"));
-        assert!(looks_like_code_task("Сделай бота для телеграма"));
-        assert!(looks_like_code_task("write a snake game"));
-        assert!(!looks_like_code_task("Кто ты?"));
-        assert!(!looks_like_code_task("Привет, как дела?"));
-        assert!(!looks_like_code_task("Что ты умеешь?"));
-    }
-
-    #[test]
     fn highlight_code_kinds() {
         let lines = highlight_code("print(1)  # счётчик", "python");
         assert_eq!(lines.len(), 1);
@@ -2720,68 +2014,5 @@ mod agent_tests {
         let lines = highlight_code("let s = \"ok\";", "rust");
         assert_eq!(lines[0].text, "let s = \"ok\";");
         assert_eq!(lines[0].kind, 0);
-    }
-
-    #[test]
-    fn parse_files_and_install() {
-        let md = "Решение ниже.\n\n```python main.py\nprint('hi')\n```\n\n```install\npip install requests\npip install rich\n```\n";
-        let plan = parse_agent_response(md);
-        assert_eq!(plan.files.len(), 1);
-        assert_eq!(plan.files[0].0, "main.py");
-        assert_eq!(plan.files[0].1, "print('hi')");
-        assert_eq!(plan.install, vec!["pip install requests", "pip install rich"]);
-    }
-
-    #[test]
-    fn parse_empty_install_means_no_deps() {
-        let md = "```python main.py\nprint(1)\n```\n\n```install\n# зависимостей нет\n```\n";
-        let plan = parse_agent_response(md);
-        assert_eq!(plan.files.len(), 1);
-        assert!(plan.install.is_empty());
-    }
-
-    #[test]
-    fn parse_without_filename_uses_default() {
-        let md = "```python\nprint(1)\n```\n";
-        let plan = parse_agent_response(md);
-        assert_eq!(plan.files[0].0, "code.py");
-    }
-
-    #[test]
-    fn parse_dedupes_duplicate_names() {
-        let md = "```python main.py\nprint(1)\n```\n```python main.py\nprint(2)\n```\n";
-        let plan = parse_agent_response(md);
-        assert_eq!(plan.files.len(), 2);
-        assert_eq!(plan.files[0].0, "main.py");
-        assert_eq!(plan.files[1].0, "main-2.py");
-    }
-
-    #[test]
-    fn install_args_allowlist() {
-        assert!(install_command_args("pip install requests").is_some());
-        assert!(install_command_args("pip3 install numpy==1.2").is_some());
-        assert!(install_command_args("python3 -m pip install pandas").is_some());
-        assert!(install_command_args("rm -rf /").is_none());
-        assert!(install_command_args("pip").is_none());
-        assert!(install_command_args("pip uninstall requests").is_none());
-        assert!(install_command_args("pip install a; b").is_none());
-        assert!(install_command_args("pip install $(x)").is_none());
-        assert!(install_command_args("# comment").is_none());
-    }
-
-    #[test]
-    fn entry_file_prefers_main() {
-        let files = vec![
-            ("utils.py".to_string(), "".to_string()),
-            ("main.py".to_string(), "".to_string()),
-        ];
-        assert_eq!(agent_entry_file(&files).as_deref(), Some("main.py"));
-        assert!(agent_entry_file(&[("main.rs".to_string(), "".to_string())]).is_none());
-    }
-
-    #[test]
-    fn unique_names() {
-        assert_eq!(agent_unique_name("main.py"), "main-2.py");
-        assert_eq!(agent_unique_name("Makefile"), "Makefile-2");
     }
 }

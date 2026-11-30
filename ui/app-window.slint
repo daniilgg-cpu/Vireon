@@ -28,17 +28,9 @@ export struct Block {
     code-lines: [CodeLine],
 }
 
-export struct AgentLogLine {
-    kind: int,
-    text: string,
-}
-
 export struct ChatMsg {
     role: string,
     blocks: [Block],
-    agent-log: [AgentLogLine],
-    agent-status: string,
-    agent-running: bool,
 }
 
 export struct SidebarItem {
@@ -134,7 +126,6 @@ export global L10n {
         if (s == "Копировать") { return "Copy"; }
         if (s == "Скопировано") { return "Copied"; }
         if (s == "Скачать") { return "Download"; }
-        if (s == "■ Остановить") { return "■ Stop"; }
         if (s == "Подключённые модели") { return "Connected models"; }
         if (s == "Модели не подключены") { return "No models connected"; }
         if (s == "авто") { return "auto"; }
@@ -166,7 +157,7 @@ export global L10n {
         if (s == "Тёмная кофейная тема (по умолчанию)") { return "Dark coffee theme (default)"; }
         if (s == "Светлая тема в той же кофейной гамме") { return "Light theme in the same coffee palette"; }
         if (s == "Промпт отправляется модели сообщением system при каждом запросе.") { return "The prompt is sent to the model as a system message with every request."; }
-        if (s == "Инструкции агента добавляются отдельно и не перезаписываются этим промптом.") { return "Agent instructions are added separately and are not overwritten by this prompt."; }
+        if (s == "Инструкции проекта добавляются отдельно и не перезаписываются этим промптом.") { return "Project instructions are added separately and are not overwritten by this prompt."; }
         if (s == "Выберите модель, чтобы задать ей отдельный промпт") { return "Pick a model to give it its own prompt"; }
         if (s == "Используется общий промпт") { return "Uses the default prompt"; }
         if (s == "Промпт не задан") { return "No prompt set"; }
@@ -196,7 +187,7 @@ export global L10n {
         if (s == "Далее") { return "Next"; }
         if (s == "Создать проект") { return "Create project"; }
         if (s == "Применяется ко всем чатам внутри проекта") { return "Applied to all chats inside the project"; }
-        if (s == "Агент создаёт рабочие папки задач внутри выбранной директории") { return "The agent creates task working folders inside the chosen directory"; }
+        if (s == "Код и файлы проекта создаются в выбранной директории") { return "Project code and files are created in the chosen directory"; }
         return s;
     }
 }
@@ -1098,10 +1089,7 @@ component ChatBubble inherits Rectangle {
     in property <ChatMsg> msg;
     callback copy-request(string /* text */);
     callback download-request(string /* filename */, string /* code */);
-    callback stop-agent;
     property <bool> is-user: root.msg.role == "user";
-    in-out property <bool> agent-open: false;
-
     horizontal-stretch: 0;
     vertical-stretch: 0;
     border-radius: 12px;
@@ -1150,107 +1138,6 @@ component ChatBubble inherits Rectangle {
                 download-request(f, c) => { root.download-request(f, c); }
             }
         }
-
-        // Панель действий агента (как в Mistral Vibe — компактный блок под ответом)
-        if !root.is-user && root.msg.agent-status != "": VerticalLayout {
-            spacing: 6px;
-
-            HorizontalLayout {
-                height: 24px;
-                spacing: 8px;
-                alignment: start;
-
-                Rectangle {
-                    width: agent-head.preferred-width + 16px;
-                    border-radius: 7px;
-                    background: agent-head.has-hover ? Theme.card-hover : transparent;
-                    animate background { duration: 100ms; }
-
-                    agent-head := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.agent-open = !root.agent-open; }
-                    }
-
-                    HorizontalLayout {
-                        padding-left: 8px;
-                        padding-right: 8px;
-                        spacing: 6px;
-
-                        Text {
-                            width: 10px;
-                            vertical-alignment: center;
-                            text: root.agent-open ? "▾" : "▸";
-                            font-size: 10px;
-                            color: Theme.text-faint;
-                        }
-
-                        Text {
-                            vertical-alignment: center;
-                            text: root.msg.agent-status;
-                            font-size: 11.5px;
-                            color: root.msg.agent-running ? Theme.copper-light : Theme.text-faint;
-                            overflow: elide;
-                        }
-                    }
-                }
-
-                if root.msg.agent-running: Rectangle {
-                    width: 96px;
-                    border-radius: 7px;
-                    border-width: 1px;
-                    border-color: stop-a.has-hover ? Theme.error : Theme.stroke-soft;
-                    background: stop-a.has-hover ? Theme.chip-hover : transparent;
-                    animate background { duration: 100ms; }
-
-                    stop-a := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.stop-agent(); }
-                    }
-
-                    Text {
-                        text: L10n.tr("■ Остановить");
-                        font-size: 10.5px;
-                        font-weight: 600;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        color: stop-a.has-hover ? Theme.error : Theme.text-faint;
-                    }
-                }
-            }
-
-            if root.agent-open: Rectangle {
-                height: min(260px, agent-log-col.preferred-height + 20px);
-                border-radius: 9px;
-                border-width: 1px;
-                border-color: Theme.stroke-soft;
-                background: Theme.code-bg;
-                clip: true;
-
-                Flickable {
-                    width: 100%;
-                    height: 100%;
-                    content-width: self.width;
-                    content-height: max(self.height, agent-log-col.preferred-height);
-
-                    agent-log-col := VerticalLayout {
-                        padding: 10px;
-                        spacing: 2px;
-
-                        for l in root.msg.agent-log: Text {
-                            text: l.text;
-                            font-size: 11px;
-                            font-family: "DejaVu Sans Mono";
-                            wrap: word-wrap;
-                            color: l.kind == 0 || l.kind == 5 || l.kind == 6
-                                ? Theme.copper-light
-                                : l.kind == 4 ? Theme.error
-                                : l.kind == 1 ? Theme.text-dim
-                                : Theme.text;
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1267,7 +1154,6 @@ component WelcomeView inherits Rectangle {
     callback select-model(string /* value */);
     callback send-message(string /* text */);
     callback download-request(string /* filename */, string /* code */);
-    callback agent-stop;
 
     out property <length> chat-view-height: flick.height;
     out property <length> chat-content-height: flick.content-height;
@@ -1389,7 +1275,6 @@ component WelcomeView inherits Rectangle {
                                 copy-proxy.copy();
                             }
                             download-request(f, c) => { root.download-request(f, c); }
-                            stop-agent => { root.agent-stop(); }
                         }
                     }
 
@@ -1900,7 +1785,7 @@ component SettingsView inherits Rectangle {
                     }
 
                     Text {
-                        text: L10n.tr("Инструкции агента добавляются отдельно и не перезаписываются этим промптом.");
+                        text: L10n.tr("Инструкции проекта добавляются отдельно и не перезаписываются этим промптом.");
                         font-size: 10.5px;
                         color: Theme.text-faint;
                         wrap: word-wrap;
@@ -2522,10 +2407,10 @@ export component AppWindow inherits Window {
     callback download-file(string /* filename */, string /* code */);
     callback new-chat;
     callback sidebar-click(int /* kind: 0 project, 1 project chat, 2 root chat */, int /* index */);
+    callback delete-chat(int /* kind: 1 project chat, 2 root chat */, int /* index */);
     callback new-project-chat(int /* project index */);
     callback pick-project-folder() -> string;
     callback wizard-advance;
-    callback agent-stop;
     callback theme-changed(bool /* dark */);
     callback lang-changed(bool /* english */);
     callback opts-changed;
@@ -2806,6 +2691,32 @@ export component AppWindow inherits Window {
                                         animate color { duration: 140ms; }
                                     }
                                 }
+
+                                // Кнопка удаления у чатов (внутри проекта и обычных)
+                                if it.kind == 1 || it.kind == 2: Rectangle {
+                                    x: parent.width - 24px;
+                                    y: (parent.height - 18px) / 2;
+                                    width: 18px;
+                                    height: 18px;
+                                    border-radius: 5px;
+                                    background: side-del-touch.has-hover ? Theme.del-hover-bg : transparent;
+                                    visible: side-touch.has-hover;
+                                    animate background { duration: 140ms; }
+
+                                    side-del-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.delete-chat(it.kind, it.index); }
+                                    }
+
+                                    XIcon {
+                                        width: 10px;
+                                        height: 10px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        icon-color: side-del-touch.has-hover ? Theme.error : Theme.text-dim;
+                                        animate icon-color { duration: 140ms; }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2967,7 +2878,6 @@ export component AppWindow inherits Window {
                 visible: !root.settings-open;
                 current-tab: root.current-tab;
                 set-tab(index) => { root.set-tab(index); }
-                agent-stop => { root.agent-stop(); }
                 selected-model: root.selected-model;
                 connected-models: root.connected-models;
                 status: root.status;
@@ -3201,7 +3111,7 @@ export component AppWindow inherits Window {
                     }
 
                     Text {
-                        text: L10n.tr("Агент создаёт рабочие папки задач внутри выбранной директории");
+                        text: L10n.tr("Код и файлы проекта создаются в выбранной директории");
                         font-size: 10.5px;
                         color: Theme.text-faint;
                         wrap: word-wrap;
