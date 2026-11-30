@@ -16,18 +16,21 @@ export struct Block {
     filename: string,
 }
 
+export struct AgentLogLine {
+    kind: int,
+    text: string,
+}
+
 export struct ChatMsg {
     role: string,
     blocks: [Block],
+    agent-log: [AgentLogLine],
+    agent-status: string,
+    agent-running: bool,
 }
 
 export struct ChatSessionInfo {
     title: string,
-}
-
-export struct AgentLogLine {
-    kind: int,
-    text: string,
 }
 
 export global Theme {
@@ -120,16 +123,6 @@ component DownloadIcon inherits Path {
     commands: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4 M7 10l5 5 5-5 M12 15V3";
 }
 
-component AgentIcon inherits Path {
-    in property <color> icon-color: Theme.text-dim;
-    fill: transparent;
-    stroke: root.icon-color;
-    stroke-width: 2px;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    commands: "M13 2L4 14h6l-1 8 9-12h-6l1-8z";
-}
-
 component XIcon inherits Path {
     in property <color> icon-color: Theme.text-dim;
     fill: transparent;
@@ -186,13 +179,6 @@ component TabButton inherits Rectangle {
                 icon-color: root.active ? #ffe9d2 : Theme.text-dim;
             }
             if root.icon-type == 1: ThreadsIcon {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                width: 12px;
-                height: 12px;
-                icon-color: root.active ? #ffe9d2 : Theme.text-dim;
-            }
-            if root.icon-type == 2: AgentIcon {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 width: 12px;
@@ -895,7 +881,9 @@ component ChatBubble inherits Rectangle {
     in property <ChatMsg> msg;
     callback copy-request(string /* text */);
     callback download-request(string /* filename */, string /* code */);
+    callback stop-agent;
     property <bool> is-user: root.msg.role == "user";
+    in-out property <bool> agent-open: false;
 
     horizontal-stretch: 0;
     vertical-stretch: 0;
@@ -942,6 +930,107 @@ component ChatBubble inherits Rectangle {
                 download-request(f, c) => { root.download-request(f, c); }
             }
         }
+
+        // Панель действий агента (как в Mistral Vibe — компактный блок под ответом)
+        if !root.is-user && root.msg.agent-status != "": VerticalLayout {
+            spacing: 6px;
+
+            HorizontalLayout {
+                height: 24px;
+                spacing: 8px;
+                alignment: start;
+
+                Rectangle {
+                    width: agent-head.preferred-width + 16px;
+                    border-radius: 7px;
+                    background: agent-head.has-hover ? Theme.card-hover : transparent;
+                    animate background { duration: 100ms; }
+
+                    agent-head := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.agent-open = !root.agent-open; }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 6px;
+
+                        Text {
+                            width: 10px;
+                            vertical-alignment: center;
+                            text: root.agent-open ? "▾" : "▸";
+                            font-size: 10px;
+                            color: Theme.text-faint;
+                        }
+
+                        Text {
+                            vertical-alignment: center;
+                            text: root.msg.agent-status;
+                            font-size: 11.5px;
+                            color: root.msg.agent-running ? Theme.copper-light : Theme.text-faint;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                if root.msg.agent-running: Rectangle {
+                    width: 96px;
+                    border-radius: 7px;
+                    border-width: 1px;
+                    border-color: stop-a.has-hover ? Theme.error : Theme.stroke-soft;
+                    background: stop-a.has-hover ? #31200f : transparent;
+                    animate background { duration: 100ms; }
+
+                    stop-a := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.stop-agent(); }
+                    }
+
+                    Text {
+                        text: "■ Остановить";
+                        font-size: 10.5px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        color: stop-a.has-hover ? Theme.error : Theme.text-faint;
+                    }
+                }
+            }
+
+            if root.agent-open: Rectangle {
+                height: min(260px, agent-log-col.preferred-height + 20px);
+                border-radius: 9px;
+                border-width: 1px;
+                border-color: Theme.stroke-soft;
+                background: #120b06;
+                clip: true;
+
+                Flickable {
+                    width: 100%;
+                    height: 100%;
+                    content-width: self.width;
+                    content-height: max(self.height, agent-log-col.preferred-height);
+
+                    agent-log-col := VerticalLayout {
+                        padding: 10px;
+                        spacing: 2px;
+
+                        for l in root.msg.agent-log: Text {
+                            text: l.text;
+                            font-size: 11px;
+                            font-family: "DejaVu Sans Mono";
+                            wrap: word-wrap;
+                            color: l.kind == 0 || l.kind == 5 || l.kind == 6
+                                ? Theme.copper-light
+                                : l.kind == 4 ? Theme.error
+                                : l.kind == 1 ? Theme.text-dim
+                                : Theme.text;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -958,6 +1047,7 @@ component WelcomeView inherits Rectangle {
     callback select-model(string /* value */);
     callback send-message(string /* text */);
     callback download-request(string /* filename */, string /* code */);
+    callback agent-stop;
 
     out property <length> chat-view-height: flick.height;
     out property <length> chat-content-height: flick.content-height;
@@ -1079,6 +1169,7 @@ component WelcomeView inherits Rectangle {
                                 copy-proxy.copy();
                             }
                             download-request(f, c) => { root.download-request(f, c); }
+                            stop-agent => { root.agent-stop(); }
                         }
                     }
 
@@ -1533,185 +1624,6 @@ component SettingsView inherits Rectangle {
     }
 }
 
-// ---------- Панель AI-агента ----------
-
-component AgentView inherits Rectangle {
-    in property <string> stage;
-    in property <int> attempt: 0;
-    in property <bool> running: false;
-    in property <bool> can-rerun: false;
-    in property <[AgentLogLine]> log;
-    in-out property <string> task;
-    callback start(string /* task */);
-    callback stop-run;
-    callback rerun;
-    out property <length> log-view-height: log-view.height;
-    out property <length> log-content-height: log-flick.content-height;
-    in-out property <length> log-content-y <=> log-flick.content-y;
-
-    background: @linear-gradient(165deg, #1c1109 0%, #150d07 55%, #0f0904 100%);
-
-    VerticalLayout {
-        padding: 24px;
-        padding-left: 32px;
-        padding-right: 32px;
-        padding-bottom: 16px;
-        spacing: 12px;
-
-        HorizontalLayout {
-            spacing: 10px;
-
-            Text {
-                text: "AI-агент";
-                font-size: 22px;
-                font-weight: 800;
-                vertical-alignment: center;
-                color: @linear-gradient(90deg, #f5c08b 0%, #e08a4c 60%, #c96a32 100%);
-            }
-
-            Rectangle { horizontal-stretch: 1; }
-
-            Text {
-                text: root.stage + (root.attempt > 0 ? " · попытка " + root.attempt : "");
-                font-size: 12px;
-                vertical-alignment: center;
-                color: root.running ? Theme.copper-light : Theme.text-dim;
-                overflow: elide;
-                horizontal-alignment: right;
-            }
-        }
-
-        Rectangle {
-            height: 64px;
-            border-radius: 14px;
-            border-width: 1px;
-            border-color: agent-input.has-focus ? Theme.copper : Theme.stroke;
-            background: @linear-gradient(180deg, #241812 0%, #1d120b 100%);
-            clip: true;
-
-            agent-input := TextInput {
-                x: 14px;
-                y: 10px;
-                width: parent.width - 28px;
-                height: parent.height - 20px;
-                wrap: word-wrap;
-                font-size: 12.5px;
-                color: Theme.text;
-                accepted => {
-                    root.start(agent-input.text);
-                }
-            }
-
-            if agent-input.text == "" && !agent-input.has-focus: Text {
-                x: 14px;
-                y: (parent.height - self.preferred-height) / 2;
-                text: "Опиши программу, которую нужно создать…";
-                font-size: 12.5px;
-                color: Theme.text-faint;
-            }
-        }
-
-        HorizontalLayout {
-            height: 32px;
-            spacing: 8px;
-
-            CopperButton {
-                width: 120px;
-                label: root.running ? "Работает…" : "Запустить агент";
-                clicked => { root.start(agent-input.text); }
-            }
-
-            Rectangle {
-                width: 100px;
-                border-radius: 9px;
-                border-width: 1px;
-                border-color: stop-area.has-hover ? Theme.error : Theme.stroke-soft;
-                background: stop-area.has-hover ? #31200f : #241812;
-                opacity: root.running ? 1 : 0.45;
-                animate background { duration: 100ms; }
-
-                stop-area := TouchArea {
-                    mouse-cursor: root.running ? pointer : default;
-                    clicked => { root.stop-run(); }
-                }
-
-                Text {
-                    text: "Остановить";
-                    font-size: 11px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    color: root.running ? Theme.error : Theme.text-faint;
-                }
-            }
-
-            Rectangle {
-                width: 130px;
-                border-radius: 9px;
-                border-width: 1px;
-                border-color: rerun-area.has-hover ? Theme.copper : Theme.stroke-soft;
-                background: rerun-area.has-hover ? #31200f : #241812;
-                opacity: root.can-rerun && !root.running ? 1 : 0.45;
-                animate background { duration: 100ms; }
-
-                rerun-area := TouchArea {
-                    mouse-cursor: root.can-rerun && !root.running ? pointer : default;
-                    clicked => { root.rerun(); }
-                }
-
-                Text {
-                    text: "Повторить запуск";
-                    font-size: 11px;
-                    font-weight: 600;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                    color: root.can-rerun && !root.running ? Theme.copper-light : Theme.text-faint;
-                }
-            }
-
-            Rectangle { horizontal-stretch: 1; }
-        }
-
-        Rectangle {
-            vertical-stretch: 1;
-            border-radius: 12px;
-            border-width: 1px;
-            border-color: Theme.stroke-soft;
-            background: #120b06;
-            clip: true;
-
-            log-view := Rectangle {
-                width: 100%;
-                height: 100%;
-
-                log-flick := Flickable {
-                    width: 100%;
-                    height: 100%;
-                    content-width: self.width;
-                    content-height: max(self.height, log-col.preferred-height);
-
-                    log-col := VerticalLayout {
-                        padding: 10px;
-                        spacing: 2px;
-
-                        for l in root.log: Text {
-                            text: l.text;
-                            font-size: 11px;
-                            font-family: "DejaVu Sans Mono";
-                            wrap: word-wrap;
-                            color: l.kind == 0 || l.kind == 5 || l.kind == 6
-                                ? Theme.copper-light
-                                : l.kind == 4 ? Theme.error
-                                : l.kind == 1 ? Theme.text-dim
-                                : Theme.text;
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 // ---------- Главное окно ----------
 
 export component AppWindow inherits Window {
@@ -1733,14 +1645,6 @@ export component AppWindow inherits Window {
     in-out property <bool> generating: false;
     in-out property <[ChatSessionInfo]> chat-list;
     in-out property <int> active-chat: 0;
-    in-out property <string> agent-stage: "Ожидание задачи";
-    out property <length> agent-log-view-height: av.log-view-height;
-    out property <length> agent-log-content-height: av.log-content-height;
-    in-out property <length> agent-log-content-y <=> av.log-content-y;
-    in-out property <[AgentLogLine]> agent-log;
-    in-out property <bool> agent-running: false;
-    in-out property <int> agent-attempt: 0;
-    in-out property <bool> agent-can-rerun: false;
 
     callback send-message(string /* text */);
     callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
@@ -1750,9 +1654,7 @@ export component AppWindow inherits Window {
     callback download-file(string /* filename */, string /* code */);
     callback new-chat;
     callback select-chat(int /* index */);
-    callback agent-start(string /* task */);
     callback agent-stop;
-    callback agent-rerun;
 
 
     out property <length> chat-view-height: wv.chat-view-height;
@@ -1815,12 +1717,6 @@ export component AppWindow inherits Window {
                             icon-type: 0;
                             active: root.current-tab == 0;
                             clicked => { root.set-tab(0); }
-                        }
-                        TabButton {
-                            label: "Агент";
-                            icon-type: 2;
-                            active: root.current-tab == 2;
-                            clicked => { root.set-tab(2); }
                         }
                         TabButton {
                             label: "Многопоточность";
@@ -1967,26 +1863,13 @@ export component AppWindow inherits Window {
         Rectangle {
             horizontal-stretch: 1;
 
-            av := AgentView {
-                width: 100%;
-                height: 100%;
-                visible: root.current-tab == 2 && !root.settings-open;
-                stage: root.agent-stage;
-                attempt: root.agent-attempt;
-                running: root.agent-running;
-                can-rerun: root.agent-can-rerun;
-                log: root.agent-log;
-                start(t) => { root.agent-start(t); }
-                stop-run => { root.agent-stop(); }
-                rerun => { root.agent-rerun(); }
-            }
-
             wv := WelcomeView {
                 width: 100%;
                 height: 100%;
-                visible: !root.settings-open && root.current-tab != 2;
+                visible: !root.settings-open;
                 current-tab: root.current-tab;
                 set-tab(index) => { root.set-tab(index); }
+                agent-stop => { root.agent-stop(); }
                 selected-model: root.selected-model;
                 connected-models: root.connected-models;
                 status: root.status;

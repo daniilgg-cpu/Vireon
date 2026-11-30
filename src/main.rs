@@ -563,6 +563,9 @@ fn load_chat_into_ui(ui: &AppWindow, s: &ChatSession) {
             } else {
                 parse_markdown(content)
             },
+            agent_log: ModelRc::from(Rc::new(VecModel::from(Vec::<AgentLogLine>::new()))),
+            agent_status: "".into(),
+            agent_running: false,
         })
         .collect();
     let model = ui.get_chat_history();
@@ -594,33 +597,38 @@ const AGENT_MAX_ATTEMPTS: usize = 3;
 const AGENT_RUN_TIMEOUT_SECS: u64 = 120;
 const AGENT_OUTPUT_TAIL: usize = 4000;
 
+static AGENT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn agent_error_status(e: &str) -> String {
+    let mut line = e.lines().next().unwrap_or("Ошибка").to_string();
+    if line.chars().count() > 80 {
+        line = line.chars().take(80).collect::<String>() + "…";
+    }
+    format!("Ошибка · {line}")
+}
+
 struct AgentPlan {
     files: Vec<(String, String)>,
     install: Vec<String>,
 }
 
-fn agent_prompt(task: &str) -> String {
-    format!(
-        r#"Ты — AI-агент по разработке программ. Задача: {task}
+const AGENT_CHAT_SUFFIX: &str = r#"
 
-Ответь СТРОГО в формате:
-1. Краткое описание решения (1-2 предложения).
-2. Для КАЖДОГО создаваемого файла — отдельный код-блок, где после языка указано имя файла с расширением, например:
+При ответе соблюдай формат:
+1. Для КАЖДОГО создаваемого файла — отдельный код-блок, где после языка указано имя файла с расширением, например:
 
 ```python main.py
 <полный код файла>
 ```
 
-3. В самом конце ответа — отдельный код-блок с командами установки библиотек и зависимостей, язык блока — install:
+2. В самом конце ответа — отдельный код-блок с командами установки библиотек и зависимостей, язык блока — install:
 
 ```install
 pip install requests
 ```
 
 Если зависимостей нет — явно укажи это: оставь блок install пустым или напиши в нём строку "зависимостей нет".
-Разрешены только команды установки пакетов (pip install). Никаких других системных команд."#
-    )
-}
+Разрешены только команды установки пакетов (pip install). Никаких других системных команд."#;
 
 fn agent_fix_prompt(
     task: &str,
@@ -800,82 +808,54 @@ fn agent_entry_file(files: &[(String, String)]) -> Option<String> {
     Some(py[0].clone())
 }
 
-fn agent_find_entry_in_dir(dir: &std::path::Path) -> Result<String, String> {
-    let mut names: Vec<String> = Vec::new();
-    let rd = std::fs::read_dir(dir).map_err(|e| format!("Не удалось открыть папку: {e}"))?;
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if name.ends_with(".py") && name != "requirements.txt" {
-            names.push(name);
-        }
-    }
-    names.sort();
-    for pref in ["main.py", "app.py", "run.py"] {
-        if names.iter().any(|n| n == pref) {
-            return Ok(pref.to_string());
-        }
-    }
-    names.into_iter().next().ok_or_else(|| {
-        "В папке задачи нет Python-файла для запуска".to_string()
-    })
-}
-
 #[derive(Clone)]
 struct AgentUi {
     ui: slint::Weak<AppWindow>,
+    row: usize,
+    active_chat: usize,
 }
 
 impl AgentUi {
-    fn log(&self, kind: i32, text: &str) {
+    fn with_msg(&self, f: impl FnOnce(&mut ChatMsg) + Send + 'static) {
         let ui = self.ui.clone();
-        let text = text.to_string();
+        let row = self.row;
+        let active_chat = self.active_chat;
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui.upgrade() {
-                let _ = ui.get_agent_log().push_row(AgentLogLine {
+            let Some(ui) = ui.upgrade() else { return };
+            if ui.get_active_chat() as usize != active_chat {
+                return;
+            }
+            let model = ui.get_chat_history();
+            let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() else {
+                return;
+            };
+            if row >= vm.row_count() {
+                return;
+            }
+            let mut msg = vm.row_data(row).unwrap();
+            f(&mut msg);
+            vm.set_row_data(row, msg);
+        });
+    }
+
+    fn log(&self, kind: i32, text: &str) {
+        let text = text.to_string();
+        self.with_msg(move |msg| {
+            let model = msg.agent_log.clone();
+            if let Some(vm) = model.as_any().downcast_ref::<VecModel<AgentLogLine>>() {
+                vm.push(AgentLogLine {
                     kind,
                     text: text.into(),
                 });
-                let view = ui.get_agent_log_view_height();
-                let content = ui.get_agent_log_content_height();
-                ui.set_agent_log_content_y((view - content).min(0.0));
             }
         });
     }
 
-    fn stage(&self, stage: &str) {
-        let ui = self.ui.clone();
-        let stage = stage.to_string();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui.upgrade() {
-                ui.set_agent_stage(stage.into());
-            }
-        });
-    }
-
-    fn attempt(&self, n: usize) {
-        let ui = self.ui.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui.upgrade() {
-                ui.set_agent_attempt(n as i32);
-            }
-        });
-    }
-
-    fn running(&self, v: bool) {
-        let ui = self.ui.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui.upgrade() {
-                ui.set_agent_running(v);
-            }
-        });
-    }
-
-    fn can_rerun(&self, v: bool) {
-        let ui = self.ui.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui.upgrade() {
-                ui.set_agent_can_rerun(v);
-            }
+    fn status(&self, status: &str, running: bool) {
+        let status = status.to_string();
+        self.with_msg(move |msg| {
+            msg.agent_status = status.into();
+            msg.agent_running = running;
         });
     }
 }
@@ -1043,78 +1023,78 @@ fn agent_task_new(
     ui: &AgentUi,
     cancel: &std::sync::atomic::AtomicBool,
     child_slot: &Arc<Mutex<Option<std::process::Child>>>,
-    last_dir: &Arc<Mutex<Option<PathBuf>>>,
     cfg: &ModelCfg,
     task: &str,
+    first_answer: &str,
 ) -> Result<(), String> {
     use std::sync::atomic::Ordering;
     let dir = agent_task_dir()?;
-    *last_dir.lock().unwrap() = Some(dir.clone());
     ui.log(0, &format!("Рабочая папка: {}", dir.display()));
-    let mut history: Vec<(String, String)> = vec![("user".into(), agent_prompt(task))];
+    let mut history: Vec<(String, String)> = vec![
+        ("user".into(), task.to_string()),
+        ("assistant".into(), first_answer.to_string()),
+    ];
+    let mut answer = first_answer.to_string();
+    let mut plan = parse_agent_response(first_answer);
     let mut attempt: usize = 0;
+    let mut commands: usize = 0;
     let mut venv_ready = false;
     loop {
-        ui.attempt(attempt);
-        ui.stage(if attempt == 0 {
-            "Запрос к модели"
-        } else {
-            "Запрос исправления к модели"
-        });
-        let answer = request_chat(cfg, &history)?;
-        if cancel.load(Ordering::SeqCst) {
-            ui.stage("Остановлено пользователем");
-            return Ok(());
-        }
-        ui.stage("Разбор ответа");
-        let plan = parse_agent_response(&answer);
+        ui.status("Выполняю…", true);
         if plan.files.is_empty() {
             if attempt >= AGENT_MAX_ATTEMPTS {
+                ui.status("Ошибка · модель не вернула файлов", false);
                 return Err("Модель не вернула файлов — лимит попыток исчерпан".into());
             }
             ui.log(4, "Модель не вернула файлов, запрашиваю исправление");
             history = vec![
-                ("user".into(), agent_prompt(task)),
+                ("user".into(), task.to_string()),
                 ("assistant".into(), answer.clone()),
                 (
                     "user".into(),
                     agent_fix_prompt(task, &[], "В ответе не было код-блоков с именами файлов.", attempt + 1),
                 ),
             ];
+            ui.status(&format!("Исправление · попытка {}/{}", attempt + 1, AGENT_MAX_ATTEMPTS), true);
+            answer = request_chat(cfg, &history)?;
+            if cancel.load(Ordering::SeqCst) {
+                ui.status("Остановлено", false);
+                return Ok(());
+            }
+            plan = parse_agent_response(&answer);
             attempt += 1;
             continue;
         }
-        ui.stage("Сохранение файлов");
         for (name, code) in &plan.files {
             let path = dir.join(name);
             std::fs::write(&path, code)
                 .map_err(|e| format!("Не удалось записать {}: {e}", path.display()))?;
             ui.log(5, &format!("Файл: {} ({} байт)", name, code.len()));
         }
-        ui.can_rerun(true);
         if !venv_ready {
-            ui.stage("Создание окружения");
+            commands += 1;
             agent_create_venv(&dir, ui)?;
             venv_ready = true;
         }
-        ui.stage("Установка зависимостей");
         if plan.install.is_empty() {
             ui.log(1, "Зависимости не требуются");
         }
         for cmd in &plan.install {
+            commands += 1;
             agent_install(&dir, cmd, ui)?;
             if cancel.load(Ordering::SeqCst) {
-                ui.stage("Остановлено пользователем");
+                ui.status("Остановлено", false);
                 return Ok(());
             }
         }
         let Some(entry) = agent_entry_file(&plan.files) else {
             if attempt >= AGENT_MAX_ATTEMPTS {
+                ui.status("Ошибка · нет файла для запуска", false);
                 return Err("В ответе нет Python-файла для запуска — лимит попыток исчерпан".into());
             }
             ui.log(4, "В ответе нет Python-файла для запуска, запрашиваю исправление");
             history = vec![
-                ("user".into(), agent_prompt(task)),
+                ("user".into(), task.to_string()),
                 ("assistant".into(), answer.clone()),
                 (
                     "user".into(),
@@ -1126,108 +1106,58 @@ fn agent_task_new(
                     ),
                 ),
             ];
+            ui.status(&format!("Исправление · попытка {}/{}", attempt + 1, AGENT_MAX_ATTEMPTS), true);
+            answer = request_chat(cfg, &history)?;
+            if cancel.load(Ordering::SeqCst) {
+                ui.status("Остановлено", false);
+                return Ok(());
+            }
+            plan = parse_agent_response(&answer);
             attempt += 1;
             continue;
         };
-        ui.stage("Запуск программы");
+        commands += 1;
         let (code, output) = agent_run(&dir, &entry, cancel, child_slot, ui)?;
         if cancel.load(Ordering::SeqCst) {
-            ui.stage("Остановлено пользователем");
+            ui.status("Остановлено", false);
             return Ok(());
         }
         if code == 0 {
-            ui.stage("Готово");
             ui.log(6, "Программа успешно завершилась (код 0)");
+            ui.status(&format!("Ran {commands} commands"), false);
             return Ok(());
         }
         if code < 0 {
+            ui.status("Ошибка · превышен лимит времени выполнения", false);
             return Err(format!(
-                "Программа не завершилась штатно (таймаут или сбой). Вывод:\n{}",
-                output
+                "Программа не завершилась штатно (таймаут или сбой). Вывод:\n{output}"
             ));
         }
         ui.log(4, &format!("Программа завершилась с кодом {code}"));
         if attempt >= AGENT_MAX_ATTEMPTS {
+            ui.status(&format!("Ошибка · код {code}"), false);
             return Err(format!(
                 "Программа завершилась с кодом {code} — лимит попыток ({AGENT_MAX_ATTEMPTS}) исчерпан"
             ));
         }
-        ui.stage(&format!(
-            "Анализ ошибки (попытка {}/{AGENT_MAX_ATTEMPTS})",
-            attempt + 1
-        ));
+        ui.log(0, &format!("Отправляю ошибку модели (попытка {}/{AGENT_MAX_ATTEMPTS})…", attempt + 1));
         history = vec![
-            ("user".into(), agent_prompt(task)),
+            ("user".into(), task.to_string()),
             ("assistant".into(), answer.clone()),
             (
                 "user".into(),
                 agent_fix_prompt(task, &plan.files, &output, attempt + 1),
             ),
         ];
+        ui.status(&format!("Исправление · попытка {}/{}", attempt + 1, AGENT_MAX_ATTEMPTS), true);
+        answer = request_chat(cfg, &history)?;
+        if cancel.load(Ordering::SeqCst) {
+            ui.status("Остановлено", false);
+            return Ok(());
+        }
+        plan = parse_agent_response(&answer);
         attempt += 1;
     }
-}
-
-fn agent_task_rerun(
-    ui: &AgentUi,
-    cancel: &std::sync::atomic::AtomicBool,
-    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
-    last_dir: &Arc<Mutex<Option<PathBuf>>>,
-) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
-    let dir = last_dir
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or("Нет задачи для повторного запуска")?;
-    let entry = agent_find_entry_in_dir(&dir)?;
-    ui.stage("Запуск программы");
-    let (code, output) = agent_run(&dir, &entry, cancel, child_slot, ui)?;
-    if cancel.load(Ordering::SeqCst) {
-        ui.stage("Остановлено пользователем");
-        return Ok(());
-    }
-    if code == 0 {
-        ui.stage("Готово");
-        ui.log(6, "Программа успешно завершилась (код 0)");
-    } else {
-        ui.log(4, &format!("Программа завершилась с кодом {code}"));
-        ui.stage("Ошибка");
-    }
-    let _ = output;
-    Ok(())
-}
-
-enum AgentMode {
-    New(String),
-    Rerun,
-}
-
-fn agent_drive(
-    ui: AgentUi,
-    cancel: Arc<std::sync::atomic::AtomicBool>,
-    child_slot: Arc<Mutex<Option<std::process::Child>>>,
-    last_dir: Arc<Mutex<Option<PathBuf>>>,
-    cfg: Option<ModelCfg>,
-    mode: AgentMode,
-) {
-    thread::spawn(move || {
-        ui.running(true);
-        let result = match mode {
-            AgentMode::New(task) => match cfg {
-                Some(cfg) => {
-                    agent_task_new(&ui, &cancel, &child_slot, &last_dir, &cfg, &task)
-                }
-                None => Err("Модель не подключена — добавьте её в настройках".into()),
-            },
-            AgentMode::Rerun => agent_task_rerun(&ui, &cancel, &child_slot, &last_dir),
-        };
-        if let Err(e) = result {
-            ui.log(4, &e);
-            ui.stage("Ошибка");
-        }
-        ui.running(false);
-    });
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -1462,6 +1392,11 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
 
+    let agent_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let agent_child = Arc::new(Mutex::new(None::<std::process::Child>));
+    let cancel_send = agent_cancel.clone();
+    let child_send = agent_child.clone();
+
     let ui_weak = ui.as_weak();
     let models_send = models.clone();
     let chat_send = chat.clone();
@@ -1505,12 +1440,20 @@ fn main() -> Result<(), slint::PlatformError> {
                 lang: "".into(),
                 filename: "".into(),
             }]))),
+            agent_log: ModelRc::from(Rc::new(VecModel::from(Vec::<AgentLogLine>::new()))),
+            agent_status: "".into(),
+            agent_running: false,
         });
         refresh_chat_list(&ui, &sessions_send.lock().unwrap(), send_idx);
         save_sessions(&sessions_send.lock().unwrap(), send_idx);
         ui.set_generating(true);
         ui.set_status(format!("Отправка запроса к {}...", cfg.name).into());
-        let snapshot = sessions_send.lock().unwrap()[send_idx].messages.clone();
+        let mut snapshot = sessions_send.lock().unwrap()[send_idx].messages.clone();
+        if let Some(last) = snapshot.last_mut() {
+            if last.0 == "user" {
+                last.1 = format!("{}\n\n{}", last.1, AGENT_CHAT_SUFFIX);
+            }
+        }
         let ui_weak2 = ui_weak.clone();
         {
             let ui_weak_s = ui_weak.clone();
@@ -1521,6 +1464,8 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         }
         let sessions_answer = sessions_send.clone();
+        let cancel_run = cancel_send.clone();
+        let child_run = child_send.clone();
         thread::spawn(move || {
             let result = request_chat(&cfg, &snapshot);
             let _ = slint::invoke_from_event_loop(move || {
@@ -1537,15 +1482,53 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                             }
                             let active_now = ui.get_active_chat() as usize;
+                            let mut agent_row: Option<usize> = None;
                             if active_now == send_idx {
-                                let _ = ui.get_chat_history().push_row(ChatMsg {
-                                    role: "assistant".into(),
-                                    blocks: parse_markdown(&answer),
-                                });
+                                let model = ui.get_chat_history();
+                                if let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() {
+                                    let row = vm.row_count();
+                                    vm.push(ChatMsg {
+                                        role: "assistant".into(),
+                                        blocks: parse_markdown(&answer),
+                                        agent_log: ModelRc::from(Rc::new(VecModel::from(
+                                            Vec::<AgentLogLine>::new(),
+                                        ))),
+                                        agent_status: "".into(),
+                                        agent_running: false,
+                                    });
+                                    agent_row = Some(row);
+                                }
                             }
                             refresh_chat_list(&ui, &sessions_answer.lock().unwrap(), active_now);
                             save_sessions(&sessions_answer.lock().unwrap(), active_now);
                             ui.set_status("".into());
+                            if let Some(row) = agent_row {
+                                let plan = parse_agent_response(&answer);
+                                if !plan.files.is_empty()
+                                    && !AGENT_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    let aui = AgentUi {
+                                        ui: ui_weak2.clone(),
+                                        row,
+                                        active_chat: send_idx,
+                                    };
+                                    aui.status("Выполняю…", true);
+                                    let cancel = cancel_run.clone();
+                                    let child = child_run.clone();
+                                    let cfg_a = cfg.clone();
+                                    let task_text = format!("{text}\n\n{AGENT_CHAT_SUFFIX}");
+                                    let answer_a = answer.clone();
+                                    thread::spawn(move || {
+                                        if let Err(e) = agent_task_new(
+                                            &aui, &cancel, &child, &cfg_a, &task_text, &answer_a,
+                                        ) {
+                                            aui.log(4, &e);
+                                            aui.status(&agent_error_status(&e), false);
+                                        }
+                                        AGENT_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    });
+                                }
+                            }
                         }
                         Err(e) => {
                             ui.set_status(format!("Ошибка: {e}").into());
@@ -1562,48 +1545,6 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
 
-    let agent_log = Rc::new(VecModel::<AgentLogLine>::default());
-    ui.set_agent_log(ModelRc::from(agent_log.clone()));
-    let agent_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let agent_child = Arc::new(Mutex::new(None::<std::process::Child>));
-    let agent_last_dir = Arc::new(Mutex::new(None::<PathBuf>));
-
-    let ui_weak = ui.as_weak();
-    let models_agent = models.clone();
-    let log_agent = agent_log.clone();
-    let cancel_agent = agent_cancel.clone();
-    let child_agent = agent_child.clone();
-    let dir_agent = agent_last_dir.clone();
-    ui.on_agent_start(move |task| {
-        let ui = ui_weak.upgrade().unwrap();
-        let task = task.trim().to_string();
-        if task.is_empty() || ui.get_agent_running() {
-            return;
-        }
-        let selected = ui.get_selected_model().to_string();
-        let cfg = models_agent
-            .iter()
-            .find(|m| m.name.as_str() == selected)
-            .map(|m| ModelCfg {
-                name: m.name.to_string(),
-                url: m.url.to_string(),
-                key: m.key.to_string(),
-            });
-        log_agent.set_vec(vec![]);
-        cancel_agent.store(false, std::sync::atomic::Ordering::SeqCst);
-        ui.set_agent_can_rerun(false);
-        ui.set_agent_attempt(0);
-        agent_drive(
-            AgentUi { ui: ui_weak.clone() },
-            cancel_agent.clone(),
-            child_agent.clone(),
-            dir_agent.clone(),
-            cfg,
-            AgentMode::New(task),
-        );
-    });
-
-    let ui_weak = ui.as_weak();
     let cancel_agent = agent_cancel.clone();
     let child_agent = agent_child.clone();
     ui.on_agent_stop(move || {
@@ -1611,31 +1552,6 @@ fn main() -> Result<(), slint::PlatformError> {
         if let Some(child) = child_agent.lock().unwrap().as_mut() {
             let _ = child.kill();
         }
-        if let Some(ui) = ui_weak.upgrade() {
-            ui.set_agent_stage("Остановка...".into());
-        }
-    });
-
-    let ui_weak = ui.as_weak();
-    let log_agent = agent_log.clone();
-    let cancel_agent = agent_cancel.clone();
-    let child_agent = agent_child.clone();
-    let dir_agent = agent_last_dir.clone();
-    ui.on_agent_rerun(move || {
-        let ui = ui_weak.upgrade().unwrap();
-        if ui.get_agent_running() || !ui.get_agent_can_rerun() {
-            return;
-        }
-        log_agent.set_vec(vec![]);
-        cancel_agent.store(false, std::sync::atomic::Ordering::SeqCst);
-        agent_drive(
-            AgentUi { ui: ui_weak.clone() },
-            cancel_agent.clone(),
-            child_agent.clone(),
-            dir_agent.clone(),
-            None,
-            AgentMode::Rerun,
-        );
     });
 
     ui.run()
