@@ -588,6 +588,648 @@ fn scroll_chat_to_bottom(ui: &AppWindow) {
     ui.set_chat_content_y((view - content).min(0.0));
 }
 
+// ---------- AI-агент ----------
+
+const AGENT_MAX_ATTEMPTS: usize = 3;
+const AGENT_RUN_TIMEOUT_SECS: u64 = 120;
+const AGENT_OUTPUT_TAIL: usize = 4000;
+
+struct AgentPlan {
+    files: Vec<(String, String)>,
+    install: Vec<String>,
+}
+
+fn agent_prompt(task: &str) -> String {
+    format!(
+        r#"Ты — AI-агент по разработке программ. Задача: {task}
+
+Ответь СТРОГО в формате:
+1. Краткое описание решения (1-2 предложения).
+2. Для КАЖДОГО создаваемого файла — отдельный код-блок, где после языка указано имя файла с расширением, например:
+
+```python main.py
+<полный код файла>
+```
+
+3. В самом конце ответа — отдельный код-блок с командами установки библиотек и зависимостей, язык блока — install:
+
+```install
+pip install requests
+```
+
+Если зависимостей нет — явно укажи это: оставь блок install пустым или напиши в нём строку "зависимостей нет".
+Разрешены только команды установки пакетов (pip install). Никаких других системных команд."#
+    )
+}
+
+fn agent_fix_prompt(
+    task: &str,
+    files: &[(String, String)],
+    output: &str,
+    attempt: usize,
+) -> String {
+    let files_txt = files
+        .iter()
+        .map(|(name, code)| format!("--- {name} ---\n{code}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let out_tail: String = output.chars().rev().take(AGENT_OUTPUT_TAIL).collect::<String>().chars().rev().collect();
+    format!(
+        r#"Программа завершается с ошибкой. Проанализируй проблему и верни ИСПРАВЛЕННЫЕ ПОЛНЫЕ версии всех файлов в том же формате (код-блоки с именами файлов и блок install, если зависимости изменились). Попытка исправления: {attempt}.
+
+Задача: {task}
+
+Текущие файлы:
+{files_txt}
+
+Вывод программы (stdout и stderr):
+{out_tail}"#
+    )
+}
+
+fn parse_agent_response(md: &str) -> AgentPlan {
+    let mut install: Vec<String> = Vec::new();
+    let mut raw: Vec<(String, Option<String>, String)> = Vec::new();
+    let mut trailing: Option<String> = None;
+    for (i, seg) in md.split("```").enumerate() {
+        if i % 2 == 1 {
+            let mut lines = seg.splitn(2, '\n');
+            let info = lines.next().unwrap_or("").trim().to_string();
+            let code = lines.next().unwrap_or("").trim_end().to_string();
+            let (lang, mut filename) = fence_parts(&info);
+            if filename.is_none() {
+                filename = trailing.take();
+            } else {
+                trailing = None;
+            }
+            raw.push((lang.to_ascii_lowercase(), filename, code));
+        } else {
+            trailing = if seg.trim().is_empty() {
+                trailing
+            } else {
+                trailing_filename(seg)
+            };
+            for line in seg.lines() {
+                agent_collect_install_line(line, &mut install);
+            }
+        }
+    }
+    let code_blocks: Vec<(String, Option<String>, String)> = raw
+        .into_iter()
+        .filter(|(lang, _, code)| {
+            let is_install_lang =
+                matches!(lang.as_str(), "install" | "deps" | "dependencies");
+            let is_shell = matches!(lang.as_str(), "bash" | "sh" | "shell" | "zsh");
+            if is_install_lang {
+                for line in code.lines() {
+                    agent_collect_install_line(line, &mut install);
+                }
+                return false;
+            }
+            if is_shell {
+                for line in code.lines() {
+                    agent_collect_install_line(line, &mut install);
+                }
+                return false;
+            }
+            !code.trim().is_empty()
+        })
+        .collect();
+    let mut files: Vec<(String, String)> = Vec::new();
+    let total = code_blocks.len();
+    for (idx, (lang, filename, code)) in code_blocks.into_iter().enumerate() {
+        let mut name = filename
+            .or_else(|| if total == 1 { Some(default_filename(&lang)) } else { None })
+            .unwrap_or_else(|| format!("file{}.{}", idx + 1, agent_ext_of(&lang)));
+        name = sanitize_filename(&name);
+        if name.is_empty() {
+            name = format!("file{}.txt", idx + 1);
+        }
+        while files.iter().any(|(n, _)| *n == name) {
+            name = agent_unique_name(&name);
+        }
+        files.push((name, code));
+    }
+    install.dedup();
+    AgentPlan { files, install }
+}
+
+fn agent_ext_of(lang: &str) -> String {
+    let f = default_filename(lang);
+    f.trim_start_matches("code.").to_string()
+}
+
+fn agent_unique_name(name: &str) -> String {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 => format!("{}-2{}", &name[..dot], &name[dot..]),
+        _ => format!("{name}-2"),
+    }
+}
+
+fn agent_collect_install_line(line: &str, out: &mut Vec<String>) {
+    let t = line.trim();
+    if t.starts_with("pip install")
+        || t.starts_with("pip3 install")
+        || (t.starts_with("python") && t.contains(" -m pip install"))
+    {
+        out.push(t.to_string());
+    }
+}
+
+fn install_command_args(cmd: &str) -> Option<Vec<String>> {
+    let c = cmd.trim();
+    if c.is_empty() || c.starts_with('#') {
+        return None;
+    }
+    if c.chars().any(|ch| ";|&><`$\\".contains(ch)) {
+        return None;
+    }
+    let toks: Vec<String> = c.split_whitespace().map(str::to_string).collect();
+    match toks[0].as_str() {
+        "pip" | "pip3" => {
+            if toks.len() > 2 && toks[1] == "install" {
+                Some(toks)
+            } else {
+                None
+            }
+        }
+        t if t.starts_with("python") => {
+            if toks.len() > 4 && toks[1] == "-m" && toks[2] == "pip" && toks[3] == "install" {
+                Some(toks)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn agent_tasks_root() -> PathBuf {
+    let root = sessions_file()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .map(|p| p.join("agent"))
+        .unwrap_or_else(|| PathBuf::from("/tmp/vireon-agent"));
+    let _ = std::fs::create_dir_all(&root);
+    root
+}
+
+fn agent_task_dir() -> Result<PathBuf, String> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dir = agent_tasks_root().join(format!("task-{secs}"));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать рабочую папку: {e}"))?;
+    Ok(dir)
+}
+
+fn agent_entry_file(files: &[(String, String)]) -> Option<String> {
+    let py: Vec<&String> = files
+        .iter()
+        .map(|(n, _)| n)
+        .filter(|n| n.ends_with(".py"))
+        .collect();
+    if py.is_empty() {
+        return None;
+    }
+    for pref in ["main.py", "app.py", "run.py"] {
+        if py.iter().any(|n| n.as_str() == pref) {
+            return Some(pref.to_string());
+        }
+    }
+    Some(py[0].clone())
+}
+
+fn agent_find_entry_in_dir(dir: &std::path::Path) -> Result<String, String> {
+    let mut names: Vec<String> = Vec::new();
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("Не удалось открыть папку: {e}"))?;
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.ends_with(".py") && name != "requirements.txt" {
+            names.push(name);
+        }
+    }
+    names.sort();
+    for pref in ["main.py", "app.py", "run.py"] {
+        if names.iter().any(|n| n == pref) {
+            return Ok(pref.to_string());
+        }
+    }
+    names.into_iter().next().ok_or_else(|| {
+        "В папке задачи нет Python-файла для запуска".to_string()
+    })
+}
+
+#[derive(Clone)]
+struct AgentUi {
+    ui: slint::Weak<AppWindow>,
+}
+
+impl AgentUi {
+    fn log(&self, kind: i32, text: &str) {
+        let ui = self.ui.clone();
+        let text = text.to_string();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                let _ = ui.get_agent_log().push_row(AgentLogLine {
+                    kind,
+                    text: text.into(),
+                });
+                let view = ui.get_agent_log_view_height();
+                let content = ui.get_agent_log_content_height();
+                ui.set_agent_log_content_y((view - content).min(0.0));
+            }
+        });
+    }
+
+    fn stage(&self, stage: &str) {
+        let ui = self.ui.clone();
+        let stage = stage.to_string();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.set_agent_stage(stage.into());
+            }
+        });
+    }
+
+    fn attempt(&self, n: usize) {
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.set_agent_attempt(n as i32);
+            }
+        });
+    }
+
+    fn running(&self, v: bool) {
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.set_agent_running(v);
+            }
+        });
+    }
+
+    fn can_rerun(&self, v: bool) {
+        let ui = self.ui.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.set_agent_can_rerun(v);
+            }
+        });
+    }
+}
+
+fn agent_create_venv(dir: &std::path::Path, ui: &AgentUi) -> Result<(), String> {
+    let venv = dir.join(".venv");
+    if venv.exists() {
+        return Ok(());
+    }
+    ui.log(2, "$ python3 -m venv .venv");
+    let out = Command::new("python3")
+        .args(["-m", "venv", ".venv"])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("Не удалось запустить python3 (нужен Python 3): {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "Не удалось создать окружение .venv: {}",
+            String::from_utf8_lossy(&out.stderr).chars().take(500).collect::<String>()
+        ));
+    }
+    Ok(())
+}
+
+fn agent_install(
+    dir: &std::path::Path,
+    cmd: &str,
+    ui: &AgentUi,
+) -> Result<(), String> {
+    let Some(toks) = install_command_args(cmd) else {
+        ui.log(
+            4,
+            &format!(
+                "Команда заблокирована (разрешён только pip install в .venv): {cmd}"
+            ),
+        );
+        return Ok(());
+    };
+    let (program, args) = match toks[0].as_str() {
+        "pip" | "pip3" => (dir.join(".venv/bin/pip"), toks[1..].to_vec()),
+        _ => (dir.join(".venv/bin/python"), toks[1..].to_vec()),
+    };
+    if !program.exists() {
+        return Err(format!("Не найден интерпретатор: {}", program.display()));
+    }
+    ui.log(2, &format!("$ {} (в .venv)", toks.join(" ")));
+    let out = Command::new(&program)
+        .args(&args)
+        .current_dir(dir)
+        .output()
+        .map_err(|e| format!("Не удалось выполнить установку: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for line in stdout.lines().last().into_iter() {
+        if !line.trim().is_empty() {
+            ui.log(3, line);
+        }
+    }
+    if !out.status.success() {
+        let tail: String = stderr.chars().rev().take(300).collect::<String>().chars().rev().collect();
+        ui.log(4, &format!("Установка завершилась с ошибкой: {tail}"));
+    }
+    Ok(())
+}
+
+fn agent_run(
+    dir: &std::path::Path,
+    entry: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
+    ui: &AgentUi,
+) -> Result<(i32, String), String> {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    let program = dir.join(".venv/bin/python");
+    if !program.exists() {
+        return Err("Виртуальное окружение .venv не найдено".into());
+    }
+    ui.log(2, &format!("$ .venv/bin/python {entry}"));
+    let out = Arc::new(Mutex::new(String::new()));
+    let mut child = Command::new(&program)
+        .arg(entry)
+        .current_dir(dir)
+        .env("PYTHONUNBUFFERED", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить программу: {e}"))?;
+    let stdout: Box<dyn Read + Send> = Box::new(child.stdout.take().unwrap());
+    let stderr: Box<dyn Read + Send> = Box::new(child.stderr.take().unwrap());
+    for (reader, kind) in [(stdout, 3), (stderr, 4)] {
+        let ui_p = ui.clone();
+        let out_p = out.clone();
+        thread::spawn(move || {
+            let mut buf = String::new();
+            let mut reader = reader;
+            loop {
+                buf.clear();
+                let mut byte = [0u8; 1];
+                match reader.read(&mut byte) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if byte[0] == b'\n' {
+                            let line = buf.clone();
+                            out_p.lock().unwrap().push_str(&line);
+                            out_p.lock().unwrap().push('\n');
+                            ui_p.log(kind, line.trim_end());
+                            buf.clear();
+                        } else {
+                            buf.push(byte[0] as char);
+                        }
+                    }
+                }
+            }
+            if !buf.trim().is_empty() {
+                out_p.lock().unwrap().push_str(&buf);
+                ui_p.log(kind, buf.trim_end());
+            }
+        });
+    }
+    *child_slot.lock().unwrap() = Some(child);
+    let start = std::time::Instant::now();
+    let mut cancelled = false;
+    let status = loop {
+        if cancel.load(Ordering::SeqCst) {
+            cancelled = true;
+            break None;
+        }
+        let st = child_slot
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .try_wait()
+            .map_err(|e| format!("Ошибка ожидания процесса: {e}"))?;
+        if let Some(st) = st {
+            break Some(st);
+        }
+        if start.elapsed() > Duration::from_secs(AGENT_RUN_TIMEOUT_SECS) {
+            ui.log(4, &format!("Превышен лимит времени ({AGENT_RUN_TIMEOUT_SECS} с) — процесс остановлен"));
+            break None;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    if let Some(child) = child_slot.lock().unwrap().as_mut() {
+        let _ = child.kill();
+    }
+    if let Some(mut child) = child_slot.lock().unwrap().take() {
+        let _ = child.wait();
+    }
+    *child_slot.lock().unwrap() = None;
+    if cancelled {
+        out.lock().unwrap().push_str("\n[выполнение остановлено пользователем]\n");
+        return Ok((-1, out.lock().unwrap().clone()));
+    }
+    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+    if code == -1 {
+        out.lock().unwrap().push_str("\n[превышен лимит времени выполнения]\n");
+    }
+    let text = out.lock().unwrap().clone();
+    Ok((code, text))
+}
+
+fn agent_task_new(
+    ui: &AgentUi,
+    cancel: &std::sync::atomic::AtomicBool,
+    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
+    last_dir: &Arc<Mutex<Option<PathBuf>>>,
+    cfg: &ModelCfg,
+    task: &str,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let dir = agent_task_dir()?;
+    *last_dir.lock().unwrap() = Some(dir.clone());
+    ui.log(0, &format!("Рабочая папка: {}", dir.display()));
+    let mut history: Vec<(String, String)> = vec![("user".into(), agent_prompt(task))];
+    let mut attempt: usize = 0;
+    let mut venv_ready = false;
+    loop {
+        ui.attempt(attempt);
+        ui.stage(if attempt == 0 {
+            "Запрос к модели"
+        } else {
+            "Запрос исправления к модели"
+        });
+        let answer = request_chat(cfg, &history)?;
+        if cancel.load(Ordering::SeqCst) {
+            ui.stage("Остановлено пользователем");
+            return Ok(());
+        }
+        ui.stage("Разбор ответа");
+        let plan = parse_agent_response(&answer);
+        if plan.files.is_empty() {
+            if attempt >= AGENT_MAX_ATTEMPTS {
+                return Err("Модель не вернула файлов — лимит попыток исчерпан".into());
+            }
+            ui.log(4, "Модель не вернула файлов, запрашиваю исправление");
+            history = vec![
+                ("user".into(), agent_prompt(task)),
+                ("assistant".into(), answer.clone()),
+                (
+                    "user".into(),
+                    agent_fix_prompt(task, &[], "В ответе не было код-блоков с именами файлов.", attempt + 1),
+                ),
+            ];
+            attempt += 1;
+            continue;
+        }
+        ui.stage("Сохранение файлов");
+        for (name, code) in &plan.files {
+            let path = dir.join(name);
+            std::fs::write(&path, code)
+                .map_err(|e| format!("Не удалось записать {}: {e}", path.display()))?;
+            ui.log(5, &format!("Файл: {} ({} байт)", name, code.len()));
+        }
+        ui.can_rerun(true);
+        if !venv_ready {
+            ui.stage("Создание окружения");
+            agent_create_venv(&dir, ui)?;
+            venv_ready = true;
+        }
+        ui.stage("Установка зависимостей");
+        if plan.install.is_empty() {
+            ui.log(1, "Зависимости не требуются");
+        }
+        for cmd in &plan.install {
+            agent_install(&dir, cmd, ui)?;
+            if cancel.load(Ordering::SeqCst) {
+                ui.stage("Остановлено пользователем");
+                return Ok(());
+            }
+        }
+        let Some(entry) = agent_entry_file(&plan.files) else {
+            if attempt >= AGENT_MAX_ATTEMPTS {
+                return Err("В ответе нет Python-файла для запуска — лимит попыток исчерпан".into());
+            }
+            ui.log(4, "В ответе нет Python-файла для запуска, запрашиваю исправление");
+            history = vec![
+                ("user".into(), agent_prompt(task)),
+                ("assistant".into(), answer.clone()),
+                (
+                    "user".into(),
+                    agent_fix_prompt(
+                        task,
+                        &plan.files,
+                        "Нет исполняемого Python-файла (нужен main.py).",
+                        attempt + 1,
+                    ),
+                ),
+            ];
+            attempt += 1;
+            continue;
+        };
+        ui.stage("Запуск программы");
+        let (code, output) = agent_run(&dir, &entry, cancel, child_slot, ui)?;
+        if cancel.load(Ordering::SeqCst) {
+            ui.stage("Остановлено пользователем");
+            return Ok(());
+        }
+        if code == 0 {
+            ui.stage("Готово");
+            ui.log(6, "Программа успешно завершилась (код 0)");
+            return Ok(());
+        }
+        if code < 0 {
+            return Err(format!(
+                "Программа не завершилась штатно (таймаут или сбой). Вывод:\n{}",
+                output
+            ));
+        }
+        ui.log(4, &format!("Программа завершилась с кодом {code}"));
+        if attempt >= AGENT_MAX_ATTEMPTS {
+            return Err(format!(
+                "Программа завершилась с кодом {code} — лимит попыток ({AGENT_MAX_ATTEMPTS}) исчерпан"
+            ));
+        }
+        ui.stage(&format!(
+            "Анализ ошибки (попытка {}/{AGENT_MAX_ATTEMPTS})",
+            attempt + 1
+        ));
+        history = vec![
+            ("user".into(), agent_prompt(task)),
+            ("assistant".into(), answer.clone()),
+            (
+                "user".into(),
+                agent_fix_prompt(task, &plan.files, &output, attempt + 1),
+            ),
+        ];
+        attempt += 1;
+    }
+}
+
+fn agent_task_rerun(
+    ui: &AgentUi,
+    cancel: &std::sync::atomic::AtomicBool,
+    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
+    last_dir: &Arc<Mutex<Option<PathBuf>>>,
+) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let dir = last_dir
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or("Нет задачи для повторного запуска")?;
+    let entry = agent_find_entry_in_dir(&dir)?;
+    ui.stage("Запуск программы");
+    let (code, output) = agent_run(&dir, &entry, cancel, child_slot, ui)?;
+    if cancel.load(Ordering::SeqCst) {
+        ui.stage("Остановлено пользователем");
+        return Ok(());
+    }
+    if code == 0 {
+        ui.stage("Готово");
+        ui.log(6, "Программа успешно завершилась (код 0)");
+    } else {
+        ui.log(4, &format!("Программа завершилась с кодом {code}"));
+        ui.stage("Ошибка");
+    }
+    let _ = output;
+    Ok(())
+}
+
+enum AgentMode {
+    New(String),
+    Rerun,
+}
+
+fn agent_drive(
+    ui: AgentUi,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    child_slot: Arc<Mutex<Option<std::process::Child>>>,
+    last_dir: Arc<Mutex<Option<PathBuf>>>,
+    cfg: Option<ModelCfg>,
+    mode: AgentMode,
+) {
+    thread::spawn(move || {
+        ui.running(true);
+        let result = match mode {
+            AgentMode::New(task) => match cfg {
+                Some(cfg) => {
+                    agent_task_new(&ui, &cancel, &child_slot, &last_dir, &cfg, &task)
+                }
+                None => Err("Модель не подключена — добавьте её в настройках".into()),
+            },
+            AgentMode::Rerun => agent_task_rerun(&ui, &cancel, &child_slot, &last_dir),
+        };
+        if let Err(e) = result {
+            ui.log(4, &e);
+            ui.stage("Ошибка");
+        }
+        ui.running(false);
+    });
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
 
@@ -920,5 +1562,149 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
 
+    let agent_log = Rc::new(VecModel::<AgentLogLine>::default());
+    ui.set_agent_log(ModelRc::from(agent_log.clone()));
+    let agent_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let agent_child = Arc::new(Mutex::new(None::<std::process::Child>));
+    let agent_last_dir = Arc::new(Mutex::new(None::<PathBuf>));
+
+    let ui_weak = ui.as_weak();
+    let models_agent = models.clone();
+    let log_agent = agent_log.clone();
+    let cancel_agent = agent_cancel.clone();
+    let child_agent = agent_child.clone();
+    let dir_agent = agent_last_dir.clone();
+    ui.on_agent_start(move |task| {
+        let ui = ui_weak.upgrade().unwrap();
+        let task = task.trim().to_string();
+        if task.is_empty() || ui.get_agent_running() {
+            return;
+        }
+        let selected = ui.get_selected_model().to_string();
+        let cfg = models_agent
+            .iter()
+            .find(|m| m.name.as_str() == selected)
+            .map(|m| ModelCfg {
+                name: m.name.to_string(),
+                url: m.url.to_string(),
+                key: m.key.to_string(),
+            });
+        log_agent.set_vec(vec![]);
+        cancel_agent.store(false, std::sync::atomic::Ordering::SeqCst);
+        ui.set_agent_can_rerun(false);
+        ui.set_agent_attempt(0);
+        agent_drive(
+            AgentUi { ui: ui_weak.clone() },
+            cancel_agent.clone(),
+            child_agent.clone(),
+            dir_agent.clone(),
+            cfg,
+            AgentMode::New(task),
+        );
+    });
+
+    let ui_weak = ui.as_weak();
+    let cancel_agent = agent_cancel.clone();
+    let child_agent = agent_child.clone();
+    ui.on_agent_stop(move || {
+        cancel_agent.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(child) = child_agent.lock().unwrap().as_mut() {
+            let _ = child.kill();
+        }
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_agent_stage("Остановка...".into());
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    let log_agent = agent_log.clone();
+    let cancel_agent = agent_cancel.clone();
+    let child_agent = agent_child.clone();
+    let dir_agent = agent_last_dir.clone();
+    ui.on_agent_rerun(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        if ui.get_agent_running() || !ui.get_agent_can_rerun() {
+            return;
+        }
+        log_agent.set_vec(vec![]);
+        cancel_agent.store(false, std::sync::atomic::Ordering::SeqCst);
+        agent_drive(
+            AgentUi { ui: ui_weak.clone() },
+            cancel_agent.clone(),
+            child_agent.clone(),
+            dir_agent.clone(),
+            None,
+            AgentMode::Rerun,
+        );
+    });
+
     ui.run()
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+
+    #[test]
+    fn parse_files_and_install() {
+        let md = "Решение ниже.\n\n```python main.py\nprint('hi')\n```\n\n```install\npip install requests\npip install rich\n```\n";
+        let plan = parse_agent_response(md);
+        assert_eq!(plan.files.len(), 1);
+        assert_eq!(plan.files[0].0, "main.py");
+        assert_eq!(plan.files[0].1, "print('hi')");
+        assert_eq!(plan.install, vec!["pip install requests", "pip install rich"]);
+    }
+
+    #[test]
+    fn parse_empty_install_means_no_deps() {
+        let md = "```python main.py\nprint(1)\n```\n\n```install\n# зависимостей нет\n```\n";
+        let plan = parse_agent_response(md);
+        assert_eq!(plan.files.len(), 1);
+        assert!(plan.install.is_empty());
+    }
+
+    #[test]
+    fn parse_without_filename_uses_default() {
+        let md = "```python\nprint(1)\n```\n";
+        let plan = parse_agent_response(md);
+        assert_eq!(plan.files[0].0, "code.py");
+    }
+
+    #[test]
+    fn parse_dedupes_duplicate_names() {
+        let md = "```python main.py\nprint(1)\n```\n```python main.py\nprint(2)\n```\n";
+        let plan = parse_agent_response(md);
+        assert_eq!(plan.files.len(), 2);
+        assert_eq!(plan.files[0].0, "main.py");
+        assert_eq!(plan.files[1].0, "main-2.py");
+    }
+
+    #[test]
+    fn install_args_allowlist() {
+        assert!(install_command_args("pip install requests").is_some());
+        assert!(install_command_args("pip3 install numpy==1.2").is_some());
+        assert!(install_command_args("python3 -m pip install pandas").is_some());
+        assert!(install_command_args("rm -rf /").is_none());
+        assert!(install_command_args("pip").is_none());
+        assert!(install_command_args("pip uninstall requests").is_none());
+        assert!(install_command_args("pip install a; b").is_none());
+        assert!(install_command_args("pip install $(x)").is_none());
+        assert!(install_command_args("# comment").is_none());
+    }
+
+    #[test]
+    fn entry_file_prefers_main() {
+        let files = vec![
+            ("utils.py".to_string(), "".to_string()),
+            ("main.py".to_string(), "".to_string()),
+        ];
+        assert_eq!(agent_entry_file(&files).as_deref(), Some("main.py"));
+        assert!(agent_entry_file(&[("main.rs".to_string(), "".to_string())]).is_none());
+    }
+
+    #[test]
+    fn unique_names() {
+        assert_eq!(agent_unique_name("main.py"), "main-2.py");
+        assert_eq!(agent_unique_name("Makefile"), "Makefile-2");
+    }
 }

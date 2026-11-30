@@ -79,7 +79,7 @@ Vireon — десктопное приложение, объединяющее �
 AppWindow
 ├── Сайдбар (слева, фикс. ширина)
 │   ├── Логотип Vireon (VMark)
-│   ├── Вкладки: «Чат» (активна), «Многопоточность» (disabled, бейдж «Скоро»)
+│   ├── Вкладки: «Чат» (активна), «Агент» (AI-агент), «Многопоточность» (disabled, бейдж «Скоро»)
 │   ├── «+ Новый чат»
 │   ├── Список чатов (Flickable, активный выделен медной рамкой)
 │   └── «Настройки» (внизу)
@@ -90,8 +90,10 @@ AppWindow
     │   ├── История чата: Flickable → for m in chat-history → ChatBubble
     │   │   (пользователь справа медный, нейросеть слева тёмная)
     │   ├── TypingBubble (индикатор генерации)
-    │   └── Поле ввода (внизу, 50px): скрепка, TextInput, DropdownChip (модель),
-    │       медная кнопка отправки
+    │   ├── Поле ввода (внизу, 50px): скрепка, TextInput, DropdownChip (модель),
+    │   │   медная кнопка отправки
+    │   └── AgentView (вкладка «Агент»): ввод задачи, «Запустить»/«Остановить»/
+    │       «Повторить запуск», лог выполнения (Flickable, цвет строки по kind)
     └── SettingsView (if settings-open)
         └── Секция «Модели» (шеврон) → «Подключенные модели»:
             пустое состояние («Модели не подключены» + «Подключить»),
@@ -103,10 +105,21 @@ AppWindow
 
 - Slint ↔ Rust через свойства и колбэки AppWindow:
   `send-message`, `new-chat`, `select-chat(int)`, `add-model`, `refresh-models`,
-  `set-model-power(int,string)`, `remove-model(int)`, `download-file(string,string)`.
+  `set-model-power(int,string)`, `remove-model(int)`, `download-file(string,string)`,
+  `agent-start(string)`, `agent-stop`, `agent-rerun`.
 - Списки: `connected-models: [ModelInfo]`, `chat-history: [ChatMsg]`,
-  `chat-list: [ChatSessionInfo]` — все на `Rc<VecModel>` + downcast через
-  `as_any().downcast_ref::<VecModel<T>>()` для мутаций из Rust.
+  `chat-list: [ChatSessionInfo]`, `agent-log: [AgentLogLine]` — все на `Rc<VecModel>` +
+  downcast через `as_any().downcast_ref::<VecModel<T>>()` для мутаций из Rust.
+- Состояние агента: `agent-stage/agent-running/agent-attempt/agent-can-rerun` +
+  `agent-log-view-height/agent-log-content-height/agent-log-content-y` (автоскролл лога);
+  фоновое — `Arc<AtomicBool>` (cancel), `Arc<Mutex<Option<Child>>>` (активный процесс),
+  `Arc<Mutex<Option<PathBuf>>>` (последняя рабочая папка для повторного запуска).
+- Поток агента: `on_agent_start` → `agent_drive` (thread::spawn) → `agent_task_new`:
+  запрос к модели (`request_chat`) → `parse_agent_response` → сохранение файлов в
+  `~/.local/share/vireon/agent/task-<N>/` → `python3 -m venv .venv` → install
+  (только whitelist, в `.venv`) → `.venv/bin/python <entry>` с построчным чтением
+  stdout/stderr → при ошибке `agent_fix_prompt` (полный вывод + файлы) → до 3 попыток.
+  UI обновляется только через `AgentUi` (`invoke_from_event_loop`).
 - Состояние чатов: `Arc<Mutex<Vec<ChatSession>>>` (обязательно Arc, не Rc —
   данные уходят в фоновый поток через `invoke_from_event_loop`) +
   `Rc<Cell<usize>>` активный индекс.
@@ -157,6 +170,35 @@ AppWindow
 `$HOME/Downloads` (или `Загрузки`) с дедупликацией `имя (1).ext`.
 Содержимое пишется как есть (`std::fs::write`).
 
+### AgentLogLine.kind (лог агента в AgentView)
+- `0` — этап работы (медный светлый)
+- `1` — инфо (приглушённый)
+- `2` — выполняемая команда (`$ …`, медный светлый)
+- `3` — вывод программы (обычный текст)
+- `4` — ошибка (красный)
+- `5` — сохранённый файл (медный светлый)
+- `6` — успех (медный светлый)
+
+Моноширинный шрифт 11px, автоскролл вниз после каждой строки.
+
+### Рабочие данные AI-агента (`~/.local/share/vireon/agent/task-<unix_secs>/`)
+- Файлы задачи — сохраняются с именами из ответа модели (дубликаты → `main-2.py`).
+- `.venv/` — отдельное виртуальное окружение на задачу; install-команды
+  переписываются на `.venv/bin/pip` / `.venv/bin/python -m pip`.
+- Папка последней задачи хранится в памяти (`Arc<Mutex<Option<PathBuf>>>`) для
+  кнопки «Повторить запуск».
+
+### Безопасность агента
+- Белый список install-команд (`install_command_args`): `pip install …`,
+  `pip3 install …`, `python* -m pip install …`; всё остальное (включая `rm`,
+  `sudo`, curl-пайпы и shell-символы `;`, `|`, `&`, `>`, `<`, `` ` ``, `$`, `\`) —
+  блокировка с записью в лог.
+- Таймаут выполнения 120 с (`AGENT_RUN_TIMEOUT_SECS`), kill + wait.
+- Кнопка «Остановить»: cancel-флаг + kill активного child из общего слота.
+- Лимит попыток исправления — `AGENT_MAX_ATTEMPTS = 3`.
+- Запускается только точка входа из рабочей папки задачи (`.venv/bin/python <entry>`),
+  с `current_dir` в этой папке.
+
 ## 7. Текущее поведение (что уже работает)
 
 - Welcome-экран с выбором режима; вкладка «Многопоточность» заблокирована
@@ -171,6 +213,10 @@ AppWindow
   при переполнении.
 - Реальные API-запросы (OpenAI-совместимые), мульти-turn история передаётся
   модели при каждом запросе.
+- AI-агент (вкладка «Агент»): создание программы по описанию — запрос к модели,
+  сохранение файлов, изолированный `.venv`, установка зависимостей (whitelist),
+  автозапуск с живым выводом, цикл самоисправления (до 3 попыток), остановка и
+  повторный запуск.
 
 ## 8. Важные грабли (проверено на практике)
 
@@ -189,6 +235,18 @@ AppWindow
    иначе ответ «перетекает» в чужой чат.
 5. Системные диалоги — только через подпроцессы zenity/kdialog (rfd/gtk
    недоступны в среде разработки).
+6. Slint: `if cond: { … }` внутри callback НЕ компилируется — условия-гарды
+   делаются в Rust-обработчиках. Идентификаторы внутри `if`-блоков не видны из
+   корня компонента: если нужны out-свойства элемента (например,
+   `av.log-view-height`), элемент создаётся ВСЕГДА, а видимость переключается
+   через `visible:` (паттерн `av := AgentView { visible: … }`, как у `wv`).
+7. `MutexGuard<Option<T>>` + `as_mut()` даёт `Option<&mut T>` (Option::as_mut):
+   после `.unwrap()` — `&mut T` (можно `.kill()`), а `take()` вызывать прямо на
+   Option. Хвостовое выражение с временным MutexGuard
+   (`Ok((code, out.lock().unwrap().clone()))`) не проходит borrow-check —
+   результат сначала в локальную переменную.
+8. Raw-строки Rust: последовательность `"#` внутри `r#"…"#` завершает строку —
+   для текстов с `"# …"` использовать `r##"…"##` или убрать `#` из текста.
 
 ## 9. История развития (кратко)
 
@@ -205,6 +263,10 @@ AppWindow
    персистентностью (sessions.json).
 9. Фиксы: сообщения пользователя не отображались (подмена модели),
    расширение детекта имён файлов (colon-синтаксис, имя перед блоком).
+10. Кнопка «Скачать» у каждого код-блока (`default_filename`: `code.<расширение>`).
+11. AI-агент: вкладка «Агент», промпт с блоком install, парсер ответа, рабочие
+    папки с `.venv` на задачу, автозапуск, цикл исправлений (до 3 попыток),
+    whitelist install-команд, лог с цветными строками (AgentLogLine), юнит-тесты.
 
 ## 10. Что дальше (планы)
 
