@@ -727,6 +727,7 @@ component CodeBlock inherits Rectangle {
 
             if root.filename != "": Rectangle {
                 height: 20px;
+                horizontal-stretch: 0;
                 border-radius: 6px;
                 border-width: 1px;
                 border-color: Theme.stroke-soft;
@@ -743,10 +744,16 @@ component CodeBlock inherits Rectangle {
                     padding-right: 8px;
                     spacing: 4px;
 
-                    DownloadIcon {
+                    Rectangle {
                         width: 10px;
-                        height: 10px;
-                        icon-color: Theme.copper-light;
+                        height: 20px;
+
+                        DownloadIcon {
+                            width: 10px;
+                            height: 10px;
+                            y: (parent.height - self.height) / 2;
+                            icon-color: Theme.copper-light;
+                        }
                     }
 
                     Text {
@@ -760,6 +767,7 @@ component CodeBlock inherits Rectangle {
 
             Rectangle {
                 height: 20px;
+                horizontal-stretch: 0;
                 border-radius: 6px;
                 border-width: 1px;
                 border-color: Theme.stroke-soft;
