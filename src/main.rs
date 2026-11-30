@@ -13,6 +13,12 @@ struct ModelCfg {
     name: String,
     url: String,
     key: String,
+    folder: String,
+}
+
+fn is_yandex(url: &str) -> bool {
+    let lower = url.to_lowercase();
+    lower.contains("yandex.net") || lower.contains("yandex.cloud")
 }
 
 fn normalize_endpoint(url: &str) -> String {
@@ -48,25 +54,55 @@ fn normalize_models_endpoint(url: &str) -> String {
     }
 }
 
-fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_read(Duration::from_secs(120))
-        .timeout_write(Duration::from_secs(30))
-        .build();
-    let url = normalize_endpoint(&cfg.url);
-    let mut req = agent.post(&url);
-    if !cfg.key.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {}", cfg.key));
+fn normalize_base(url: &str) -> String {
+    let mut u = url.trim().to_string();
+    if !u.starts_with("http://") && !u.starts_with("https://") {
+        u = format!("http://{u}");
     }
-    let body = serde_json::json!({
-        "model": cfg.name,
-        "messages": messages
-            .iter()
-            .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
-            .collect::<Vec<_>>(),
-        "stream": false
-    });
-    let resp = req.send_json(body).map_err(|e| match e {
+    let mut u = u.trim_end_matches('/').to_string();
+    for suffix in ["/chat/completions", "/responses", "/models"] {
+        if u.ends_with(suffix) {
+            u = u.trim_end_matches(suffix).to_string();
+            break;
+        }
+    }
+    u
+}
+
+fn yandex_model_uri(cfg: &ModelCfg) -> String {
+    if !cfg.folder.is_empty() && !cfg.name.starts_with("gpt://") {
+        format!("gpt://{}/{}", cfg.folder, cfg.name)
+    } else {
+        cfg.name.clone()
+    }
+}
+
+fn response_text(v: &serde_json::Value) -> Option<String> {
+    if let Some(s) = v["output_text"].as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(out) = v["output"].as_array() {
+        let mut parts = Vec::new();
+        for item in out {
+            if let Some(content) = item["content"].as_array() {
+                for c in content {
+                    if let Some(t) = c["text"].as_str() {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join(""));
+        }
+    }
+    v["choices"][0]["message"]["content"]
+        .as_str()
+        .map(|s| s.to_string())
+}
+
+fn http_err(e: ureq::Error) -> String {
+    match e {
         ureq::Error::Status(code, r) => format!(
             "HTTP {code}: {}",
             r.into_string()
@@ -76,15 +112,98 @@ fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String,
                 .collect::<String>()
         ),
         ureq::Error::Transport(t) => format!("Сеть: {t}"),
-    })?;
-    let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
-    v["choices"][0]["message"]["content"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| "Неожиданный формат ответа".to_string())
+    }
 }
 
-fn fetch_models(base: &str, key: &str) -> Result<Vec<String>, String> {
+fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(30))
+        .build();
+    if is_yandex(&cfg.url) {
+        match request_responses(&agent, cfg, messages) {
+            Ok(text) => return Ok(text),
+            Err(e) => {
+                let endpoint_missing =
+                    ["HTTP 404", "HTTP 405", "HTTP 501"].iter().any(|p| e.starts_with(p));
+                if !endpoint_missing {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    request_chat_completions(&agent, cfg, messages)
+}
+
+fn request_responses(
+    agent: &ureq::Agent,
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+) -> Result<String, String> {
+    let url = format!("{}/responses", normalize_base(&cfg.url));
+    let mut req = agent.post(&url);
+    if !cfg.key.is_empty() {
+        req = req.set("Authorization", &format!("Api-Key {}", cfg.key));
+    }
+    if !cfg.folder.is_empty() {
+        req = req.set("OpenAI-Project", &cfg.folder);
+    }
+    let body = serde_json::json!({
+        "model": yandex_model_uri(cfg),
+        "input": messages
+            .iter()
+            .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
+            .collect::<Vec<_>>(),
+        "stream": false,
+        "store": false
+    });
+    let resp = req.send_json(body).map_err(http_err)?;
+    let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
+    response_text(&v).ok_or_else(|| "Неожиданный формат ответа".to_string())
+}
+
+fn request_chat_completions(
+    agent: &ureq::Agent,
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+) -> Result<String, String> {
+    let url = normalize_endpoint(&cfg.url);
+    let mut req = agent.post(&url);
+    if !cfg.key.is_empty() {
+        let scheme = if is_yandex(&cfg.url) { "Api-Key" } else { "Bearer" };
+        req = req.set("Authorization", &format!("{scheme} {}", cfg.key));
+    }
+    if is_yandex(&cfg.url) && !cfg.folder.is_empty() {
+        req = req.set("OpenAI-Project", &cfg.folder);
+    }
+    let model = if is_yandex(&cfg.url) { yandex_model_uri(cfg) } else { cfg.name.clone() };
+    let body = serde_json::json!({
+        "model": model,
+        "messages": messages
+            .iter()
+            .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
+            .collect::<Vec<_>>(),
+        "stream": false
+    });
+    let resp = req.send_json(body).map_err(http_err)?;
+    let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
+    response_text(&v).ok_or_else(|| "Неожиданный формат ответа".to_string())
+}
+
+fn fetch_models(base: &str, key: &str, folder: &str) -> Result<Vec<String>, String> {
+    match fetch_models_request(base, key, folder) {
+        Ok(list) => Ok(list),
+        Err(e) => {
+            if is_yandex(base) && (e.starts_with("HTTP 404") || e.starts_with("HTTP 405")) {
+                Ok(vec!["yandexgpt".to_string(), "yandexgpt-lite".to_string()])
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+fn fetch_models_request(base: &str, key: &str, folder: &str) -> Result<Vec<String>, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_read(Duration::from_secs(30))
         .timeout_write(Duration::from_secs(10))
@@ -92,7 +211,11 @@ fn fetch_models(base: &str, key: &str) -> Result<Vec<String>, String> {
     let url = normalize_models_endpoint(base);
     let mut req = agent.get(&url);
     if !key.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {key}"));
+        let scheme = if is_yandex(base) { "Api-Key" } else { "Bearer" };
+        req = req.set("Authorization", &format!("{scheme} {key}"));
+    }
+    if is_yandex(base) && !folder.is_empty() {
+        req = req.set("OpenAI-Project", folder);
     }
     let resp = req.call().map_err(|e| match e {
         ureq::Error::Status(code, r) => format!(
@@ -634,6 +757,7 @@ struct StoredModel {
     name: String,
     url: String,
     key: String,
+    folder: String,
     power: String,
     manual: bool,
 }
@@ -696,6 +820,7 @@ fn save_settings(s: &AppSettings) {
                 "name": m.name,
                 "url": m.url,
                 "key": m.key,
+                "folder": m.folder,
                 "power": m.power,
                 "manual": m.manual,
             }))
@@ -760,6 +885,11 @@ fn load_settings() -> AppSettings {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
+                folder: m
+                    .get("folder")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
                 power: m
                     .get("power")
                     .and_then(|v| v.as_str())
@@ -790,6 +920,7 @@ fn sync_models_settings(vec_model: &VecModel<ModelInfo>, s: &mut AppSettings) {
             name: m.name.to_string(),
             url: m.url.to_string(),
             key: m.key.to_string(),
+            folder: m.folder.to_string(),
             power: m.power.to_string(),
             manual: m.manual,
         })
@@ -1770,6 +1901,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 power: m.power.clone().into(),
                 url: m.url.clone().into(),
                 key: m.key.clone().into(),
+                folder: m.folder.clone().into(),
                 manual: m.manual,
                 prompt_set: s
                     .model_prompts
@@ -1839,7 +1971,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_weak = ui.as_weak();
     let models_add = models.clone();
     let settings_add = app_settings.clone();
-    ui.on_add_model(move |name, url, key, power| {
+    ui.on_add_model(move |name, url, key, folder, power| {
         let ui = ui_weak.upgrade().unwrap();
         let name = name.trim().to_string();
         let url = url.trim().to_string();
@@ -1857,6 +1989,7 @@ fn main() -> Result<(), slint::PlatformError> {
             power,
             url: url.into(),
             key: key.trim().to_string().into(),
+            folder: folder.trim().to_string().into(),
             manual: true,
             prompt_set: false,
         });
@@ -1949,15 +2082,17 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_weak = ui.as_weak();
     let models_refresh = models.clone();
     let settings_refresh = app_settings.clone();
-    ui.on_refresh_models(move |url_in, key_in| {
+    ui.on_refresh_models(move |url_in, key_in, folder_in| {
         let ui = ui_weak.upgrade().unwrap();
         let mut url = url_in.trim().to_string();
         let mut key = key_in.trim().to_string();
+        let mut folder = folder_in.trim().to_string();
         if url.is_empty() {
             for m in models_refresh.iter() {
                 if !m.url.is_empty() {
                     url = m.url.to_string();
                     key = m.key.to_string();
+                    folder = m.folder.to_string();
                     break;
                 }
             }
@@ -1971,9 +2106,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_weak2 = ui_weak.clone();
         let url_c = url.clone();
         let key_c = key.clone();
+        let folder_c = folder.clone();
         let settings_models = settings_refresh.clone();
         thread::spawn(move || {
-            let result = fetch_models(&url, &key);
+            let result = fetch_models(&url, &key, &folder);
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak2.upgrade() {
                     match result {
@@ -1996,6 +2132,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                     power: "Средняя".into(),
                                     url: url_c.clone().into(),
                                     key: key_c.clone().into(),
+                                    folder: folder_c.clone().into(),
                                     manual: false,
                                     prompt_set: settings_models
                                         .lock()
@@ -2062,6 +2199,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 name: m.name.to_string(),
                 url: m.url.to_string(),
                 key: m.key.to_string(),
+                folder: m.folder.to_string(),
             });
         let Some(cfg) = cfg else {
             ui.set_status(trs("Модель не подключена — добавьте её в настройках", "No model connected — add one in Settings").into());
@@ -2308,6 +2446,70 @@ mod agent_tests {
     use super::*;
 
     #[test]
+    fn yandex_detection_and_model_uri() {
+        assert!(is_yandex("https://ai.api.cloud.yandex.net/v1"));
+        assert!(is_yandex("https://llm.api.cloud.yandex.net/foundationModels/v1"));
+        assert!(!is_yandex("https://api.groq.com/openai/v1"));
+        assert!(!is_yandex("http://localhost:1234/v1"));
+        let cfg = ModelCfg {
+            name: "yandexgpt-lite".into(),
+            url: "https://ai.api.cloud.yandex.net/v1".into(),
+            key: "key".into(),
+            folder: "b1g85m9o".into(),
+        };
+        assert_eq!(yandex_model_uri(&cfg), "gpt://b1g85m9o/yandexgpt-lite");
+        let cfg_full = ModelCfg {
+            name: "gpt://other/yandexgpt".into(),
+            url: "https://ai.api.cloud.yandex.net/v1".into(),
+            key: "key".into(),
+            folder: "b1g85m9o".into(),
+        };
+        assert_eq!(yandex_model_uri(&cfg_full), "gpt://other/yandexgpt");
+        let cfg_nofolder = ModelCfg {
+            name: "yandexgpt".into(),
+            url: "https://ai.api.cloud.yandex.net/v1".into(),
+            key: "key".into(),
+            folder: String::new(),
+        };
+        assert_eq!(yandex_model_uri(&cfg_nofolder), "yandexgpt");
+    }
+
+    #[test]
+    fn normalize_base_strips_known_suffixes() {
+        assert_eq!(
+            normalize_base("https://ai.api.cloud.yandex.net/v1/"),
+            "https://ai.api.cloud.yandex.net/v1"
+        );
+        assert_eq!(
+            normalize_base("https://ai.api.cloud.yandex.net/v1/chat/completions"),
+            "https://ai.api.cloud.yandex.net/v1"
+        );
+        assert_eq!(
+            normalize_base("https://ai.api.cloud.yandex.net/v1/responses"),
+            "https://ai.api.cloud.yandex.net/v1"
+        );
+        assert_eq!(normalize_base("localhost:8080"), "http://localhost:8080");
+    }
+
+    #[test]
+    fn response_text_parses_responses_api() {
+        let chat = serde_json::json!({"choices":[{"message":{"role":"assistant","content":"привет"}}]});
+        assert_eq!(response_text(&chat).as_deref(), Some("привет"));
+        let resp = serde_json::json!({
+            "output": [
+                {"type": "message", "content": [
+                    {"type": "output_text", "text": "часть1"},
+                    {"type": "output_text", "text": "часть2"}
+                ]}
+            ]
+        });
+        assert_eq!(response_text(&resp).as_deref(), Some("часть1часть2"));
+        let short = serde_json::json!({"output_text": "готово"});
+        assert_eq!(response_text(&short).as_deref(), Some("готово"));
+        assert_eq!(response_text(&serde_json::json!({})), None);
+    }
+
+    #[test]
     fn parse_markdown_keeps_text_around_code() {
         let md = "Объяснение перед кодом.\n\n```python main.py\nprint('hi')\n```\n\nТекст после кода.\n";
         let model = parse_markdown(md);
@@ -2345,6 +2547,7 @@ mod agent_tests {
             name: "gpt-test".into(),
             url: "https://api.example.com/v1".into(),
             key: "sk-test".into(),
+            folder: String::new(),
             power: "Средняя".into(),
             manual: true,
         });
@@ -2352,6 +2555,7 @@ mod agent_tests {
             name: "auto-model".into(),
             url: "https://api.example.com/v1".into(),
             key: String::new(),
+            folder: String::new(),
             power: "Лёгкая".into(),
             manual: false,
         });

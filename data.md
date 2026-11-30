@@ -122,8 +122,9 @@ AppWindow
         │             персональных промптов (список подключённых моделей,
         │             редактор промпта выбранной модели с вкл/выкл и сохранением)
         └── models  — «Модели»: карточка «Подключение» (вручную: Название,
-            Адрес URL/IP, API-ключ, Мощность + «Добавить»), карточка
-            «Автоподключение» (бейдж «авто»: сервер + API-ключ +
+            Адрес URL/IP, API-ключ, Folder ID (Yandex Cloud), Мощность +
+            «Добавить»), карточка «Автоподключение» (бейдж «авто»: сервер +
+            API-ключ + Folder ID (Yandex Cloud) +
             «Загрузить список моделей»), ниже «Подключённые модели»
             (пустое состояние «Модели не подключены», список моделей:
             чип мощности + кнопка удаления X)
@@ -192,6 +193,14 @@ AppWindow
 - Модели: `GET {addr}/v1/models` → `data[].id`. Совместимо с любыми
   OpenAI-совместимыми API (Groq, OpenRouter и т.д.) — адрес нормализуется
   (`normalize_endpoint` понимает `…/v1`, `…/chat/completions`, голый хост).
+- Yandex Cloud AI Studio (определяется по `yandex.net`/`yandex.cloud` в URL):
+  авторизация `Authorization: Api-Key <API_KEY>`, каталог `OpenAI-Project: <Folder ID>`;
+  основной путь — Responses API `POST {base}/responses` (body:
+  `{"model": "gpt://<FOLDER_ID>/<MODEL_NAME>", "input": [{role, content}…], "stream": false}`),
+  парсинг `output_text` / `output[*].content[*].text`; при 404/405/501 — откат на
+  `/v1/chat/completions`; `GET /models` для списка, при 404/405 —
+  `yandexgpt`/`yandexgpt-lite`. Folder ID необязателен: без него заголовок не
+  отправляется и модель передаётся без префикса `gpt://`.
 
 ## 6. Форматы данных
 
@@ -220,16 +229,16 @@ AppWindow
     "gpt-4o-mini": { "enabled": true, "text": "Отвечай кратко." }
   },
   "models": [
-    { "name": "gpt-4o-mini", "url": "https://api.openai.com/v1", "key": "sk-…", "power": "Средняя", "manual": true },
-    { "name": "llama-3", "url": "https://api.groq.com/openai/v1", "key": "", "power": "Средняя", "manual": false }
+    { "name": "gpt-4o-mini", "url": "https://api.openai.com/v1", "key": "sk-…", "folder": "", "power": "Средняя", "manual": true },
+    { "name": "yandexgpt-lite", "url": "https://ai.api.cloud.yandex.net/v1", "key": "aqv-…", "folder": "b1g…", "power": "Средняя", "manual": true }
   ]
 }
 ```
-Структуры `AppSettings` / `PromptEntry` (src/main.rs:626–655). Сохраняется при
+Структуры `AppSettings` / `PromptEntry` (src/main.rs:750–791). Сохраняется при
 каждом изменении в настройках, загружается при старте (`load_settings`); при
 отсутствии файла или ошибке — значения по умолчанию. Удаление модели также
 удаляет её персональный промпт. Поле `models` — подключённые модели (имя, URL, ключ,
-мощность, ручная/авто): сохраняется при каждом изменении списка (`on_add_model`,
+Folder ID, мощность, ручная/авто): сохраняется при каждом изменении списка (`on_add_model`,
 `on_set_model_power`, `on_remove_model`, `on_refresh_models` через `sync_models_settings`)
 и восстанавливается при старте приложения — модели переживают перезапуск.
 
@@ -322,6 +331,11 @@ AppWindow
   `system` при каждом запросе, инструкции агента не перезаписываются.
 - Реальные API-запросы (OpenAI-совместимые), мульти-turn история передаётся
   модели при каждом запросе.
+- Yandex Cloud AI Studio: поле Folder ID в обеих карточках подключения,
+  авторизация `Api-Key`, каталог через `OpenAI-Project`, Responses API
+  (`/responses`) с автоматическим откатом на `/chat/completions`, идентификаторы
+  `gpt://<FOLDER_ID>/<MODEL_NAME>`, список моделей через `GET /models` (при 404/405 —
+  yandexgpt/yandexgpt-lite).
 - AI-агент (встроен в чат, без вкладки): при ответе с код-блоками автоматически
   сохраняет файлы, ставит зависимости в изолированный `.venv`, запускает
   программу; под ответом — компактная раскрывающаяся панель «Ran N commands»;
@@ -404,6 +418,12 @@ AppWindow
     тестовый запуск авто-останавливается через 3 с при отсутствии ошибок, display-ошибки
     игнорируются; подключённые модели сохраняются между сессиями (поле `models` в
     settings.json, восстановление при старте).
+16. Полноценная поддержка Yandex Cloud AI Studio: поле Folder ID в настройках
+    подключения (ручного и авто), авторизация `Authorization: Api-Key`, каталог
+    через заголовок `OpenAI-Project`, Responses API (`POST /responses`) с откатом на
+    `/chat/completions` при 404/405/501, идентификаторы моделей
+    `gpt://<FOLDER_ID>/<MODEL_NAME>`, список моделей `GET /models` с фолбэком;
+    поле `folder` в settings.json (обратная совместимость со старыми файлами).
 
 ## 10. Что дальше (планы)
 

@@ -6,6 +6,7 @@ export struct ModelInfo {
     power: string,
     url: string,
     key: string,
+    folder: string,
     manual: bool,
     prompt-set: bool,
 }
@@ -147,6 +148,7 @@ export global L10n {
         if (s == "Название (напр. gpt-4o)") { return "Name (e.g. gpt-4o)"; }
         if (s == "Адрес (URL или IP, напр. http://localhost:1234/v1)") { return "Address (URL or IP, e.g. http://localhost:1234/v1)"; }
         if (s == "API-ключ (необязательно)") { return "API key (optional)"; }
+        if (s == "Folder ID (Yandex Cloud, необязательно)") { return "Folder ID (Yandex Cloud, optional)"; }
         if (s == "Большая") { return "High"; }
         if (s == "Средняя") { return "Medium"; }
         if (s == "Маленькая") { return "Low"; }
@@ -1588,8 +1590,8 @@ component SettingsView inherits Rectangle {
     in-out property <string> prompt-model-name;
     in-out property <string> prompt-model-text;
     in-out property <bool> prompt-model-on;
-    callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
-    callback refresh-models(string /* url */, string /* key */);
+    callback add-model(string /* name */, string /* url */, string /* key */, string /* folder */, string /* power */);
+    callback refresh-models(string /* url */, string /* key */, string /* folder */);
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
     callback theme-changed(bool /* dark */);
@@ -1604,9 +1606,11 @@ component SettingsView inherits Rectangle {
     property <string> new-name;
     property <string> new-url;
     property <string> new-key;
+    property <string> new-folder;
     property <string> new-power: "Средняя";
     property <string> auto-url;
     property <string> auto-key;
+    property <string> auto-folder;
     property <bool> def-saved: false;
     property <bool> model-saved: false;
 
@@ -2186,6 +2190,10 @@ component SettingsView inherits Rectangle {
                                 placeholder: L10n.tr("API-ключ (необязательно)");
                                 text <=> root.new-key;
                             }
+                            FieldInput {
+                                placeholder: L10n.tr("Folder ID (Yandex Cloud, необязательно)");
+                                text <=> root.new-folder;
+                            }
 
                             HorizontalLayout {
                                 spacing: 10px;
@@ -2211,10 +2219,11 @@ component SettingsView inherits Rectangle {
                                     height: parent.height;
                                     label: L10n.tr("Добавить");
                                     clicked => {
-                                        root.add-model(root.new-name, root.new-url, root.new-key, root.new-power);
+                                        root.add-model(root.new-name, root.new-url, root.new-key, root.new-folder, root.new-power);
                                         root.new-name = "";
                                         root.new-url = "";
                                         root.new-key = "";
+                                        root.new-folder = "";
                                     }
                                 }
                             }
@@ -2266,6 +2275,10 @@ component SettingsView inherits Rectangle {
                                 placeholder: L10n.tr("API-ключ (необязательно)");
                                 text <=> root.auto-key;
                             }
+                            FieldInput {
+                                placeholder: L10n.tr("Folder ID (Yandex Cloud, необязательно)");
+                                text <=> root.auto-folder;
+                            }
 
                             Rectangle {
                                 height: 32px;
@@ -2274,7 +2287,7 @@ component SettingsView inherits Rectangle {
                                     width: parent.width;
                                     height: parent.height;
                                     label: L10n.tr("Загрузить список моделей");
-                                    clicked => { root.refresh-models(root.auto-url, root.auto-key); }
+                                    clicked => { root.refresh-models(root.auto-url, root.auto-key, root.auto-folder); }
                                 }
                             }
 
@@ -2453,8 +2466,8 @@ export component AppWindow inherits Window {
     in-out property <bool> prompt-model-on: false;
 
     callback send-message(string /* text */);
-    callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
-    callback refresh-models(string /* url */, string /* key */);
+    callback add-model(string /* name */, string /* url */, string /* key */, string /* folder */, string /* power */);
+    callback refresh-models(string /* url */, string /* key */, string /* folder */);
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
     callback download-file(string /* filename */, string /* code */);
@@ -2820,8 +2833,8 @@ export component AppWindow inherits Window {
                 prompt-model-name <=> root.prompt-model-name;
                 prompt-model-text <=> root.prompt-model-text;
                 prompt-model-on <=> root.prompt-model-on;
-                add-model(name, url, key, power) => { root.add-model(name, url, key, power); }
-                refresh-models(url, key) => { root.refresh-models(url, key); }
+                add-model(name, url, key, folder, power) => { root.add-model(name, url, key, folder, power); }
+                refresh-models(url, key, folder) => { root.refresh-models(url, key, folder); }
                 set-model-power(index, power) => { root.set-model-power(index, power); }
                 remove-model(index) => { root.remove-model(index); }
                 theme-changed(dark) => { root.theme-changed(dark); }
