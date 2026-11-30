@@ -35,7 +35,7 @@ Vireon/
 | 80–102 | `response_text` | Извлечение текста ответа: `output_text` → `output[*].content[*].text` (Responses API) → `choices[0].message.content` (chat/completions) |
 | 104–116 | `http_err` | Единый формат ошибки сети: `HTTP <код>: <текст>` либо «Сеть: …» |
 | 118–152 | `request_chat` | Единая точка запроса: для Yandex — сначала проверка Folder ID (понятная ошибка, если пуст), затем Responses API (`request_responses`) — основной путь по официальным примерам; при 404/405/501 или 403 «нужна роль ai.assistants.*» — откат на `/v1/chat/completions`; если резерв тоже упал — возвращаются обе ошибки; для остальных провайдеров — сразу chat/completions |
-| 154–179 | `request_responses` | POST `{base}/responses` (Responses API): заголовки `Authorization: Api-Key <ключ>` и `OpenAI-Project: <Folder ID>`, body с моделью `gpt://<folder>/<model>`, `instructions: ""`, `input` = сообщения, `stream: false` |
+| 153–179 | `request_responses` | POST `{base}/responses` (Responses API): заголовки `Authorization: Api-Key <ключ>` и `OpenAI-Project: <Folder ID>`, body с моделью `gpt://<folder>/<model>`, `instructions: ""`, `input` = сообщения, `stream: false` |
 | 181–207 | `request_chat_completions` | POST `…/v1/chat/completions`: `Bearer` (для Yandex — `Api-Key`), `OpenAI-Project` для Yandex, парсинг через `response_text` |
 | 209–228 | `fetch_models` | Обёртка над `fetch_models_request`: возвращает `(список, примечание)`; для Yandex при 403/404/405 — базовый список `yandexgpt`, `yandexgpt-lite` и примечание с исходной ошибкой API (ошибка не скрывается) |
 | 230–293 | `fetch_models_request` | GET `…/v1/models`: `Bearer` (для Yandex — `Api-Key`) + `OpenAI-Project: <Folder ID>`, парсинг `data[].id` |
