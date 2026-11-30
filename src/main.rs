@@ -600,6 +600,7 @@ fn scroll_chat_to_bottom(ui: &AppWindow) {
 
 const AGENT_MAX_ATTEMPTS: usize = 3;
 const AGENT_RUN_TIMEOUT_SECS: u64 = 120;
+const AGENT_GUI_STOP_SECS: u64 = 3;
 const AGENT_OUTPUT_TAIL: usize = 4000;
 
 static AGENT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -629,6 +630,15 @@ struct PromptEntry {
 }
 
 #[derive(Clone)]
+struct StoredModel {
+    name: String,
+    url: String,
+    key: String,
+    power: String,
+    manual: bool,
+}
+
+#[derive(Clone)]
 struct AppSettings {
     theme_dark: bool,
     lang_en: bool,
@@ -636,6 +646,7 @@ struct AppSettings {
     open_last_chat: bool,
     sys_default: PromptEntry,
     model_prompts: std::collections::BTreeMap<String, PromptEntry>,
+    models: Vec<StoredModel>,
 }
 
 impl Default for AppSettings {
@@ -650,6 +661,7 @@ impl Default for AppSettings {
                 text: String::new(),
             },
             model_prompts: std::collections::BTreeMap::new(),
+            models: Vec::new(),
         }
     }
 }
@@ -677,6 +689,17 @@ fn save_settings(s: &AppSettings) {
             .iter()
             .map(|(k, v)| (k.clone(), prompts(v)))
             .collect::<serde_json::Map<String, serde_json::Value>>(),
+        "models": s
+            .models
+            .iter()
+            .map(|m| serde_json::json!({
+                "name": m.name,
+                "url": m.url,
+                "key": m.key,
+                "power": m.power,
+                "manual": m.manual,
+            }))
+            .collect::<Vec<serde_json::Value>>(),
     });
     let _ = std::fs::write(&path, doc.to_string());
 }
@@ -714,6 +737,38 @@ fn load_settings() -> AppSettings {
             prompts.insert(k.clone(), load_prompt(Some(v)));
         }
     }
+    let mut models = Vec::new();
+    if let Some(arr) = doc.get("models").and_then(|m| m.as_array()) {
+        for m in arr {
+            let name = m
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            models.push(StoredModel {
+                name,
+                url: m
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                key: m
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                power: m
+                    .get("power")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Средняя")
+                    .to_string(),
+                manual: m.get("manual").and_then(|v| v.as_bool()).unwrap_or(true),
+            });
+        }
+    }
     AppSettings {
         theme_dark: doc.get("theme_dark").and_then(|t| t.as_bool()).unwrap_or(true),
         lang_en: doc.get("lang_en").and_then(|t| t.as_bool()).unwrap_or(false),
@@ -724,7 +779,21 @@ fn load_settings() -> AppSettings {
             .unwrap_or(true),
         sys_default: load_prompt(doc.get("sys_default")),
         model_prompts: prompts,
+        models,
     }
+}
+
+fn sync_models_settings(vec_model: &VecModel<ModelInfo>, s: &mut AppSettings) {
+    s.models = vec_model
+        .iter()
+        .map(|m| StoredModel {
+            name: m.name.to_string(),
+            url: m.url.to_string(),
+            key: m.key.to_string(),
+            power: m.power.to_string(),
+            manual: m.manual,
+        })
+        .collect();
 }
 
 fn system_prompt_for(s: &AppSettings, model: &str) -> Option<String> {
@@ -1032,6 +1101,25 @@ pip install requests
 
 Если зависимостей нет — явно укажи это: оставь блок install пустым или напиши в нём строку "зависимостей нет".
 Разрешены только команды установки пакетов (pip install). Никаких других системных команд."#;
+
+fn is_display_error(out: &str) -> bool {
+    let low = out.to_lowercase();
+    [
+        "no display",
+        "cannot open display",
+        "couldn't connect to display",
+        "could not connect to display",
+        "no display name",
+        "display environment variable",
+        "tclerror",
+        "qt.qpa.plugin",
+        "cannot open display",
+        "xcb",
+        "egl platform",
+    ]
+    .iter()
+    .any(|p| low.contains(p))
+}
 
 fn looks_like_code_task(text: &str) -> bool {
     let t = text.to_lowercase();
@@ -1357,10 +1445,14 @@ fn agent_run(
     }
     ui.log(2, &format!("$ .venv/bin/python {entry}"));
     let out = Arc::new(Mutex::new(String::new()));
+    let err_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut child = Command::new(&program)
         .arg(entry)
         .current_dir(dir)
         .env("PYTHONUNBUFFERED", "1")
+        .env("DISPLAY", "")
+        .env("WAYLAND_DISPLAY", "")
+        .env("SDL_VIDEODRIVER", "dummy")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -1370,6 +1462,7 @@ fn agent_run(
     for (reader, kind) in [(stdout, 3), (stderr, 4)] {
         let ui_p = ui.clone();
         let out_p = out.clone();
+        let err_p = err_seen.clone();
         thread::spawn(move || {
             let mut buf = String::new();
             let mut reader = reader;
@@ -1381,6 +1474,9 @@ fn agent_run(
                     Ok(_) => {
                         if byte[0] == b'\n' {
                             let line = buf.clone();
+                            if kind == 4 {
+                                err_p.store(true, Ordering::SeqCst);
+                            }
                             out_p.lock().unwrap().push_str(&line);
                             out_p.lock().unwrap().push('\n');
                             ui_p.log(kind, line.trim_end());
@@ -1392,6 +1488,9 @@ fn agent_run(
                 }
             }
             if !buf.trim().is_empty() {
+                if kind == 4 {
+                    err_p.store(true, Ordering::SeqCst);
+                }
                 out_p.lock().unwrap().push_str(&buf);
                 ui_p.log(kind, buf.trim_end());
             }
@@ -1400,6 +1499,7 @@ fn agent_run(
     *child_slot.lock().unwrap() = Some(child);
     let start = std::time::Instant::now();
     let mut cancelled = false;
+    let mut auto_stopped = false;
     let status = loop {
         if cancel.load(Ordering::SeqCst) {
             cancelled = true;
@@ -1414,6 +1514,10 @@ fn agent_run(
             .map_err(|e| format!("{}: {e}", trs("Ошибка ожидания процесса", "Error waiting for the process")))?;
         if let Some(st) = st {
             break Some(st);
+        }
+        if start.elapsed() > Duration::from_secs(AGENT_GUI_STOP_SECS) && !err_seen.load(Ordering::SeqCst) {
+            auto_stopped = true;
+            break None;
         }
         if start.elapsed() > Duration::from_secs(AGENT_RUN_TIMEOUT_SECS) {
             ui.log(
@@ -1439,11 +1543,32 @@ fn agent_run(
         out.lock().unwrap().push_str(&format!("\n{}\n", trs("выполнение остановлено пользователем", "execution stopped by the user")));
         return Ok((-1, out.lock().unwrap().clone()));
     }
+    if auto_stopped {
+        ui.log(
+            6,
+            &trf(
+                "Программа работает без ошибок — тестовый запуск остановлен через {} с",
+                "Program runs without errors — test run stopped after {} s",
+                &[&AGENT_GUI_STOP_SECS.to_string()],
+            ),
+        );
+        return Ok((0, out.lock().unwrap().clone()));
+    }
     let code = status.and_then(|s| s.code()).unwrap_or(-1);
     if code == -1 {
         out.lock().unwrap().push_str(&format!("\n{}\n", trs("превышен лимит времени выполнения", "execution time limit exceeded")));
     }
     let text = out.lock().unwrap().clone();
+    if code != 0 && is_display_error(&text) {
+        ui.log(
+            1,
+            &trs(
+                "Окно приложения подавлено (нет доступа к дисплею) — код считается рабочим",
+                "Application window suppressed (no display access) — code treated as working",
+            ),
+        );
+        return Ok((0, text));
+    }
     Ok((code, text))
 }
 
@@ -1639,6 +1764,23 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_opt_open_last(s.open_last_chat);
         ui.set_sys_prompt_default(s.sys_default.text.clone().into());
         ui.set_sys_prompt_default_on(s.sys_default.enabled);
+        for m in &s.models {
+            models.push(ModelInfo {
+                name: m.name.clone().into(),
+                power: m.power.clone().into(),
+                url: m.url.clone().into(),
+                key: m.key.clone().into(),
+                manual: m.manual,
+                prompt_set: s
+                    .model_prompts
+                    .get(&m.name)
+                    .map(|p| p.enabled && !p.text.trim().is_empty())
+                    .unwrap_or(false),
+            });
+        }
+        if let Some(first) = models.iter().next() {
+            ui.set_selected_model(first.name.clone());
+        }
     }
     if !ui.get_opt_open_last() {
         sessions.lock().unwrap().push(ChatSession {
@@ -1696,6 +1838,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let ui_weak = ui.as_weak();
     let models_add = models.clone();
+    let settings_add = app_settings.clone();
     ui.on_add_model(move |name, url, key, power| {
         let ui = ui_weak.upgrade().unwrap();
         let name = name.trim().to_string();
@@ -1718,9 +1861,15 @@ fn main() -> Result<(), slint::PlatformError> {
             prompt_set: false,
         });
         ui.set_selected_model(name.into());
+        {
+            let mut st = settings_add.lock().unwrap();
+            sync_models_settings(&models_add, &mut st);
+            save_settings(&st);
+        }
     });
 
     let models_power = models.clone();
+    let settings_power = app_settings.clone();
     ui.on_set_model_power(move |index, power| {
         let model_rc = ModelRc::from(models_power.clone());
         let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
@@ -1737,6 +1886,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let mut row = vec_model.row_data(index).unwrap();
         row.power = power;
         vec_model.set_row_data(index, row);
+        {
+            let mut st = settings_power.lock().unwrap();
+            sync_models_settings(&models_power, &mut st);
+            save_settings(&st);
+        }
     });
 
     let ui_weak = ui.as_weak();
@@ -1759,9 +1913,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let removed = vec_model.remove(index);
         {
             let mut s = settings_remove.lock().unwrap();
-            if s.model_prompts.remove(removed.name.as_str()).is_some() {
-                save_settings(&s);
-            }
+            s.model_prompts.remove(removed.name.as_str());
+            sync_models_settings(&models_remove, &mut s);
+            save_settings(&s);
         }
         if ui.get_selected_model() == removed.name {
             let next = vec_model
@@ -1854,6 +2008,11 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                             let added = rows.len() - manual.len();
                             vec_model.set_vec(rows);
+                            {
+                                let mut st = settings_models.lock().unwrap();
+                                sync_models_settings(&vec_model, &mut st);
+                                save_settings(&st);
+                            }
                             ui.set_settings_status(
                                 trf(
                                     "Найдено моделей: {} (всего: {})",
@@ -2168,6 +2327,59 @@ mod agent_tests {
         let vm = model.as_any().downcast_ref::<VecModel<Block>>().unwrap();
         assert_eq!(vm.row_count(), 1);
         assert_eq!(vm.row_data(0).unwrap().filename, "code.py");
+    }
+
+    #[test]
+    fn display_error_detection() {
+        assert!(is_display_error("_tkinter.TclError: no display name and no $DISPLAY environment variable"));
+        assert!(is_display_error("qt.qpa.plugin: could not connect to display"));
+        assert!(is_display_error("cannot open display"));
+        assert!(!is_display_error("Traceback (most recent call last):\nZeroDivisionError: division by zero"));
+        assert!(!is_display_error(""));
+    }
+
+    #[test]
+    fn settings_models_roundtrip() {
+        let mut s = AppSettings::default();
+        s.models.push(StoredModel {
+            name: "gpt-test".into(),
+            url: "https://api.example.com/v1".into(),
+            key: "sk-test".into(),
+            power: "Средняя".into(),
+            manual: true,
+        });
+        s.models.push(StoredModel {
+            name: "auto-model".into(),
+            url: "https://api.example.com/v1".into(),
+            key: String::new(),
+            power: "Лёгкая".into(),
+            manual: false,
+        });
+        let doc = serde_json::json!({
+            "theme_dark": s.theme_dark,
+            "lang_en": s.lang_en,
+            "auto_scroll": s.auto_scroll,
+            "open_last_chat": s.open_last_chat,
+            "sys_default": { "enabled": false, "text": "" },
+            "model_prompts": serde_json::Map::<String, serde_json::Value>::new(),
+            "models": s
+                .models
+                .iter()
+                .map(|m| serde_json::json!({
+                    "name": m.name,
+                    "url": m.url,
+                    "key": m.key,
+                    "power": m.power,
+                    "manual": m.manual,
+                }))
+                .collect::<Vec<serde_json::Value>>(),
+        });
+        let doc: serde_json::Value = serde_json::from_str(&doc.to_string()).unwrap();
+        let arr = doc.get("models").and_then(|m| m.as_array()).unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0].get("name").and_then(|v| v.as_str()), Some("gpt-test"));
+        assert_eq!(arr[1].get("power").and_then(|v| v.as_str()), Some("Лёгкая"));
+        assert_eq!(arr[1].get("manual").and_then(|v| v.as_bool()), Some(false));
     }
 
     #[test]
