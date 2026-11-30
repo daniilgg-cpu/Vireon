@@ -127,17 +127,25 @@ fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String,
                 "For Yandex Cloud specify Folder ID in connection settings (or a model name like gpt://<FOLDER_ID>/<MODEL_NAME>)",
             ));
         }
-        match request_chat_completions(&agent, cfg, messages) {
+        match request_responses(&agent, cfg, messages) {
             Ok(text) => return Ok(text),
-            Err(e) => {
-                let endpoint_missing =
-                    ["HTTP 404", "HTTP 405", "HTTP 501"].iter().any(|p| e.starts_with(p));
-                if !endpoint_missing {
-                    return Err(e);
+            Err(resp_err) => {
+                let endpoint_missing = ["HTTP 404", "HTTP 405", "HTTP 501"]
+                    .iter()
+                    .any(|p| resp_err.starts_with(p));
+                let assistants_denied = resp_err.starts_with("HTTP 403")
+                    && resp_err.contains("ai.assistants");
+                if endpoint_missing || assistants_denied {
+                    match request_chat_completions(&agent, cfg, messages) {
+                        Ok(text) => return Ok(text),
+                        Err(chat_err) => {
+                            return Err(format!("{}; /chat/completions: {}", resp_err, chat_err));
+                        }
+                    }
                 }
+                return Err(resp_err);
             }
         }
-        return request_responses(&agent, cfg, messages);
     }
     request_chat_completions(&agent, cfg, messages)
 }
@@ -157,6 +165,7 @@ fn request_responses(
     }
     let body = serde_json::json!({
         "model": yandex_model_uri(cfg),
+        "instructions": "",
         "input": messages
             .iter()
             .map(|(role, content)| serde_json::json!({"role": role, "content": content}))

@@ -34,11 +34,11 @@ Vireon/
 | 72–78 | `yandex_model_uri` | Идентификатор модели Yandex `gpt://<FOLDER_ID>/<MODEL_NAME>` (полный `gpt://…` передаётся как есть; без folder — имя без изменений) |
 | 80–102 | `response_text` | Извлечение текста ответа: `output_text` → `output[*].content[*].text` (Responses API) → `choices[0].message.content` (chat/completions) |
 | 104–116 | `http_err` | Единый формат ошибки сети: `HTTP <код>: <текст>` либо «Сеть: …» |
-| 118–143 | `request_chat` | Единая точка запроса: для Yandex — сначала проверка Folder ID (понятная ошибка, если пуст), затем `/v1/chat/completions` (`request_chat_completions`), при 404/405/501 — откат на Responses API (`request_responses`); реальные ошибки (401/403/5xx) возвращаются пользователю без подмены; для остальных провайдеров — сразу chat/completions |
-| 145–170 | `request_responses` | POST `{base}/responses` (Responses API): заголовки `Authorization: Api-Key <ключ>` и `OpenAI-Project: <Folder ID>`, body с моделью `gpt://<folder>/<model>`, `input` = сообщения, `stream: false` |
-| 172–198 | `request_chat_completions` | POST `…/v1/chat/completions`: `Bearer` (для Yandex — `Api-Key`), `OpenAI-Project` для Yandex, парсинг через `response_text` |
-| 200–219 | `fetch_models` | Обёртка над `fetch_models_request`: возвращает `(список, примечание)`; для Yandex при 403/404/405 — базовый список `yandexgpt`, `yandexgpt-lite` и примечание с исходной ошибкой API (ошибка не скрывается) |
-| 221–284 | `fetch_models_request` | GET `…/v1/models`: `Bearer` (для Yandex — `Api-Key`) + `OpenAI-Project: <Folder ID>`, парсинг `data[].id` |
+| 118–152 | `request_chat` | Единая точка запроса: для Yandex — сначала проверка Folder ID (понятная ошибка, если пуст), затем Responses API (`request_responses`) — основной путь по официальным примерам; при 404/405/501 или 403 «нужна роль ai.assistants.*» — откат на `/v1/chat/completions`; если резерв тоже упал — возвращаются обе ошибки; для остальных провайдеров — сразу chat/completions |
+| 154–179 | `request_responses` | POST `{base}/responses` (Responses API): заголовки `Authorization: Api-Key <ключ>` и `OpenAI-Project: <Folder ID>`, body с моделью `gpt://<folder>/<model>`, `instructions: ""`, `input` = сообщения, `stream: false` |
+| 181–207 | `request_chat_completions` | POST `…/v1/chat/completions`: `Bearer` (для Yandex — `Api-Key`), `OpenAI-Project` для Yandex, парсинг через `response_text` |
+| 209–228 | `fetch_models` | Обёртка над `fetch_models_request`: возвращает `(список, примечание)`; для Yandex при 403/404/405 — базовый список `yandexgpt`, `yandexgpt-lite` и примечание с исходной ошибкой API (ошибка не скрывается) |
+| 230–293 | `fetch_models_request` | GET `…/v1/models`: `Bearer` (для Yandex — `Api-Key`) + `OpenAI-Project: <Folder ID>`, парсинг `data[].id` |
 | 87–146 | `fetch_models` | GET `…/v1/models`, парсинг `data[].id` — автозагрузка списка моделей провайдера |
 | 271–326 | `inline_clean`, `flush_para`, `push_text_blocks` | Разбор Markdown-текста на блоки: параграфы (kind 0), заголовки `#` (kind 2), inline-элементы (kind 3) |
 | 328–355 | `looks_like_filename` | Белый список ~60 расширений (py, rs, html, toml…); решает, является ли токен именем файла |
