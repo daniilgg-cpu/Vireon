@@ -12,6 +12,7 @@ use std::time::Duration;
 #[derive(Clone)]
 struct ModelCfg {
     name: String,
+    id: String,
     url: String,
     key: String,
     keys: Vec<String>,
@@ -21,9 +22,14 @@ struct ModelCfg {
 impl ModelCfg {
     fn from_info(m: &ModelInfo) -> Self {
         let keys: Vec<String> = m.keys.iter().map(|k| k.to_string()).collect();
+        let id = {
+            let s = m.id.trim();
+            if s.is_empty() { m.name.to_string() } else { s.to_string() }
+        };
         if keys.is_empty() {
             return Self {
                 name: m.name.to_string(),
+                id,
                 url: m.url.to_string(),
                 key: m.key.to_string(),
                 keys,
@@ -33,6 +39,7 @@ impl ModelCfg {
         let idx = (m.key_index.max(0) as usize).min(keys.len() - 1);
         Self {
             name: m.name.to_string(),
+            id,
             url: m.url.to_string(),
             key: keys[idx].clone(),
             keys,
@@ -96,7 +103,7 @@ fn chat_request_body(
 ) -> serde_json::Value {
     let t = gen_temperature();
     let mut body = serde_json::json!({
-        "model": cfg.name,
+        "model": cfg.id,
         "messages": messages
             .iter()
             .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
@@ -2134,6 +2141,7 @@ struct PromptEntry {
 #[derive(Clone)]
 struct StoredModel {
     name: String,
+    id: String,
     url: String,
     key: String,
     keys: Vec<String>,
@@ -2275,6 +2283,7 @@ fn save_settings(s: &AppSettings) {
             .iter()
             .map(|m| serde_json::json!({
                 "name": m.name,
+                "id": m.id,
                 "url": m.url,
                 "key": m.key,
                 "keys": m.keys,
@@ -2348,8 +2357,15 @@ fn load_settings() -> AppSettings {
             if keys.is_empty() && !key.is_empty() {
                 keys.push(key.clone());
             }
+            let id = m
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| name.clone());
             models.push(StoredModel {
                 name,
+                id,
                 url: m
                     .get("url")
                     .and_then(|v| v.as_str())
@@ -2438,6 +2454,7 @@ fn sync_models_settings(vec_model: &VecModel<ModelInfo>, s: &mut AppSettings) {
         .iter()
         .map(|m| StoredModel {
             name: m.name.to_string(),
+            id: m.id.to_string(),
             url: m.url.to_string(),
             key: m.key.to_string(),
             keys: m.keys.iter().map(|k| k.to_string()).collect(),
@@ -2920,6 +2937,7 @@ fn main() -> Result<(), slint::PlatformError> {
         for m in &s.models {
             models.push(ModelInfo {
                 name: m.name.clone().into(),
+                id: m.id.clone().into(),
                 power: m.power.clone().into(),
                 url: m.url.clone().into(),
                 key: m.key.clone().into(),
@@ -3309,21 +3327,30 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_weak = ui.as_weak();
     let models_add = models.clone();
     let settings_add = app_settings.clone();
-    ui.on_add_model(move |name, url, key, power| {
+    ui.on_add_model(move |name, id, url, key, power| {
         let ui = ui_weak.upgrade().unwrap();
         let name = name.trim().to_string();
+        let mut mid = id.trim().to_string();
         let url = url.trim().to_string();
         if name.is_empty() || url.is_empty() {
             ui.set_settings_error(trs("Заполните название и адрес", "Fill in the name and address").into());
             return;
         }
+        if mid.is_empty() {
+            mid = name.clone();
+        }
         if models_add.iter().any(|m| m.name.as_str() == name) {
             ui.set_settings_error(trs("Модель с таким названием уже подключена", "A model with this name is already connected").into());
+            return;
+        }
+        if models_add.iter().any(|m| m.id.as_str() == mid) {
+            ui.set_settings_error(trs("Модель с таким ID уже подключена", "A model with this ID is already connected").into());
             return;
         }
         ui.set_settings_error("".into());
         models_add.push(ModelInfo {
             name: name.clone().into(),
+            id: mid.into(),
             power,
             url: url.clone().into(),
             key: key.trim().to_string().into(),
@@ -3417,6 +3444,7 @@ fn main() -> Result<(), slint::PlatformError> {
         };
         ui.set_model_edit_index(index);
         ui.set_model_edit_name(row.name.clone());
+        ui.set_model_edit_id(row.id.clone());
         ui.set_model_edit_url(row.url.clone());
         ui.set_model_edit_active(row.key_index);
         let keys: Vec<slint::SharedString> = row.keys.iter().map(|k| k.clone()).collect();
@@ -3429,7 +3457,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let models_save = models.clone();
     let settings_save = app_settings.clone();
     let groups_edit = groups.clone();
-    ui.on_save_model_edit(move |index, name, url| {
+    ui.on_save_model_edit(move |index, name, id, url| {
         let ui = ui_weak.upgrade().unwrap();
         let model_rc = ModelRc::from(models_save.clone());
         let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
@@ -3441,6 +3469,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         let index = index as usize;
         let name = name.trim().to_string();
+        let mut mid = id.trim().to_string();
         let url = url.trim().to_string();
         if name.is_empty() || url.is_empty() {
             ui.set_model_edit_error(
@@ -3448,15 +3477,26 @@ fn main() -> Result<(), slint::PlatformError> {
             );
             return;
         }
+        if mid.is_empty() {
+            mid = name.clone();
+        }
         let mut row = vec_model.row_data(index).unwrap();
         let old_name = row.name.to_string();
+        let old_id = row.id.to_string();
         if name != old_name && vec_model.iter().any(|m| m.name.as_str() == name) {
             ui.set_model_edit_error(
                 trs("Модель с таким названием уже подключена", "A model with this name is already connected").into(),
             );
             return;
         }
+        if mid != old_id && vec_model.iter().any(|m| m.id.as_str() == mid) {
+            ui.set_model_edit_error(
+                trs("Модель с таким ID уже подключена", "A model with this ID is already connected").into(),
+            );
+            return;
+        }
         row.name = name.clone().into();
+        row.id = mid.into();
         row.url = url.clone().into();
         row.local = is_local_url(&url);
         vec_model.set_row_data(index, row);
@@ -3651,11 +3691,12 @@ fn main() -> Result<(), slint::PlatformError> {
                                 vec_model.iter().filter(|m| m.manual).collect();
                             let mut rows = manual.clone();
                             for id in &list {
-                                if rows.iter().any(|m| m.name.as_str() == id.as_str()) {
+                                if rows.iter().any(|m| m.id.as_str() == id.as_str()) {
                                     continue;
                                 }
                                 rows.push(ModelInfo {
                                     name: id.clone().into(),
+                                    id: id.clone().into(),
                                     power: "Средняя".into(),
                                     url: url_c.clone().into(),
                                     key: key_c.clone().into(),
@@ -4452,6 +4493,7 @@ mod tests {
         set_gen_options(0.5, false);
         let cfg = ModelCfg {
             name: "m".into(),
+            id: "m-id".into(),
             url: "http://x".into(),
             key: String::new(),
             keys: Vec::new(),
@@ -4470,6 +4512,7 @@ mod tests {
     fn cache_key_is_stable_and_sensitive() {
         let cfg = ModelCfg {
             name: "m".into(),
+            id: "m".into(),
             url: "u".into(),
             key: String::new(),
             keys: Vec::new(),
@@ -4480,6 +4523,7 @@ mod tests {
         assert_ne!(cache_key(&cfg, &msgs, 0.7), cache_key(&cfg, &msgs, 0.8));
         let other = ModelCfg {
             name: "m2".into(),
+            id: "m2".into(),
             url: "u".into(),
             key: String::new(),
             keys: Vec::new(),
@@ -4516,6 +4560,7 @@ mod tests {
         let mut s = AppSettings::default();
         s.models.push(StoredModel {
             name: "gpt-test".into(),
+            id: "gpt-4o-mini".into(),
             url: "https://api.example.com/v1".into(),
             key: "sk-2".into(),
             keys: vec!["sk-1".into(), "sk-2".into()],
@@ -4525,6 +4570,7 @@ mod tests {
         });
         s.models.push(StoredModel {
             name: "auto-model".into(),
+            id: "auto-model".into(),
             url: "https://api.example.com/v1".into(),
             key: String::new(),
             keys: Vec::new(),
@@ -4544,6 +4590,7 @@ mod tests {
                 .iter()
                 .map(|m| serde_json::json!({
                     "name": m.name,
+                    "id": m.id,
                     "url": m.url,
                     "key": m.key,
                     "keys": m.keys,
@@ -4564,6 +4611,10 @@ mod tests {
             Some(2)
         );
         assert_eq!(arr[0].get("key_index").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(
+            arr[0].get("id").and_then(|v| v.as_str()),
+            Some("gpt-4o-mini")
+        );
     }
 
     #[test]
@@ -4574,6 +4625,7 @@ mod tests {
         ])));
         let info = ModelInfo {
             name: "m".into(),
+            id: "m-id".into(),
             power: "".into(),
             url: "u".into(),
             key: "k1".into(),
@@ -4586,12 +4638,14 @@ mod tests {
         let cfg = ModelCfg::from_info(&info);
         assert_eq!(cfg.key, "k2");
         assert_eq!(cfg.key_idx, 1);
+        assert_eq!(cfg.id, "m-id");
         assert_eq!(rotate_step(2, 1), 0);
         assert_eq!(rotate_step(2, 0), 1);
 
         let keys = ModelRc::from(Rc::new(VecModel::from(vec![slint::SharedString::from("k1")])));
         let info = ModelInfo {
             name: "m".into(),
+            id: "".into(),
             power: "".into(),
             url: "u".into(),
             key: "k1".into(),
@@ -4607,6 +4661,7 @@ mod tests {
 
         let info = ModelInfo {
             name: "m".into(),
+            id: "".into(),
             power: "".into(),
             url: "u".into(),
             key: "legacy".into(),
@@ -4619,6 +4674,7 @@ mod tests {
         let cfg = ModelCfg::from_info(&info);
         assert_eq!(cfg.key, "legacy");
         assert!(cfg.keys.is_empty());
+        assert_eq!(cfg.id, "m");
     }
 
     #[test]

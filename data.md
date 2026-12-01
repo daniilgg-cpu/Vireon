@@ -196,9 +196,9 @@ AppWindow
   `new-project-chat(int)`, `pick-project-folder() -> string`, `wizard-advance`,
   `add-model`, `refresh-models`, `set-model-power(int,string)`, `remove-model(int)`,
   `download-file(string,string)`, `edit-model(int)`,
-  `save-model-edit(int,string,string)`, `add-model-key(int)`,
+  `save-model-edit(int,string,string,string)` (index, name, id, url), `add-model-key(int)`,
   `remove-model-key(int,int)`, `change-model-key(int,int,string)`;
-  свойства диалога настройки модели `model-edit-open/-index/-name/-url/-keys/-active/-error`.
+  свойства диалога настройки модели `model-edit-open/-index/-name/-id/-url/-keys/-active/-error`.
   Группы: `open-group-wizard()`, `group-toggle-model(int)`, `create-group`,
   `delete-group(int)`, `send-group-message(string)`, `stop-group-discussion`;
   свойства `group-mode`, `active-group-index`, `group-name`,

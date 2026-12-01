@@ -3,6 +3,7 @@
 
 export struct ModelInfo {
     name: string,
+    id: string,
     power: string,
     url: string,
     key: string,
@@ -152,6 +153,8 @@ export global L10n {
         if (s == "Поведение приложения") { return "App behavior"; }
         if (s == "Модели") { return "Models"; }
         if (s == "Подключённые") { return "Connected"; }
+        if (s == "ID модели") { return "Model ID"; }
+        if (s == "ID модели (как на сервере, напр. qwen2.5:7b)") { return "Model ID (as on the server, e.g. qwen2.5:7b)"; }
         if (s == "Системный промпт") { return "System prompt"; }
         if (s == "Тёмная") { return "Dark"; }
         if (s == "Светлая") { return "Light"; }
@@ -1641,6 +1644,7 @@ component SettingsView inherits Rectangle {
     in-out property <bool> model-edit-open;
     in-out property <int> model-edit-index;
     in-out property <string> model-edit-name;
+    in-out property <string> model-edit-id;
     in-out property <string> model-edit-url;
     in-out property <[string]> model-edit-keys;
     in-out property <int> model-edit-active;
@@ -1651,13 +1655,13 @@ component SettingsView inherits Rectangle {
     in-out property <string> prompt-model-text;
     in-out property <bool> prompt-model-on;
     in property <string> assistant-model;
-    callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
+    callback add-model(string /* name */, string /* id */, string /* url */, string /* key */, string /* power */);
     callback assistant-model-changed(string /* name */);
     callback refresh-models(string /* url */, string /* key */);
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
     callback edit-model(int /* index */);
-    callback save-model-edit(int /* index */, string /* name */, string /* url */);
+    callback save-model-edit(int /* index */, string /* name */, string /* id */, string /* url */);
     callback add-model-key(int /* index */);
     callback remove-model-key(int /* index */, int /* key index */);
     callback change-model-key(int /* index */, int /* key index */, string /* key */);
@@ -1673,6 +1677,7 @@ component SettingsView inherits Rectangle {
 
     property <bool> models-open: true;
     property <string> new-name;
+    property <string> new-id;
     property <string> new-url;
     property <string> new-key;
     property <string> auto-url;
@@ -2483,6 +2488,10 @@ component SettingsView inherits Rectangle {
                                 text <=> root.new-name;
                             }
                             FieldInput {
+                                placeholder: L10n.tr("ID модели (как на сервере, напр. qwen2.5:7b)");
+                                text <=> root.new-id;
+                            }
+                            FieldInput {
                                 placeholder: L10n.tr("Адрес (URL или IP, напр. http://localhost:1234/v1)");
                                 text <=> root.new-url;
                             }
@@ -2499,8 +2508,9 @@ component SettingsView inherits Rectangle {
                                     height: parent.height;
                                     label: L10n.tr("Добавить");
                                     clicked => {
-                                        root.add-model(root.new-name, root.new-url, root.new-key, "Средняя");
+                                        root.add-model(root.new-name, root.new-id, root.new-url, root.new-key, "Средняя");
                                         root.new-name = "";
+                                        root.new-id = "";
                                         root.new-url = "";
                                         root.new-key = "";
                                     }
@@ -2860,6 +2870,28 @@ component SettingsView inherits Rectangle {
                 }
 
                 Text {
+                    text: L10n.tr("ID модели");
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text-dim;
+                }
+                Rectangle {
+                    height: 34px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.chip-bg;
+                    TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        y: (parent.height - self.preferred-height) / 2;
+                        font-size: 12.5px;
+                        color: Theme.text;
+                        text <=> root.model-edit-id;
+                    }
+                }
+
+                Text {
                     text: L10n.tr("Адрес URL/IP");
                     font-size: 11px;
                     font-weight: 600;
@@ -2977,7 +3009,7 @@ component SettingsView inherits Rectangle {
                     background: @linear-gradient(180deg, Theme.user-border 0%, Theme.user-grad-2 100%);
                     edit-save-touch := TouchArea {
                         mouse-cursor: pointer;
-                        clicked => { root.save-model-edit(root.model-edit-index, root.model-edit-name, root.model-edit-url); }
+                        clicked => { root.save-model-edit(root.model-edit-index, root.model-edit-name, root.model-edit-id, root.model-edit-url); }
                     }
                     Text {
                         width: parent.width;
@@ -3467,6 +3499,7 @@ export component AppWindow inherits Window {
     in-out property <bool> model-edit-open: false;
     in-out property <int> model-edit-index: 0;
     in-out property <string> model-edit-name: "";
+    in-out property <string> model-edit-id: "";
     in-out property <string> model-edit-url: "";
     in-out property <[string]> model-edit-keys;
     in-out property <int> model-edit-active: 0;
@@ -3492,13 +3525,13 @@ export component AppWindow inherits Window {
     in-out property <[GroupCheckModel]> group-check-models;
 
     callback send-message(string /* text */);
-    callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
+    callback add-model(string /* name */, string /* id */, string /* url */, string /* key */, string /* power */);
     callback assistant-model-changed(string /* name */);
     callback refresh-models(string /* url */, string /* key */);
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
     callback edit-model(int /* index */);
-    callback save-model-edit(int /* index */, string /* name */, string /* url */);
+    callback save-model-edit(int /* index */, string /* name */, string /* id */, string /* url */);
     callback add-model-key(int /* index */);
     callback remove-model-key(int /* index */, int /* key index */);
     callback change-model-key(int /* index */, int /* key index */, string /* key */);
@@ -4123,6 +4156,7 @@ export component AppWindow inherits Window {
                 model-edit-open <=> root.model-edit-open;
                 model-edit-index <=> root.model-edit-index;
                 model-edit-name <=> root.model-edit-name;
+                model-edit-id <=> root.model-edit-id;
                 model-edit-url <=> root.model-edit-url;
                 model-edit-keys <=> root.model-edit-keys;
                 model-edit-active <=> root.model-edit-active;
@@ -4130,14 +4164,14 @@ export component AppWindow inherits Window {
                 prompt-model-name <=> root.prompt-model-name;
                 prompt-model-text <=> root.prompt-model-text;
                 prompt-model-on <=> root.prompt-model-on;
-                add-model(name, url, key, power) => { root.add-model(name, url, key, power); }
+                add-model(name, id, url, key, power) => { root.add-model(name, id, url, key, power); }
                 assistant-model: root.assistant-model;
                 assistant-model-changed(name) => { root.assistant-model-changed(name); }
                 refresh-models(url, key) => { root.refresh-models(url, key); }
                 set-model-power(index, power) => { root.set-model-power(index, power); }
                 remove-model(index) => { root.remove-model(index); }
                 edit-model(index) => { root.edit-model(index); }
-                save-model-edit(index, name, url) => { root.save-model-edit(index, name, url); }
+                save-model-edit(index, name, id, url) => { root.save-model-edit(index, name, id, url); }
                 add-model-key(index) => { root.add-model-key(index); }
                 remove-model-key(index, key) => { root.remove-model-key(index, key); }
                 change-model-key(index, key, text) => { root.change-model-key(index, key, text); }
