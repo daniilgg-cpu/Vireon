@@ -7,6 +7,7 @@ export struct ModelInfo {
     url: string,
     key: string,
     manual: bool,
+    local: bool,
     prompt-set: bool,
 }
 
@@ -172,6 +173,12 @@ export global L10n {
         if (s == "Подключение AI-моделей (OpenAI-совместимый API)") { return "Connect AI models (OpenAI-compatible API)"; }
         if (s == "Проекты") { return "Projects"; }
         if (s == "Чаты") { return "Chats"; }
+        if (s == "Ассистент") { return "Assistant"; }
+        if (s == "Модель Ассистента") { return "Assistant model"; }
+        if (s == "Настройки системного помощника") { return "System helper settings"; }
+        if (s == "Модель, которая отвечает в разделе «Ассистент»") { return "The model that replies in the Assistant section"; }
+        if (s == "локальная") { return "local"; }
+        if (s == "облачная") { return "cloud"; }
         if (s == "Создание проекта") { return "Create project"; }
         if (s == "Название проекта") { return "Project name"; }
         if (s == "Введите название проекта") { return "Enter project name"; }
@@ -1528,7 +1535,9 @@ component SettingsView inherits Rectangle {
     in-out property <string> prompt-model-name;
     in-out property <string> prompt-model-text;
     in-out property <bool> prompt-model-on;
+    in property <string> assistant-model;
     callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
+    callback assistant-model-changed(string /* name */);
     callback refresh-models(string /* url */, string /* key */);
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
@@ -1568,6 +1577,7 @@ component SettingsView inherits Rectangle {
                 : root.page == "lang" ? L10n.tr("Язык интерфейса")
                 : root.page == "behavior" ? L10n.tr("Поведение приложения")
                 : root.page == "prompt" ? L10n.tr("Системный промпт")
+                : root.page == "assistant" ? L10n.tr("Ассистент")
                 : L10n.tr("Модели");
             font-size: 22px;
             font-weight: 800;
@@ -1581,6 +1591,7 @@ component SettingsView inherits Rectangle {
                 : root.page == "lang" ? L10n.tr("Русский или English")
                 : root.page == "behavior" ? L10n.tr("Как приложение ведёт себя при работе")
                 : root.page == "prompt" ? L10n.tr("Системные инструкции для моделей")
+                : root.page == "assistant" ? L10n.tr("Настройки системного помощника")
                 : L10n.tr("Подключение AI-моделей (OpenAI-совместимый API)");
             font-size: 12.5px;
             color: Theme.text-dim;
@@ -2299,6 +2310,20 @@ component SettingsView inherits Rectangle {
                                 }
                             }
 
+                            Rectangle {
+                                width: 72px;
+                                height: 18px;
+                                border-radius: 6px;
+                                background: Theme.badge-bg;
+                                Text {
+                                    text: m.local ? L10n.tr("локальная") : L10n.tr("облачная");
+                                    font-size: 10px;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    color: m.local ? Theme.copper-light : Theme.text-dim;
+                                }
+                            }
+
                             Rectangle { horizontal-stretch: 1; }
 
                             Rectangle {
@@ -2353,6 +2378,47 @@ component SettingsView inherits Rectangle {
             }
         }
 
+        // ===== Страница «Ассистент» =====
+        if root.page == "assistant": Rectangle {
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.stroke-soft;
+            background: Theme.card;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.35);
+            drop-shadow-offset-y: 3px;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                Text {
+                    text: L10n.tr("Ассистент");
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+
+                Text {
+                    text: L10n.tr("Модель, которая отвечает в разделе «Ассистент»");
+                    font-size: 11.5px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    height: 30px;
+                    ModelChip {
+                        width: 220px;
+                        height: parent.height;
+                        model: root.assistant-model;
+                        items: root.connected-models;
+                        select-model(value) => { root.assistant-model-changed(value); }
+                    }
+                }
+            }
+        }
+
 
         Rectangle { vertical-stretch: 1; }
     }
@@ -2398,15 +2464,17 @@ export component AppWindow inherits Window {
     in-out property <string> prompt-model-name: "";
     in-out property <string> prompt-model-text: "";
     in-out property <bool> prompt-model-on: false;
+    in-out property <string> assistant-model: "";
 
     callback send-message(string /* text */);
     callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
+    callback assistant-model-changed(string /* name */);
     callback refresh-models(string /* url */, string /* key */);
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
     callback download-file(string /* filename */, string /* code */);
     callback new-chat;
-    callback sidebar-click(int /* kind: 0 project, 1 project chat, 2 root chat */, int /* index */);
+    callback sidebar-click(int /* kind: 0 project, 1 project chat, 2 root chat, 5 assistant */, int /* index */);
     callback delete-chat(int /* kind: 1 project chat, 2 root chat */, int /* index */);
     callback new-project-chat(int /* project index */);
     callback pick-project-folder() -> string;
@@ -2583,13 +2651,13 @@ export component AppWindow inherits Window {
                             spacing: 2px;
 
                             for it[i] in root.sidebar-items: Rectangle {
-                                height: it.kind == 0 || it.kind == 3 ? 26px : 30px;
+                                height: it.kind == 0 || it.kind == 3 || it.kind == 4 ? 26px : 30px;
                                 border-radius: 8px;
                                 border-width: 1px;
-                                border-color: it.active && it.kind != 0 && it.kind != 3
+                                border-color: it.active && it.kind != 0 && it.kind != 3 && it.kind != 4
                                     ? Theme.user-border
                                     : (side-touch.has-hover ? Theme.hover-bg : transparent);
-                                background: it.active && it.kind != 0 && it.kind != 3
+                                background: it.active && it.kind != 0 && it.kind != 3 && it.kind != 4
                                     ? Theme.row-active
                                     : (side-touch.has-hover ? Theme.row-hover : transparent);
                                 animate background { duration: 140ms; }
@@ -2626,12 +2694,13 @@ export component AppWindow inherits Window {
                                     width: parent.width - (it.kind == 0 ? 40px : (it.kind == 1 ? 34px : 20px));
                                     height: parent.height;
                                     vertical-alignment: center;
-                                    text: it.kind == 3 ? L10n.tr("Чаты")
+                                    text: it.kind == 4 ? L10n.tr("Ассистент")
+                                        : it.kind == 3 ? L10n.tr("Чаты")
                                         : (it.title == "" ? L10n.tr("Новый чат") : it.title);
                                     font-size: 11px;
-                                    font-weight: it.kind == 0 || it.kind == 3 ? 700 : 400;
+                                    font-weight: it.kind == 0 || it.kind == 3 || it.kind == 4 ? 700 : 400;
                                     overflow: elide;
-                                    color: it.active && it.kind != 0 && it.kind != 3 ? Theme.text : Theme.text-dim;
+                                    color: it.active && it.kind != 0 && it.kind != 3 && it.kind != 4 ? Theme.text : Theme.text-dim;
                                 }
 
                                 // «+» у проекта — новый чат внутри проекта
@@ -2826,6 +2895,12 @@ export component AppWindow inherits Window {
                         active: root.settings-page == "prompt";
                         open => { root.settings-page = "prompt"; }
                     }
+                    NavItem {
+                        vertical-stretch: 0;
+                        label: L10n.tr("Ассистент");
+                        active: root.settings-page == "assistant";
+                        open => { root.settings-page = "assistant"; }
+                    }
 
                     Rectangle { vertical-stretch: 1; }
                 }
@@ -2905,6 +2980,8 @@ export component AppWindow inherits Window {
                 prompt-model-text <=> root.prompt-model-text;
                 prompt-model-on <=> root.prompt-model-on;
                 add-model(name, url, key, power) => { root.add-model(name, url, key, power); }
+                assistant-model: root.assistant-model;
+                assistant-model-changed(name) => { root.assistant-model-changed(name); }
                 refresh-models(url, key) => { root.refresh-models(url, key); }
                 set-model-power(index, power) => { root.set-model-power(index, power); }
                 remove-model(index) => { root.remove-model(index); }

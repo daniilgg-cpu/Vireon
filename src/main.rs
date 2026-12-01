@@ -497,6 +497,10 @@ fn ask_save_path(fname: &str) -> Option<PathBuf> {
     Some(target)
 }
 
+const ASSISTANT_MARK: &str = "__assistant__";
+const ASSISTANT_TITLE: &str = "Ассистент";
+const ASSISTANT_PROMPT: &str = include_str!("../prompts/assistant.md");
+
 #[derive(Clone)]
 struct ChatSession {
     title: String,
@@ -649,6 +653,36 @@ fn load_chat_into_ui(ui: &AppWindow, s: &ChatSession) {
     }
 }
 
+fn is_local_url(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or(stripped)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "::1" || !host.contains(['.', ':']) {
+        return true;
+    }
+    if host.contains(':') {
+        return host.starts_with("fe80") || host.starts_with("fc") || host.starts_with("fd");
+    }
+    let octets: Vec<Option<u8>> = host.split('.').map(|p| p.parse().ok()).collect();
+    if octets.len() == 4 && octets.iter().all(|o| o.is_some()) {
+        let o: Vec<u8> = octets.into_iter().flatten().collect();
+        return o[0] == 127
+            || o[0] == 10
+            || (o[0] == 192 && o[1] == 168)
+            || (o[0] == 172 && (16..=31).contains(&o[1]));
+    }
+    host.ends_with(".local") || host.ends_with(".lan")
+}
+
 fn refresh_sidebar(
     ui: &AppWindow,
     projects: &[Project],
@@ -656,6 +690,23 @@ fn refresh_sidebar(
     active_chat: usize,
 ) {
     let mut items: Vec<SidebarItem> = Vec::new();
+    // Системный раздел «Ассистент» — всегда перед проектами
+    items.push(SidebarItem {
+        kind: 4,
+        title: ASSISTANT_TITLE.into(),
+        index: -1,
+        active: false.into(),
+    });
+    for (si, s) in sessions.iter().enumerate() {
+        if s.project == ASSISTANT_MARK {
+            items.push(SidebarItem {
+                kind: 5,
+                title: s.title.clone().into(),
+                index: si as i32,
+                active: (si == active_chat).into(),
+            });
+        }
+    }
     for (pi, p) in projects.iter().enumerate() {
         let proj_active = sessions
             .get(active_chat)
@@ -761,6 +812,7 @@ struct AppSettings {
     lang_en: bool,
     auto_scroll: bool,
     open_last_chat: bool,
+    assistant_model: String,
     sys_default: PromptEntry,
     model_prompts: std::collections::BTreeMap<String, PromptEntry>,
     models: Vec<StoredModel>,
@@ -773,6 +825,7 @@ impl Default for AppSettings {
             lang_en: false,
             auto_scroll: true,
             open_last_chat: true,
+            assistant_model: String::new(),
             sys_default: PromptEntry {
                 enabled: false,
                 text: String::new(),
@@ -800,6 +853,7 @@ fn save_settings(s: &AppSettings) {
         "lang_en": s.lang_en,
         "auto_scroll": s.auto_scroll,
         "open_last_chat": s.open_last_chat,
+        "assistant_model": s.assistant_model,
         "sys_default": prompts(&s.sys_default),
         "model_prompts": s
             .model_prompts
@@ -894,6 +948,11 @@ fn load_settings() -> AppSettings {
             .get("open_last_chat")
             .and_then(|t| t.as_bool())
             .unwrap_or(true),
+        assistant_model: doc
+            .get("assistant_model")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string(),
         sys_default: load_prompt(doc.get("sys_default")),
         model_prompts: prompts,
         models,
@@ -1206,6 +1265,16 @@ fn main() -> Result<(), slint::PlatformError> {
     } else {
         loaded_sessions
     }));
+    {
+        let mut st = sessions.lock().unwrap();
+        if !st.iter().any(|s| s.project == ASSISTANT_MARK) {
+            st.push(ChatSession {
+                title: ASSISTANT_TITLE.to_string(),
+                messages: Vec::new(),
+                project: ASSISTANT_MARK.to_string(),
+            });
+        }
+    }
     let projects = Arc::new(Mutex::new(loaded_projects));
     let active = Rc::new(std::cell::Cell::new(
         loaded_active.min(sessions.lock().unwrap().len() - 1),
@@ -1235,6 +1304,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 url: m.url.clone().into(),
                 key: m.key.clone().into(),
                 manual: m.manual,
+                local: is_local_url(&m.url),
                 prompt_set: s
                     .model_prompts
                     .get(&m.name)
@@ -1244,6 +1314,13 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         if let Some(first) = models.iter().next() {
             ui.set_selected_model(first.name.clone());
+        }
+        if s.assistant_model.is_empty() {
+            if let Some(first) = models.iter().next() {
+                ui.set_assistant_model(first.name.clone());
+            }
+        } else {
+            ui.set_assistant_model(s.assistant_model.clone().into());
         }
     }
     if !ui.get_opt_open_last() {
@@ -1311,7 +1388,7 @@ fn main() -> Result<(), slint::PlatformError> {
             );
             return;
         }
-        if kind != 1 && kind != 2 {
+        if kind != 1 && kind != 2 && kind != 5 {
             return;
         }
         if index >= sessions_sel.lock().unwrap().len() {
@@ -1530,9 +1607,10 @@ fn main() -> Result<(), slint::PlatformError> {
         models_add.push(ModelInfo {
             name: name.clone().into(),
             power,
-            url: url.into(),
+            url: url.clone().into(),
             key: key.trim().to_string().into(),
             manual: true,
+            local: is_local_url(&url),
             prompt_set: false,
         });
         ui.set_selected_model(name.into());
@@ -1672,6 +1750,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                     url: url_c.clone().into(),
                                     key: key_c.clone().into(),
                                     manual: false,
+                                    local: is_local_url(&url_c),
                                     prompt_set: settings_models
                                         .lock()
                                         .unwrap()
@@ -1742,6 +1821,25 @@ fn main() -> Result<(), slint::PlatformError> {
         if send_idx >= sessions_send.lock().unwrap().len() {
             return;
         }
+        let is_assistant = sessions_send.lock().unwrap()[send_idx].project == ASSISTANT_MARK;
+        let cfg = if is_assistant {
+            let am = settings_send.lock().unwrap().assistant_model.clone();
+            if am.is_empty() {
+                cfg
+            } else {
+                models_send
+                    .iter()
+                    .find(|m| m.name.as_str() == am)
+                    .map(|m| ModelCfg {
+                        name: m.name.to_string(),
+                        url: m.url.to_string(),
+                        key: m.key.to_string(),
+                    })
+                    .unwrap_or(cfg)
+            }
+        } else {
+            cfg
+        };
         {
             let mut store = sessions_send.lock().unwrap();
             if store[send_idx].title.is_empty() {
@@ -1764,7 +1862,9 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_generating(true);
         ui.set_status(trf("Отправка запроса к {}...", "Sending request to {}...", &[&cfg.name]).into());
         let snapshot = sessions_send.lock().unwrap()[send_idx].messages.clone();
-        let proj_instr = {
+        let proj_instr = if is_assistant {
+            String::new()
+        } else {
             let store = sessions_send.lock().unwrap();
             let pname = store[send_idx].project.clone();
             projects_send
@@ -1775,10 +1875,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 .map(|p| p.instructions.clone())
                 .unwrap_or_default()
         };
-        let sys_prompt = merge_system_prompts(&[
-            Some(proj_instr),
-            system_prompt_for(&settings_send.lock().unwrap(), &cfg.name),
-        ]);
+        let sys_prompt = if is_assistant {
+            Some(ASSISTANT_PROMPT.to_string())
+        } else {
+            merge_system_prompts(&[
+                Some(proj_instr),
+                system_prompt_for(&settings_send.lock().unwrap(), &cfg.name),
+            ])
+        };
         let msgs = with_system_prompt(&snapshot, sys_prompt.as_deref());
         let ui_weak2 = ui_weak.clone();
         {
@@ -1869,6 +1973,13 @@ fn main() -> Result<(), slint::PlatformError> {
         let mut s = settings_opts.lock().unwrap();
         s.auto_scroll = ui.get_opt_auto_scroll();
         s.open_last_chat = ui.get_opt_open_last();
+        save_settings(&s);
+    });
+
+    let settings_asst = app_settings.clone();
+    ui.on_assistant_model_changed(move |name| {
+        let mut s = settings_asst.lock().unwrap();
+        s.assistant_model = name.to_string();
         save_settings(&s);
     });
 
@@ -2000,6 +2111,17 @@ mod tests {
         assert_eq!(arr[0].get("name").and_then(|v| v.as_str()), Some("gpt-test"));
         assert_eq!(arr[1].get("power").and_then(|v| v.as_str()), Some("Лёгкая"));
         assert_eq!(arr[1].get("manual").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn is_local_url_detects_local_hosts() {
+        assert!(is_local_url("http://localhost:11434/v1"));
+        assert!(is_local_url("http://127.0.0.1:8080"));
+        assert!(is_local_url("http://192.168.1.5:1234"));
+        assert!(is_local_url("http://10.0.0.2"));
+        assert!(is_local_url("http://ollama"));
+        assert!(!is_local_url("https://api.openai.com/v1"));
+        assert!(!is_local_url("https://openrouter.ai/api/v1"));
     }
 
     #[test]
