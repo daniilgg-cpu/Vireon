@@ -37,8 +37,8 @@ Vireon — десктопное приложение, объединяющее �
 
 ## 3. Структура файлов
 
-Весь Rust — в `src/main.rs` (~3890 строк), вся разметка — в
-`ui/app-window.slint` (~4110 строк). Полная построчная карта — в `map.md`.
+Весь Rust — в `src/main.rs` (~4110 строк), вся разметка — в
+`ui/app-window.slint` (~4190 строк). Полная построчная карта — в `map.md`.
 Системные промпты — в `prompts/` (`assistant.md`, `group.md`), вкомпилированные
 через `include_str!`.
 
@@ -74,11 +74,15 @@ Vireon — десктопное приложение, объединяющее �
 `btn-*`, `user-*`, `logo-*`, `welcome-*`, `copper-btn-text` и др.) — полный список
 см. в `export global Theme` (`ui/app-window.slint:47–101`).
 
-**Две темы.** Тёмная кофейная — значения по умолчанию в .slint. Светлая (и любые
-переключения) применяется из Rust функцией `apply_theme(ui, dark)` (src/main.rs:755):
-она перезаписывает все токены `Theme` через сеттеры. Светлая палитра — тёплый
-кремово-бежевый фон с теми же медными акцентами. Выбранная тема хранится в
-settings.json и применяется при старте.
+**Восемь тем.** Тёмная кофейная (id 0) — значения по умолчанию в .slint. Остальные
+применяются из Rust функцией `apply_theme(ui, theme_id: i32)` (src/main.rs:2284):
+она выбирает `Palette` (структура со всеми токенами) и перезаписывает `Theme`
+через `apply_palette`. Палитры (src/main.rs:2100–2282): 0 Кофейная тёмная,
+1 Кофейная светлая, 2 Океан (тёмная, синяя), 3 Изумруд (тёмная, зелёная),
+4 Аметист (тёмная, фиолетовая), 5 Обсидиан (тёмная, графит + голубой акцент),
+6 Жемчуг (светлая, серо-голубая), 7 Сакура (светлая, розовая). Выбранная тема
+хранится в settings.json как `theme_id` (миграция со старого булева `theme_dark`)
+и применяется при старте.
 
 Стилистика: скругления 6–14px (чипы 6px, пузыри 12px, поле ввода 14px,
 карточки 14px), мягкие тени (drop-shadow с медным оттенком `rgba(200,126,79,0.10)`),
@@ -141,7 +145,8 @@ AppWindow
     │   ├── Поле ввода (внизу, 50px): скрепка, TextInput, DropdownChip (модель),
     │   │   медная кнопка отправки
     └── SettingsView (if settings-open), страница по root.settings-page:
-        ├── theme   — «Тема оформления»: RadioOption Тёмная/Светлая
+        ├── theme   — «Тема оформления»: 8 RadioOption (Кофейная тёмная/светлая,
+        │             Океан, Изумруд, Аметист, Обсидиан, Жемчуг, Сакура)
         ├── lang    — «Язык интерфейса»: RadioOption Русский/English
         ├── behavior— «Поведение приложения»: ToggleSwitch (автопрокрутка,
         │             открывать последний чат)
@@ -178,11 +183,11 @@ AppWindow
   `<=>`), модели `group-history: [GroupMsg]`, `group-members: [GroupMemberInfo]`,
   `group-check-models: [GroupCheckModel]` — все на `Rc<VecModel>` + downcast.
   Настройки: `open-settings` / `back-to-chats` (переключение сайдбара),
-  `theme-changed(bool)`, `lang-changed(bool)`, `opts-changed(bool,bool)`,
+  `theme-changed(int)`, `lang-changed(bool)`, `opts-changed(bool,bool)`,
   `save-default-prompt(string,bool)`, `select-prompt-model(string)`,
   `save-model-prompt(string,string,bool)`, `assistant-model-changed(string)`;
   свойства `settings-open`,
-  `settings-page`, `theme-dark`, `lang-en`, `opt-auto-scroll`, `opt-open-last`,
+  `settings-page`, `theme-id`, `lang-en`, `opt-auto-scroll`, `opt-open-last`,
   `sys-prompt-default(-on)`, `prompt-model-name/text/on`, `assistant-model` — двусторонние `<=>`
   привязки между AppWindow и SettingsView (global `<=>` в этой версии Slint
   не работает — только колбэки).
@@ -284,7 +289,7 @@ AppWindow
 ### settings.json (`~/.local/share/vireon/settings.json`)
 ```json
 {
-  "theme_dark": true,
+  "theme_id": 0,
   "lang_en": false,
   "auto_scroll": true,
   "open_last_chat": true,
@@ -542,3 +547,7 @@ AppWindow
     `CodeBlock` с подсветкой синтаксиса, «Копировать» (скрытый `copy-proxy` в
     GroupView) и «Скачать» (→ `root.download-file`); `GroupMsg` не Send — в
     `invoke_from_event_loop` передаётся обёртка `GroupMsgUi`.
+22. Восемь тем оформления в настройках: `theme_id` (0–7) вместо булева
+    `theme_dark` (с миграцией), палитры `Palette` + `apply_palette` в Rust
+    (Кофейная тёмная/светлая, Океан, Изумруд, Аметист, Обсидиан, Жемчуг,
+    Сакура), страница «Тема оформления» — 8 RadioOption с описаниями.

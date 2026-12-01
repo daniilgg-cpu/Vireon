@@ -187,8 +187,23 @@ export global L10n {
         if (s == "Enter — отправить  •  Подключите модель в настройках") { return "Enter to send  •  Connect a model in Settings"; }
         if (s == "Вкл") { return "On"; }
         if (s == "Выкл") { return "Off"; }
+        if (s == "Кофейная (тёмная)") { return "Coffee (dark)"; }
+        if (s == "Кофейная (светлая)") { return "Coffee (light)"; }
+        if (s == "Океан (тёмная)") { return "Ocean (dark)"; }
+        if (s == "Изумруд (тёмная)") { return "Emerald (dark)"; }
+        if (s == "Аметист (тёмная)") { return "Amethyst (dark)"; }
+        if (s == "Обсидиан (тёмная)") { return "Obsidian (dark)"; }
+        if (s == "Жемчуг (светлая)") { return "Pearl (light)"; }
+        if (s == "Сакура (светлая)") { return "Sakura (light)"; }
+        if (s == "Глубокие синие оттенки морской глубины") { return "Deep blue shades of the sea"; }
+        if (s == "Тёмно-зелёная гамма с изумрудным акцентом") { return "Dark green palette with an emerald accent"; }
+        if (s == "Фиолетовые полутона с лавандовым акцентом") { return "Purple hues with a lavender accent"; }
+        if (s == "Нейтральный графит с голубым акцентом") { return "Neutral graphite with a blue accent"; }
+        if (s == "Светлая холодная серо-голубая гамма") { return "Light cool gray-blue palette"; }
+        if (s == "Светлая нежно-розовая гамма") { return "Light soft pink palette"; }
         if (s == "Тёмная кофейная тема (по умолчанию)") { return "Dark coffee theme (default)"; }
         if (s == "Светлая тема в той же кофейной гамме") { return "Light theme in the same coffee palette"; }
+        if (s == "Восемь тем оформления — тёмные и светлые палитры") { return "Eight themes — dark and light palettes"; }
         if (s == "Промпт отправляется модели сообщением system при каждом запросе.") { return "The prompt is sent to the model as a system message with every request."; }
         if (s == "Инструкции проекта добавляются отдельно и не перезаписываются этим промптом.") { return "Project instructions are added separately and are not overwritten by this prompt."; }
         if (s == "Выберите модель, чтобы задать ей отдельный промпт") { return "Pick a model to give it its own prompt"; }
@@ -1614,7 +1629,7 @@ component SettingsView inherits Rectangle {
     in property <string> error;
     in property <string> status;
     in property <string> page: "models";
-    in-out property <bool> theme-dark;
+    in-out property <int> theme-id;
     in-out property <bool> lang-en;
     in-out property <bool> opt-auto-scroll;
     in-out property <bool> opt-open-last;
@@ -1629,7 +1644,7 @@ component SettingsView inherits Rectangle {
     callback refresh-models(string /* url */, string /* key */);
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
-    callback theme-changed(bool /* dark */);
+    callback theme-changed(int /* theme id */);
     callback lang-changed(bool /* english */);
     callback opts-changed;
     callback save-default-prompt(string /* text */, bool /* enabled */);
@@ -1675,7 +1690,7 @@ component SettingsView inherits Rectangle {
         Rectangle { height: 4px; }
 
         Text {
-            text: root.page == "theme" ? L10n.tr("Тёмная и светлая темы в кофейной гамме")
+            text: root.page == "theme" ? L10n.tr("Восемь тем оформления — тёмные и светлые палитры")
                 : root.page == "lang" ? L10n.tr("Русский или English")
                 : root.page == "behavior" ? L10n.tr("Как приложение ведёт себя при работе")
                 : root.page == "prompt" ? L10n.tr("Системные инструкции для моделей")
@@ -1709,9 +1724,9 @@ component SettingsView inherits Rectangle {
                 }
 
                 RadioOption {
-                    label: L10n.tr("Тёмная");
-                    active: root.theme-dark;
-                    pick => { root.theme-changed(true); }
+                    label: L10n.tr("Кофейная (тёмная)");
+                    active: root.theme-id == 0;
+                    pick => { root.theme-changed(0); }
                 }
                 Text {
                     text: L10n.tr("Тёмная кофейная тема (по умолчанию)");
@@ -1720,12 +1735,78 @@ component SettingsView inherits Rectangle {
                 }
 
                 RadioOption {
-                    label: L10n.tr("Светлая");
-                    active: !root.theme-dark;
-                    pick => { root.theme-changed(false); }
+                    label: L10n.tr("Кофейная (светлая)");
+                    active: root.theme-id == 1;
+                    pick => { root.theme-changed(1); }
                 }
                 Text {
                     text: L10n.tr("Светлая тема в той же кофейной гамме");
+                    font-size: 10.5px;
+                    color: Theme.text-faint;
+                }
+
+                RadioOption {
+                    label: L10n.tr("Океан (тёмная)");
+                    active: root.theme-id == 2;
+                    pick => { root.theme-changed(2); }
+                }
+                Text {
+                    text: L10n.tr("Глубокие синие оттенки морской глубины");
+                    font-size: 10.5px;
+                    color: Theme.text-faint;
+                }
+
+                RadioOption {
+                    label: L10n.tr("Изумруд (тёмная)");
+                    active: root.theme-id == 3;
+                    pick => { root.theme-changed(3); }
+                }
+                Text {
+                    text: L10n.tr("Тёмно-зелёная гамма с изумрудным акцентом");
+                    font-size: 10.5px;
+                    color: Theme.text-faint;
+                }
+
+                RadioOption {
+                    label: L10n.tr("Аметист (тёмная)");
+                    active: root.theme-id == 4;
+                    pick => { root.theme-changed(4); }
+                }
+                Text {
+                    text: L10n.tr("Фиолетовые полутона с лавандовым акцентом");
+                    font-size: 10.5px;
+                    color: Theme.text-faint;
+                }
+
+                RadioOption {
+                    label: L10n.tr("Обсидиан (тёмная)");
+                    active: root.theme-id == 5;
+                    pick => { root.theme-changed(5); }
+                }
+                Text {
+                    text: L10n.tr("Нейтральный графит с голубым акцентом");
+                    font-size: 10.5px;
+                    color: Theme.text-faint;
+                }
+
+                RadioOption {
+                    label: L10n.tr("Жемчуг (светлая)");
+                    active: root.theme-id == 6;
+                    pick => { root.theme-changed(6); }
+                }
+                Text {
+                    text: L10n.tr("Светлая холодная серо-голубая гамма");
+                    font-size: 10.5px;
+                    color: Theme.text-faint;
+                }
+
+                RadioOption {
+                    label: L10n.tr("Сакура (светлая)");
+                    active: root.theme-id == 7;
+                    pick => { root.theme-changed(7); }
+                }
+                Text {
+                    text: L10n.tr("Светлая нежно-розовая гамма");
                     font-size: 10.5px;
                     color: Theme.text-faint;
                 }
@@ -2972,7 +3053,7 @@ export component AppWindow inherits Window {
     in-out property <string> wizard-folder;
     in-out property <string> wizard-error;
     in-out property <string> settings-page: "models";
-    in-out property <bool> theme-dark: true;
+    in-out property <int> theme-id: 0;
     in-out property <bool> lang-en: false;
     in-out property <bool> opt-auto-scroll: true;
     in-out property <bool> opt-open-last: true;
@@ -3016,7 +3097,7 @@ export component AppWindow inherits Window {
     callback new-project-chat(int /* project index */);
     callback pick-project-folder() -> string;
     callback wizard-advance;
-    callback theme-changed(bool /* dark */);
+    callback theme-changed(int /* theme id */);
     callback lang-changed(bool /* english */);
     callback opts-changed;
     callback save-default-prompt(string /* text */, bool /* enabled */);
@@ -3589,7 +3670,7 @@ export component AppWindow inherits Window {
                 connected-models: root.connected-models;
                 error: root.settings-error;
                 status: root.settings-status;
-                theme-dark <=> root.theme-dark;
+                theme-id <=> root.theme-id;
                 lang-en <=> root.lang-en;
                 opt-auto-scroll <=> root.opt-auto-scroll;
                 opt-open-last <=> root.opt-open-last;
@@ -3604,7 +3685,7 @@ export component AppWindow inherits Window {
                 refresh-models(url, key) => { root.refresh-models(url, key); }
                 set-model-power(index, power) => { root.set-model-power(index, power); }
                 remove-model(index) => { root.remove-model(index); }
-                theme-changed(dark) => { root.theme-changed(dark); }
+                theme-changed(id) => { root.theme-changed(id); }
                 lang-changed(en) => { root.lang-changed(en); }
                 opts-changed => { root.opts-changed(); }
                 save-default-prompt(text, enabled) => { root.save-default-prompt(text, enabled); }
