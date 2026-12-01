@@ -59,10 +59,15 @@ export struct GroupMsg {
     is-user: bool,
     err: bool,
     mentions: string,
+    private-to: string,
+    is-offer: bool,
+    likes: int,
+    dislikes: int,
 }
 
 export struct GroupCheckModel {
     name: string,
+    nick: string,
     local: bool,
     checked: bool,
 }
@@ -244,6 +249,10 @@ export global L10n {
         if (s == "Системный промпт группы") { return "Group system prompt"; }
         if (s == "Общая тема, роль команды моделей, правила обсуждения...") { return "Shared topic, team role, discussion rules..."; }
         if (s == "Создать группу") { return "Create group"; }
+        if (s == "Имя в группе") { return "Name in group"; }
+        if (s == "Личный вопрос") { return "Private question"; }
+        if (s == "Имена участников должны различаться") { return "Member names must be unique"; }
+        if (s == "/private @Имя — личный вопрос одному участнику, /offer текст — предложение на голосование 👍/👎") { return "/private @Name — a question only one member sees, /offer text — a proposal to vote 👍/👎 on"; }
         return s;
     }
 }
@@ -2520,16 +2529,21 @@ component GroupView inherits Rectangle {
 
     VerticalLayout {
         spacing: 0;
+        padding-left: 18px;
+        padding-right: 6px;
+        padding-top: 4px;
+        padding-bottom: 4px;
 
         // Верхняя панель группы
         Rectangle {
             height: 46px;
 
             Text {
-                x: 4px;
-                width: parent.width - 220px;
+                x: 150px;
+                width: parent.width - 300px;
                 height: parent.height;
                 vertical-alignment: center;
+                horizontal-alignment: center;
                 text: root.group-name;
                 font-size: 16px;
                 font-weight: 800;
@@ -2537,9 +2551,11 @@ component GroupView inherits Rectangle {
                 color: @linear-gradient(90deg, Theme.logo-grad-1 0%, Theme.logo-grad-2 100%);
             }
             Text {
-                x: 4px;
+                x: 150px;
                 y: 30px;
+                width: parent.width - 300px;
                 height: 14px;
+                horizontal-alignment: center;
                 text: root.group-members.length + " " + L10n.tr("участников");
                 font-size: 10px;
                 color: Theme.text-faint;
@@ -2634,6 +2650,13 @@ component GroupView inherits Rectangle {
                                     color: Theme.text-faint;
                                     wrap: word-wrap;
                                 }
+                                Text {
+                                    text: L10n.tr("/private @Имя — личный вопрос одному участнику, /offer текст — предложение на голосование 👍/👎");
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    color: Theme.text-faint;
+                                    wrap: word-wrap;
+                                }
                                 Rectangle { vertical-stretch: 1; }
                             }
 
@@ -2666,6 +2689,14 @@ component GroupView inherits Rectangle {
                                         wrap: word-wrap;
                                     }
 
+                                    if gm.private-to != "": Text {
+                                        text: "🔒 " + L10n.tr("Личный вопрос") + " → @" + gm.private-to;
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        color: Theme.text-dim;
+                                        wrap: word-wrap;
+                                    }
+
                                     Rectangle {
                                         horizontal-stretch: 1;
                                         border-radius: 10px;
@@ -2686,6 +2717,23 @@ component GroupView inherits Rectangle {
                                                 font-size: 12.5px;
                                                 color: gm.err ? Theme.error : Theme.text;
                                                 wrap: word-wrap;
+                                            }
+
+                                            if gm.is-offer: HorizontalLayout {
+                                                spacing: 12px;
+
+                                                Text {
+                                                    text: "👍 " + gm.likes;
+                                                    font-size: 11.5px;
+                                                    font-weight: 700;
+                                                    color: Theme.copper-light;
+                                                }
+                                                Text {
+                                                    text: "👎 " + gm.dislikes;
+                                                    font-size: 11.5px;
+                                                    font-weight: 700;
+                                                    color: Theme.error;
+                                                }
                                             }
                                         }
                                     }
@@ -2744,7 +2792,7 @@ component GroupView inherits Rectangle {
                                 clicked => { root.stop-group-discussion(); }
                             }
 
-                            if !root.group-generating: CopperButton {
+                            CopperButton {
                                 width: 110px;
                                 height: 28px;
                                 y: (parent.height - self.height) / 2;
@@ -2924,6 +2972,7 @@ export component AppWindow inherits Window {
     callback delete-chat(int /* kind: 1 project chat, 2 root chat */, int /* index */);
     callback open-group-wizard;
     callback group-toggle-model(int /* index in group-check-models */);
+    callback group-nick-changed(int /* index in group-check-models */, string /* nick */);
     callback create-group;
     callback delete-group(int /* group index */);
     callback send-group-message(string /* text */);
@@ -3865,13 +3914,15 @@ export component AppWindow inherits Window {
                             spacing: 2px;
 
                             for cm[i] in root.group-check-models: Rectangle {
-                                height: 26px;
+                                height: cm.checked ? 56px : 26px;
                                 border-radius: 6px;
                                 background: gcheck-touch.has-hover ? Theme.row-hover : transparent;
                                 animate background { duration: 140ms; }
 
                                 gcheck-touch := TouchArea {
                                     mouse-cursor: pointer;
+                                    width: parent.width;
+                                    height: cm.checked ? 26px : parent.height;
                                     clicked => { root.group-toggle-model(i); }
                                 }
 
@@ -3912,12 +3963,43 @@ export component AppWindow inherits Window {
                                 Text {
                                     x: parent.width - 58px;
                                     width: 52px;
-                                    height: parent.height;
+                                    height: 26px;
                                     vertical-alignment: center;
                                     text: cm.local ? L10n.tr("локальная") : L10n.tr("облачная");
                                     font-size: 9px;
                                     horizontal-alignment: right;
                                     color: cm.local ? Theme.copper-light : Theme.text-faint;
+                                }
+
+                                if cm.checked: Rectangle {
+                                    x: 28px;
+                                    y: 28px;
+                                    width: parent.width - 86px;
+                                    height: 22px;
+                                    border-radius: 5px;
+                                    border-width: 1px;
+                                    border-color: Theme.stroke;
+                                    background: Theme.row-bg;
+
+                                    nick-in := TextInput {
+                                        x: 6px;
+                                        width: parent.width - 12px;
+                                        height: parent.height;
+                                        vertical-alignment: center;
+                                        font-size: 11px;
+                                        color: Theme.text;
+                                        text: cm.nick;
+                                        edited => { root.group-nick-changed(i, self.text); }
+                                    }
+
+                                    if nick-in.text == "": Text {
+                                        x: 6px;
+                                        height: parent.height;
+                                        vertical-alignment: center;
+                                        text: L10n.tr("Имя в группе");
+                                        font-size: 11px;
+                                        color: Theme.text-faint;
+                                    }
                                 }
                             }
                         }
