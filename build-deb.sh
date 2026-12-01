@@ -8,7 +8,7 @@ cd "$(dirname "$0")"
 PKG_NAME="vireon"
 VERSION="1.0.0"
 ARCH="amd64"
-OUT="$PKG_NAME_${VERSION}_${ARCH}.deb"
+OUT="${PKG_NAME}_${VERSION}_${ARCH}.deb"
 STAGING="pkg/$PKG_NAME"
 
 if [ ! -x target/release/vireon ]; then
