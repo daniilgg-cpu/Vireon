@@ -1,5 +1,5 @@
 // Vireon — главный экран приложения.
-// Тёмная кофейная палитра, медные акценты, скругления и мягкое свечение.
+// Тёмная палитра по умолчанию (Жемчуг), серебристо-голубые акценты, скругления и мягкое свечение.
 
 export struct ModelInfo {
     name: string,
@@ -77,58 +77,58 @@ export struct GroupCheckModel {
 
 export global Theme {
     in-out property <color> bg: #150d07;
-    in-out property <color> surface: #1d120a;
-    in-out property <color> card: #231710;
-    in-out property <color> card-hover: #2d1d12;
-    in-out property <color> stroke: #46301d;
-    in-out property <color> stroke-soft: #33220f;
-    in-out property <color> copper: #c87e4f;
-    in-out property <color> copper-deep: #8f4f28;
-    in-out property <color> copper-light: #e8a76b;
-    in-out property <color> accent: #ff8a3d;
-    in-out property <color> text: #f2ddc4;
-    in-out property <color> text-dim: #b39a7e;
-    in-out property <color> text-faint: #7d6852;
+    in-out property <color> surface: #111721;
+    in-out property <color> card: #161e2b;
+    in-out property <color> card-hover: #1c2635;
+    in-out property <color> stroke: #2e3d52;
+    in-out property <color> stroke-soft: #222e40;
+    in-out property <color> copper: #5f9fd9;
+    in-out property <color> copper-deep: #2f6ea0;
+    in-out property <color> copper-light: #9fc8e8;
+    in-out property <color> accent: #5f9fd9;
+    in-out property <color> text: #e4ecf4;
+    in-out property <color> text-dim: #93a5b8;
+    in-out property <color> text-faint: #627488;
     in-out property <color> error: #e0765a;
-    // Производные токены (тёмная тема по умолчанию; светлая применяется из Rust)
-    in-out property <color> bg-grad-1: #1c1109;
-    in-out property <color> bg-grad-2: #150d07;
-    in-out property <color> bg-grad-3: #0f0904;
-    in-out property <color> side-grad-1: #1e130b;
-    in-out property <color> side-grad-2: #170e07;
-    in-out property <color> menu-bg: #140c06;
-    in-out property <color> menu-border: #2c1d10;
-    in-out property <color> hover-bg: #2c1d10;
-    in-out property <color> chip-bg: #251810;
-    in-out property <color> chip-hover: #31200f;
-    in-out property <color> code-bg: #120b06;
-    in-out property <color> row-bg: #1a1009;
-    in-out property <color> row-hover: #241710;
-    in-out property <color> row-active: #2c1c0e;
-    in-out property <color> input-grad-1: #241812;
-    in-out property <color> input-grad-2: #1d120b;
-    in-out property <color> badge-bg: #35221388;
-    in-out property <color> del-hover-bg: #3a1d14;
-    in-out property <color> btn-grad-1: #e08a4c;
-    in-out property <color> btn-grad-2: #b85c2a;
-    in-out property <color> btn-grad-hover-1: #f09a5c;
-    in-out property <color> btn-grad-hover-2: #c96a32;
-    in-out property <color> user-grad-1: #a35c2e;
-    in-out property <color> user-grad-2: #8f4f28;
-    in-out property <color> user-border: #b06a3c;
-    in-out property <color> user-text: #ffe9d2;
-    in-out property <color> logo-grad-1: #f5c08b;
-    in-out property <color> logo-grad-2: #d97a3e;
-    in-out property <color> welcome-grad-1: #f5c08b;
-    in-out property <color> welcome-grad-2: #e08a4c;
-    in-out property <color> welcome-grad-3: #c96a32;
-    in-out property <color> copper-btn-text: #fff3e2;
-    in-out property <color> mode-grad-1: #3a2414;
-    in-out property <color> mode-grad-2: #2a1a0e;
-    in-out property <color> mode-border: #553a22;
-    in-out property <color> code-keyword: #e8a76b;
+    // Производные токены (значения тёмного Жемчуга по умолчанию; тема применяется из Rust)
+    in-out property <color> bg-grad-1: #121924;
+    in-out property <color> bg-grad-2: #0d121a;
+    in-out property <color> bg-grad-3: #080c12;
+    in-out property <color> side-grad-1: #131a26;
+    in-out property <color> side-grad-2: #0f151f;
+    in-out property <color> menu-bg: #0c1119;
+    in-out property <color> menu-border: #243042;
+    in-out property <color> hover-bg: #243042;
+    in-out property <color> chip-bg: #182230;
+    in-out property <color> chip-hover: #222f42;
+    in-out property <color> code-bg: #0a0f17;
+    in-out property <color> row-bg: #111824;
+    in-out property <color> row-hover: #182230;
+    in-out property <color> row-active: #202c3e;
+    in-out property <color> input-grad-1: #17202d;
+    in-out property <color> input-grad-2: #121924;
+    in-out property <color> badge-bg: #222f4288;
+    in-out property <color> del-hover-bg: #3a2026;
+    in-out property <color> btn-grad-1: #4f9fd9;
+    in-out property <color> btn-grad-2: #2a6ca8;
+    in-out property <color> btn-grad-hover-1: #5faee8;
+    in-out property <color> btn-grad-hover-2: #3a7cbc;
+    in-out property <color> user-grad-1: #2e5f9a;
+    in-out property <color> user-grad-2: #275084;
+    in-out property <color> user-border: #3a72b4;
+    in-out property <color> user-text: #e6f4ff;
+    in-out property <color> logo-grad-1: #9fc8e8;
+    in-out property <color> logo-grad-2: #4f8fc8;
+    in-out property <color> welcome-grad-1: #9fc8e8;
+    in-out property <color> welcome-grad-2: #5f9fd9;
+    in-out property <color> welcome-grad-3: #3a7cbc;
+    in-out property <color> copper-btn-text: #f2faff;
+    in-out property <color> mode-grad-1: #202a3c;
+    in-out property <color> mode-grad-2: #18212e;
+    in-out property <color> mode-border: #2e3d52;
+    in-out property <color> code-keyword: #9fc8e8;
     in-out property <color> code-string: #a9c178;
-    in-out property <color> code-number: #d4b06a;
+    in-out property <color> code-number: #e8c07a;
 }
 
 export global L10n {
@@ -205,23 +205,11 @@ export global L10n {
         if (s == "Enter — отправить  •  Подключите модель в настройках") { return "Enter to send  •  Connect a model in Settings"; }
         if (s == "Вкл") { return "On"; }
         if (s == "Выкл") { return "Off"; }
-        if (s == "Кофейная (тёмная)") { return "Coffee (dark)"; }
-        if (s == "Кофейная (светлая)") { return "Coffee (light)"; }
-        if (s == "Океан (тёмная)") { return "Ocean (dark)"; }
-        if (s == "Изумруд (тёмная)") { return "Emerald (dark)"; }
-        if (s == "Аметист (тёмная)") { return "Amethyst (dark)"; }
-        if (s == "Обсидиан (тёмная)") { return "Obsidian (dark)"; }
-        if (s == "Жемчуг (светлая)") { return "Pearl (light)"; }
-        if (s == "Сакура (светлая)") { return "Sakura (light)"; }
-        if (s == "Глубокие синие оттенки морской глубины") { return "Deep blue shades of the sea"; }
-        if (s == "Тёмно-зелёная гамма с изумрудным акцентом") { return "Dark green palette with an emerald accent"; }
-        if (s == "Фиолетовые полутона с лавандовым акцентом") { return "Purple hues with a lavender accent"; }
-        if (s == "Нейтральный графит с голубым акцентом") { return "Neutral graphite with a blue accent"; }
-        if (s == "Светлая холодная серо-голубая гамма") { return "Light cool gray-blue palette"; }
-        if (s == "Светлая нежно-розовая гамма") { return "Light soft pink palette"; }
-        if (s == "Тёмная кофейная тема (по умолчанию)") { return "Dark coffee theme (default)"; }
-        if (s == "Светлая тема в той же кофейной гамме") { return "Light theme in the same coffee palette"; }
-        if (s == "Восемь тем оформления — тёмные и светлые палитры") { return "Eight themes — dark and light palettes"; }
+        if (s == "Жемчуг (тёмная)") { return "Pearl (dark)"; }
+        if (s == "Сакура (тёмная)") { return "Sakura (dark)"; }
+        if (s == "Тёмная жемчужная тема с серебристо-голубым акцентом (по умолчанию)") { return "Dark pearl theme with a silver-blue accent (default)"; }
+        if (s == "Тёмная тема с мягким розовым акцентом") { return "Dark theme with a soft pink accent"; }
+        if (s == "Две темы оформления — тёмные палитры") { return "Two themes — dark palettes"; }
         if (s == "Промпт отправляется модели сообщением system при каждом запросе.") { return "The prompt is sent to the model as a system message with every request."; }
         if (s == "Инструкции проекта добавляются отдельно и не перезаписываются этим промптом.") { return "Project instructions are added separately and are not overwritten by this prompt."; }
         if (s == "Выберите модель, чтобы задать ей отдельный промпт") { return "Pick a model to give it its own prompt"; }
@@ -1740,7 +1728,7 @@ component SettingsView inherits Rectangle {
         Rectangle { height: 4px; }
 
         Text {
-            text: root.page == "theme" ? L10n.tr("Восемь тем оформления — тёмные и светлые палитры")
+            text: root.page == "theme" ? L10n.tr("Две темы оформления — тёмные палитры")
                 : root.page == "lang" ? L10n.tr("Русский или English")
                 : root.page == "behavior" ? L10n.tr("Как приложение ведёт себя при работе")
                 : root.page == "features" ? L10n.tr("Включение и отключение разделов приложения")
@@ -1776,92 +1764,27 @@ component SettingsView inherits Rectangle {
                 }
 
                 RadioOption {
-                    label: L10n.tr("Кофейная (тёмная)");
+                    label: L10n.tr("Жемчуг (тёмная)");
                     active: root.theme-id == 0;
                     pick => { root.theme-changed(0); }
                 }
                 Text {
-                    text: L10n.tr("Тёмная кофейная тема (по умолчанию)");
+                    text: L10n.tr("Тёмная жемчужная тема с серебристо-голубым акцентом (по умолчанию)");
                     font-size: 10.5px;
                     color: Theme.text-faint;
                 }
 
                 RadioOption {
-                    label: L10n.tr("Кофейная (светлая)");
+                    label: L10n.tr("Сакура (тёмная)");
                     active: root.theme-id == 1;
                     pick => { root.theme-changed(1); }
                 }
                 Text {
-                    text: L10n.tr("Светлая тема в той же кофейной гамме");
+                    text: L10n.tr("Тёмная тема с мягким розовым акцентом");
                     font-size: 10.5px;
                     color: Theme.text-faint;
                 }
 
-                RadioOption {
-                    label: L10n.tr("Океан (тёмная)");
-                    active: root.theme-id == 2;
-                    pick => { root.theme-changed(2); }
-                }
-                Text {
-                    text: L10n.tr("Глубокие синие оттенки морской глубины");
-                    font-size: 10.5px;
-                    color: Theme.text-faint;
-                }
-
-                RadioOption {
-                    label: L10n.tr("Изумруд (тёмная)");
-                    active: root.theme-id == 3;
-                    pick => { root.theme-changed(3); }
-                }
-                Text {
-                    text: L10n.tr("Тёмно-зелёная гамма с изумрудным акцентом");
-                    font-size: 10.5px;
-                    color: Theme.text-faint;
-                }
-
-                RadioOption {
-                    label: L10n.tr("Аметист (тёмная)");
-                    active: root.theme-id == 4;
-                    pick => { root.theme-changed(4); }
-                }
-                Text {
-                    text: L10n.tr("Фиолетовые полутона с лавандовым акцентом");
-                    font-size: 10.5px;
-                    color: Theme.text-faint;
-                }
-
-                RadioOption {
-                    label: L10n.tr("Обсидиан (тёмная)");
-                    active: root.theme-id == 5;
-                    pick => { root.theme-changed(5); }
-                }
-                Text {
-                    text: L10n.tr("Нейтральный графит с голубым акцентом");
-                    font-size: 10.5px;
-                    color: Theme.text-faint;
-                }
-
-                RadioOption {
-                    label: L10n.tr("Жемчуг (светлая)");
-                    active: root.theme-id == 6;
-                    pick => { root.theme-changed(6); }
-                }
-                Text {
-                    text: L10n.tr("Светлая холодная серо-голубая гамма");
-                    font-size: 10.5px;
-                    color: Theme.text-faint;
-                }
-
-                RadioOption {
-                    label: L10n.tr("Сакура (светлая)");
-                    active: root.theme-id == 7;
-                    pick => { root.theme-changed(7); }
-                }
-                Text {
-                    text: L10n.tr("Светлая нежно-розовая гамма");
-                    font-size: 10.5px;
-                    color: Theme.text-faint;
-                }
             }
         }
 
