@@ -304,6 +304,11 @@ fn request_chat_stream_keys(
     Err(last_err)
 }
 
+thread_local! {
+    static KEY_TOAST_TIMER: std::cell::RefCell<Option<slint::Timer>> =
+        std::cell::RefCell::new(None);
+}
+
 fn persist_active_key(
     ui_weak: &slint::Weak<AppWindow>,
     settings: &Arc<Mutex<AppSettings>>,
@@ -337,6 +342,27 @@ fn persist_active_key(
         let mut st = settings.lock().unwrap();
         sync_models_settings(&vm, &mut st);
         save_settings(&st);
+        drop(st);
+        ui.set_key_toast_text(trf(
+            "Ошибка генерации — переключён на другой API-ключ (№{})",
+            "Generation error — switched to another API key (#{})",
+            &[&(idx + 1)],
+        ).into());
+        ui.set_key_toast_visible(true);
+        let ui2 = ui_weak.clone();
+        KEY_TOAST_TIMER.with(|t| {
+            let mut t = t.borrow_mut();
+            let timer = t.get_or_insert_with(slint::Timer::default);
+            timer.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_secs(4),
+                move || {
+                    if let Some(ui) = ui2.upgrade() {
+                        ui.set_key_toast_visible(false);
+                    }
+                },
+            );
+        });
     });
 }
 

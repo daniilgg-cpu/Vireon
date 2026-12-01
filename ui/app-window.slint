@@ -2169,6 +2169,7 @@ component SettingsView inherits Rectangle {
 
         // ===== Страница «Системный промпт» =====
         if root.page == "prompt": VerticalLayout {
+            alignment: start;
             spacing: 16px;
 
             // Общий промпт по умолчанию
@@ -3444,6 +3445,7 @@ component GroupView inherits Rectangle {
                             content-height: max(self.height, gmem-col.preferred-height);
 
                             gmem-col := VerticalLayout {
+                                alignment: start;
                                 spacing: 8px;
 
                                 for mem in root.group-members: VerticalLayout {
@@ -3619,6 +3621,8 @@ export component AppWindow inherits Window {
     out property <length> group-view-height: gv.group-view-height;
     out property <length> group-content-height: gv.group-content-height;
     in-out property <length> group-content-y <=> gv.group-content-y;
+    in property <string> key-toast-text;
+    in property <bool> key-toast-visible: false;
 
     public function set-tab(index: int) {
         root.current-tab = index == 1 ? root.current-tab : index;
@@ -4725,6 +4729,38 @@ export component AppWindow inherits Window {
                         clicked => { root.create-group(); }
                     }
                 }
+            }
+        }
+    }
+
+    // ===== Всплывающее уведомление о переключении API-ключа =====
+    if root.key-toast-visible: Rectangle {
+        x: parent.width - self.width - 20px;
+        y: 20px;
+        width: min(max(key-toast-text.preferred-width + 44px, 280px), 420px);
+        height: 42px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.copper;
+        background: Theme.card;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: rgba(0, 0, 0, 0.5);
+        drop-shadow-offset-y: 3px;
+
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 10px;
+
+            key-toast-text := Text {
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.key-toast-text;
+                font-size: 12px;
+                font-weight: 600;
+                wrap: no-wrap;
+                overflow: elide;
+                color: Theme.copper-light;
             }
         }
     }
