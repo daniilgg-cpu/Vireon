@@ -37,8 +37,8 @@ Vireon — десктопное приложение, объединяющее �
 
 ## 3. Структура файлов
 
-Весь Rust — в `src/main.rs` (~4500 строк), вся разметка — в
-`ui/app-window.slint` (~4450 строк). Полная построчная карта — в `map.md`.
+Весь Rust — в `src/main.rs` (~4960 строк), вся разметка — в
+`ui/app-window.slint` (~4730 строк). Полная построчная карта — в `map.md`.
 Системные промпты — в `prompts/` (`assistant.md`, `group.md`), вкомпилированные
 через `include_str!`.
 
@@ -75,9 +75,9 @@ Vireon — десктопное приложение, объединяющее �
 см. в `export global Theme` (`ui/app-window.slint:47–101`).
 
 **Восемь тем.** Тёмная кофейная (id 0) — значения по умолчанию в .slint. Остальные
-применяются из Rust функцией `apply_theme(ui, theme_id: i32)` (src/main.rs:2556):
+применяются из Rust функцией `apply_theme(ui, theme_id: i32)` (src/main.rs:2743):
 она выбирает `Palette` (структура со всеми токенами) и перезаписывает `Theme`
-через `apply_palette`. Палитры (src/main.rs:2296–2682): 0 Кофейная тёмная,
+через `apply_palette`. Палитры (src/main.rs:2443–2759): 0 Кофейная тёмная,
 1 Кофейная светлая, 2 Океан (тёмная, синяя), 3 Изумруд (тёмная, зелёная),
 4 Аметист (тёмная, фиолетовая), 5 Обсидиан (тёмная, графит + голубой акцент),
 6 Жемчуг (светлая, серо-голубая), 7 Сакура (светлая, розовая). Выбранная тема
@@ -172,7 +172,10 @@ AppWindow
             (пустое состояние «Модели не подключены», список моделей:
             чип мощности + бейдж «локальная»/«облачная» (определяется по URL
             через `is_local_url`: localhost, 127.x, 10.x, 192.168.x,
-            172.16–31.x, IPv6 fe80/fc/fd, .local/.lan) + кнопка удаления X)
+            172.16–31.x, IPv6 fe80/fc/fd, .local/.lan) + иконка-карандашик (`edit-model` — открывает диалог «Настройка модели»:
+            Название, Адрес URL/IP, список API-ключей с точкой у активного,
+            кнопка «Добавить api-ключ», удаление ключей X, «Сохранить»),
+            кнопка удаления X)
         └── assistant — «Ассистент»: карточка с одной строкой
             «Модель Ассистента» (ModelChip — выпадающий список из всех
             подключённых моделей; выбор сохраняется в settings.json
@@ -185,7 +188,10 @@ AppWindow
   `send-message`, `new-chat`, `sidebar-click(kind,int)`, `delete-chat(int,int)`,
   `new-project-chat(int)`, `pick-project-folder() -> string`, `wizard-advance`,
   `add-model`, `refresh-models`, `set-model-power(int,string)`, `remove-model(int)`,
-  `download-file(string,string)`.
+  `download-file(string,string)`, `edit-model(int)`,
+  `save-model-edit(int,string,string)`, `add-model-key(int)`,
+  `remove-model-key(int,int)`, `change-model-key(int,int,string)`;
+  свойства диалога настройки модели `model-edit-open/-index/-name/-url/-keys/-active/-error`.
   Группы: `open-group-wizard()`, `group-toggle-model(int)`, `create-group`,
   `delete-group(int)`, `send-group-message(string)`, `stop-group-discussion`;
   свойства `group-mode`, `active-group-index`, `group-name`,
@@ -286,7 +292,7 @@ AppWindow
   ]
 }
 ```
-Структуры `GroupChat` / `GroupMember` / `GroupMsgData` (src/main.rs:629–659).
+Структуры `GroupChat` / `GroupMember` / `GroupMsgData` (src/main.rs:765–796).
 Сохраняется после каждого изменения групп и после каждого сообщения
 (`save_groups` через `build_groups_doc`), загружается при старте
 (`load_groups`/`parse_groups_doc`); при отсутствии файла — пустой список.
@@ -307,7 +313,7 @@ AppWindow
 над именем модели, битами температуры и сообщениями (role \x1f content \x1e);
 заполняется и используется только обычным (нестримовым) `request_chat`;
 хранилище — `cache_file`/`cache_key`/`cache_lookup`/`cache_store`
-(src/main.rs:2004–2058), при переполнении до 100 записей вытесняются первые
+(src/main.rs:2161–2222), при переполнении до 100 записей вытесняются первые
 вставленные.
 
 ### settings.json (`~/.local/share/vireon/settings.json`)
@@ -329,16 +335,16 @@ AppWindow
     "gpt-4o-mini": { "enabled": true, "text": "Отвечай кратко." }
   },
   "models": [
-    { "name": "gpt-4o-mini", "url": "https://api.openai.com/v1", "key": "sk-…", "power": "Средняя", "manual": true },
-    { "name": "llama-3", "url": "https://api.groq.com/openai/v1", "key": "", "power": "Средняя", "manual": false }
+    { "name": "gpt-4o-mini", "url": "https://api.openai.com/v1", "key": "sk-…", "keys": ["sk-…"], "key_index": 0, "power": "Средняя", "manual": true },
+    { "name": "llama-3", "url": "https://api.groq.com/openai/v1", "key": "", "keys": [""], "key_index": 0, "power": "Средняя", "manual": false }
   ]
 }
 ```
-Структуры `AppSettings` / `PromptEntry` (src/main.rs:1956, 1941). Сохраняется при
+Структуры `AppSettings` / `PromptEntry` (src/main.rs:2120, 2103). Сохраняется при
 каждом изменении в настройках, загружается при старте (`load_settings`); при
 отсутствии файла или ошибке — значения по умолчанию. Удаление модели также
-удаляет её персональный промпт. Поле `models` — подключённые модели (имя, URL, ключ,
-мощность, ручная/авто): сохраняется при каждом изменении списка (`on_add_model`,
+удаляет её персональный промпт. Поле `models` — подключённые модели (имя, URL, ключи `keys` + активный
+`key_index`, мощность, ручная/авто): сохраняется при каждом изменении списка (`on_add_model`,
 `on_set_model_power`, `on_remove_model`, `on_refresh_models` через `sync_models_settings`)
 и восстанавливается при старте приложения — модели переживают перезапуск.
 
@@ -408,6 +414,12 @@ AppWindow
   `system` при каждом запросе, инструкции проекта не перезаписываются.
 - Реальные API-запросы (OpenAI-совместимые), мульти-turn история передаётся
   модели при каждом запросе.
+- Ротация API-ключей: у модели может быть несколько ключей (`keys` + активный
+  `key_index` в settings.json); при ошибке генерации активный ключ автоматически
+  переключается на следующий, по кругу через все ключи (`request_chat_keys` /
+  `request_chat_stream_keys` + `rotate_step` + `persist_active_key`) — в обычном
+  чате, ассистенте и групповых чатах; в стриминге ретрая нет, если уже есть
+  частичный текст.
 - Проекты: раздел «Проекты» в сайдбаре (заголовок с «+» по ховеру, раскрытие
   проектов кликом, «+» у проекта — новый чат внутри проекта), трёхшаговый мастер
   создания (название+описание → инструкции проекта → папка через системный диалог),
@@ -588,3 +600,10 @@ AppWindow
     (`request_chat_stream`, SSE `data:`-чанки через `invoke_from_event_loop`,
     защита от дублирования финального сообщения) и хеширование — кэш ответов
     `response_cache.json` (FNV-1a ключ, лимит 100, только обычный чат).
+24. Иконка-карандашик у подключённых моделей → диалог «Настройка модели»
+    (Название, Адрес URL/IP, API-ключи: активный подсвечен точкой, кнопка
+    «Добавить api-ключ», удаление X, правка на месте); несколько ключей на
+    модель (`keys` + `key_index` в settings.json) с авторотацией активного
+    ключа при ошибке генерации (`request_chat_keys`, `rotate_step`,
+    `persist_active_key`); переименование модели обновляет выбранную модель,
+    модель ассистента, персональные промпты и имена участников групп.

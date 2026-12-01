@@ -14,6 +14,31 @@ struct ModelCfg {
     name: String,
     url: String,
     key: String,
+    keys: Vec<String>,
+    key_idx: usize,
+}
+
+impl ModelCfg {
+    fn from_info(m: &ModelInfo) -> Self {
+        let keys: Vec<String> = m.keys.iter().map(|k| k.to_string()).collect();
+        if keys.is_empty() {
+            return Self {
+                name: m.name.to_string(),
+                url: m.url.to_string(),
+                key: m.key.to_string(),
+                keys,
+                key_idx: 0,
+            };
+        }
+        let idx = (m.key_index.max(0) as usize).min(keys.len() - 1);
+        Self {
+            name: m.name.to_string(),
+            url: m.url.to_string(),
+            key: keys[idx].clone(),
+            keys,
+            key_idx: idx,
+        }
+    }
 }
 
 fn normalize_endpoint(url: &str) -> String {
@@ -202,6 +227,117 @@ fn request_chat_stream(
         return Err("Пустой ответ модели".to_string());
     }
     Ok(answer)
+}
+
+type KeySwitch<'a> = &'a mut dyn FnMut(usize, String);
+
+fn rotate_step(keys_len: usize, current: usize) -> usize {
+    if keys_len == 0 {
+        0
+    } else {
+        (current + 1) % keys_len
+    }
+}
+
+fn request_chat_keys(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    on_switch: KeySwitch,
+) -> Result<String, String> {
+    if cfg.keys.len() <= 1 {
+        return request_chat(cfg, messages);
+    }
+    let start = cfg.key_idx.min(cfg.keys.len() - 1);
+    let mut idx = start;
+    let mut last_err = String::new();
+    for _ in 0..cfg.keys.len() {
+        if idx != cfg.key_idx {
+            on_switch(idx, cfg.keys[idx].clone());
+        }
+        let mut c = cfg.clone();
+        c.key_idx = idx;
+        c.key = cfg.keys[idx].clone();
+        match request_chat(&c, messages) {
+            Ok(a) => return Ok(a),
+            Err(e) => {
+                last_err = e;
+                idx = rotate_step(cfg.keys.len(), idx);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn request_chat_stream_keys(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    acc: &std::sync::Mutex<String>,
+    send_idx: usize,
+    ui_weak: &slint::Weak<AppWindow>,
+    rendered: &Arc<std::sync::atomic::AtomicBool>,
+    on_switch: KeySwitch,
+) -> Result<String, String> {
+    if cfg.keys.len() <= 1 {
+        return request_chat_stream(cfg, messages, acc, send_idx, ui_weak, rendered);
+    }
+    let start = cfg.key_idx.min(cfg.keys.len() - 1);
+    let mut idx = start;
+    let mut last_err = String::new();
+    for _ in 0..cfg.keys.len() {
+        if idx != cfg.key_idx {
+            on_switch(idx, cfg.keys[idx].clone());
+        }
+        let mut c = cfg.clone();
+        c.key_idx = idx;
+        c.key = cfg.keys[idx].clone();
+        match request_chat_stream(&c, messages, acc, send_idx, ui_weak, rendered) {
+            Ok(a) => return Ok(a),
+            Err(e) => {
+                if !acc.lock().unwrap().trim().is_empty() {
+                    return Err(e);
+                }
+                last_err = e;
+                idx = rotate_step(cfg.keys.len(), idx);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn persist_active_key(
+    ui_weak: &slint::Weak<AppWindow>,
+    settings: &Arc<Mutex<AppSettings>>,
+    name: &str,
+    idx: usize,
+    key: &str,
+) {
+    let name = name.to_string();
+    let key = key.to_string();
+    let settings = settings.clone();
+    let ui_weak = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(ui) = ui_weak.upgrade() else {
+            return;
+        };
+        let model_rc = ui.get_connected_models();
+        let Some(vm) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>() else {
+            return;
+        };
+        for i in 0..vm.row_count() {
+            let Some(mut row) = vm.row_data(i) else {
+                continue;
+            };
+            if row.name.as_str() == name {
+                row.key_index = idx as i32;
+                row.key = key.clone().into();
+                vm.set_row_data(i, row);
+                break;
+            }
+        }
+        let mut st = settings.lock().unwrap();
+        sync_models_settings(&vm, &mut st);
+        save_settings(&st);
+    });
 }
 
 fn fetch_models(base: &str, key: &str) -> Result<Vec<String>, String> {
@@ -1516,6 +1652,7 @@ fn group_run_round(
     cfgs: &std::collections::HashMap<String, ModelCfg>,
     stop: &std::sync::atomic::AtomicBool,
     ui_weak: &slint::Weak<AppWindow>,
+    settings: &Arc<Mutex<AppSettings>>,
     mention_disp: &str,
     is_required: &dyn Fn(usize) -> bool,
 ) -> usize {
@@ -1578,7 +1715,17 @@ fn group_run_round(
             (hist, sys)
         };
         group_set_status(ui_weak, &member.id, 2);
-        let result = request_chat(cfg, &with_system_prompt(&history_snapshot, Some(&sys_prompt)));
+        let ui_weak_keys = ui_weak.clone();
+        let settings_keys = settings.clone();
+        let model_name = member.model.clone();
+        let mut on_switch = |idx: usize, key: String| {
+            persist_active_key(&ui_weak_keys, &settings_keys, &model_name, idx, &key);
+        };
+        let result = request_chat_keys(
+            cfg,
+            &with_system_prompt(&history_snapshot, Some(&sys_prompt)),
+            &mut on_switch,
+        );
         match result {
             Ok(answer) => {
                 let answer_clean = answer.trim().to_string();
@@ -1663,6 +1810,7 @@ fn group_run_offer_votes(
     cfgs: &std::collections::HashMap<String, ModelCfg>,
     stop: &std::sync::atomic::AtomicBool,
     ui_weak: &slint::Weak<AppWindow>,
+    settings: &Arc<Mutex<AppSettings>>,
 ) {
     let mut likes = 0i32;
     let mut dislikes = 0i32;
@@ -1685,7 +1833,17 @@ fn group_run_offer_votes(
             (hist, sys)
         };
         group_set_status(ui_weak, &member.id, 2);
-        if let Ok(answer) = request_chat(cfg, &with_system_prompt(&hist, Some(&sys))) {
+        let ui_weak_keys = ui_weak.clone();
+        let settings_keys = settings.clone();
+        let model_name = member.model.clone();
+        let mut on_switch = |idx: usize, key: String| {
+            persist_active_key(&ui_weak_keys, &settings_keys, &model_name, idx, &key);
+        };
+        if let Ok(answer) = request_chat_keys(
+            cfg,
+            &with_system_prompt(&hist, Some(&sys)),
+            &mut on_switch,
+        ) {
             match parse_vote(&answer) {
                 Some(true) => likes += 1,
                 Some(false) => dislikes += 1,
@@ -1737,6 +1895,7 @@ fn group_manager_run(
     cfgs: std::collections::HashMap<String, ModelCfg>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     ui_weak: slint::Weak<AppWindow>,
+    settings: Arc<Mutex<AppSettings>>,
 ) {
     let members = {
         let gs = groups.lock().unwrap();
@@ -1769,7 +1928,7 @@ fn group_manager_run(
         };
 
         if last_user.offer {
-            group_run_offer_votes(&groups, gi, &members, &cfgs, &stop, &ui_weak);
+            group_run_offer_votes(&groups, gi, &members, &cfgs, &stop, &ui_weak, &settings);
         } else if !last_user.private_to.is_empty() {
             if let Some(mi) = members
                 .iter()
@@ -1783,6 +1942,7 @@ fn group_manager_run(
                     &cfgs,
                     &stop,
                     &ui_weak,
+                    &settings,
                     &last_user.mentions,
                     &|_| true,
                 );
@@ -1812,6 +1972,7 @@ fn group_manager_run(
                 &cfgs,
                 &stop,
                 &ui_weak,
+                &settings,
                 &last_user.mentions,
                 &is_required,
             );
@@ -1858,6 +2019,7 @@ fn group_manager_run(
                     &cfgs,
                     &stop,
                     &ui_weak,
+                    &settings,
                     &disp,
                     &|_| false,
                 );
@@ -1948,6 +2110,8 @@ struct StoredModel {
     name: String,
     url: String,
     key: String,
+    keys: Vec<String>,
+    key_index: usize,
     power: String,
     manual: bool,
 }
@@ -2087,6 +2251,8 @@ fn save_settings(s: &AppSettings) {
                 "name": m.name,
                 "url": m.url,
                 "key": m.key,
+                "keys": m.keys,
+                "key_index": m.key_index,
                 "power": m.power,
                 "manual": m.manual,
             }))
@@ -2139,6 +2305,23 @@ fn load_settings() -> AppSettings {
             if name.is_empty() {
                 continue;
             }
+            let key = m
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut keys: Vec<String> = m
+                .get("keys")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|k| k.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if keys.is_empty() && !key.is_empty() {
+                keys.push(key.clone());
+            }
             models.push(StoredModel {
                 name,
                 url: m
@@ -2146,11 +2329,13 @@ fn load_settings() -> AppSettings {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
-                key: m
-                    .get("key")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                key,
+                keys,
+                key_index: m
+                    .get("key_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    .max(0) as usize,
                 power: m
                     .get("power")
                     .and_then(|v| v.as_str())
@@ -2221,6 +2406,8 @@ fn sync_models_settings(vec_model: &VecModel<ModelInfo>, s: &mut AppSettings) {
             name: m.name.to_string(),
             url: m.url.to_string(),
             key: m.key.to_string(),
+            keys: m.keys.iter().map(|k| k.to_string()).collect(),
+            key_index: m.key_index.max(0) as usize,
             power: m.power.to_string(),
             manual: m.manual,
         })
@@ -2782,6 +2969,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 power: m.power.clone().into(),
                 url: m.url.clone().into(),
                 key: m.key.clone().into(),
+                keys: ModelRc::from(Rc::new(VecModel::from(
+                    m.keys.iter().map(|k| k.clone().into()).collect::<Vec<slint::SharedString>>(),
+                ))),
+                key_index: m.key_index as i32,
                 manual: m.manual,
                 local: is_local_url(&m.url),
                 prompt_set: s
@@ -3182,6 +3373,8 @@ fn main() -> Result<(), slint::PlatformError> {
             power,
             url: url.clone().into(),
             key: key.trim().to_string().into(),
+            keys: ModelRc::from(Rc::new(VecModel::from(vec![key.trim().to_string().into()]))),
+            key_index: 0,
             manual: true,
             local: is_local_url(&url),
             prompt_set: false,
@@ -3254,6 +3447,196 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let ui_weak = ui.as_weak();
+    let models_edit = models.clone();
+    ui.on_edit_model(move |index| {
+        let ui = ui_weak.upgrade().unwrap();
+        let model_rc = ModelRc::from(models_edit.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 {
+            return;
+        }
+        let Some(row) = vec_model.row_data(index as usize) else {
+            return;
+        };
+        ui.set_model_edit_index(index);
+        ui.set_model_edit_name(row.name.clone());
+        ui.set_model_edit_url(row.url.clone());
+        ui.set_model_edit_active(row.key_index);
+        let keys: Vec<slint::SharedString> = row.keys.iter().map(|k| k.clone()).collect();
+        ui.set_model_edit_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
+        ui.set_model_edit_error("".into());
+        ui.set_model_edit_open(true);
+    });
+
+    let ui_weak = ui.as_weak();
+    let models_save = models.clone();
+    let settings_save = app_settings.clone();
+    let groups_edit = groups.clone();
+    ui.on_save_model_edit(move |index, name, url| {
+        let ui = ui_weak.upgrade().unwrap();
+        let model_rc = ModelRc::from(models_save.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 || index as usize >= vec_model.row_count() {
+            return;
+        }
+        let index = index as usize;
+        let name = name.trim().to_string();
+        let url = url.trim().to_string();
+        if name.is_empty() || url.is_empty() {
+            ui.set_model_edit_error(
+                trs("Заполните название и адрес", "Fill in the name and address").into(),
+            );
+            return;
+        }
+        let mut row = vec_model.row_data(index).unwrap();
+        let old_name = row.name.to_string();
+        if name != old_name && vec_model.iter().any(|m| m.name.as_str() == name) {
+            ui.set_model_edit_error(
+                trs("Модель с таким названием уже подключена", "A model with this name is already connected").into(),
+            );
+            return;
+        }
+        row.name = name.clone().into();
+        row.url = url.clone().into();
+        row.local = is_local_url(&url);
+        vec_model.set_row_data(index, row);
+        if name != old_name {
+            if ui.get_selected_model() == old_name {
+                ui.set_selected_model(name.clone().into());
+            }
+            if ui.get_assistant_model() == old_name {
+                ui.set_assistant_model(name.clone().into());
+            }
+            let mut st = settings_save.lock().unwrap();
+            if let Some(p) = st.model_prompts.remove(old_name.as_str()) {
+                st.model_prompts.insert(name.clone(), p);
+            }
+            drop(st);
+            {
+                let mut gs = groups_edit.lock().unwrap();
+                let mut changed = false;
+                for g in gs.iter_mut() {
+                    for mem in g.members.iter_mut() {
+                        if mem.model == old_name {
+                            mem.model = name.clone();
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    save_groups(&gs);
+                }
+            }
+        }
+        {
+            let mut st = settings_save.lock().unwrap();
+            sync_models_settings(&models_save, &mut st);
+            save_settings(&st);
+        }
+        ui.set_model_edit_error("".into());
+        ui.set_model_edit_open(false);
+    });
+
+    let ui_weak = ui.as_weak();
+    let models_keyadd = models.clone();
+    let settings_keyadd = app_settings.clone();
+    ui.on_add_model_key(move |index| {
+        let ui = ui_weak.upgrade().unwrap();
+        let model_rc = ModelRc::from(models_keyadd.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 || index as usize >= vec_model.row_count() {
+            return;
+        }
+        let index = index as usize;
+        let mut row = vec_model.row_data(index).unwrap();
+        let mut keys: Vec<slint::SharedString> = row.keys.iter().map(|k| k.clone()).collect();
+        keys.push("".into());
+        row.keys = ModelRc::from(Rc::new(VecModel::from(keys.clone())));
+        vec_model.set_row_data(index, row);
+        ui.set_model_edit_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
+        let mut st = settings_keyadd.lock().unwrap();
+        sync_models_settings(&models_keyadd, &mut st);
+        save_settings(&st);
+    });
+
+    let ui_weak = ui.as_weak();
+    let models_keyrm = models.clone();
+    let settings_keyrm = app_settings.clone();
+    ui.on_remove_model_key(move |index, key_idx| {
+        let ui = ui_weak.upgrade().unwrap();
+        let model_rc = ModelRc::from(models_keyrm.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 || key_idx < 0 {
+            return;
+        }
+        let index = index as usize;
+        let key_idx = key_idx as usize;
+        if index >= vec_model.row_count() {
+            return;
+        }
+        let mut row = vec_model.row_data(index).unwrap();
+        let mut keys: Vec<slint::SharedString> = row.keys.iter().map(|k| k.clone()).collect();
+        if key_idx >= keys.len() {
+            return;
+        }
+        keys.remove(key_idx);
+        let active = (row.key_index.max(0) as usize).min(keys.len().saturating_sub(1));
+        row.key_index = active as i32;
+        row.key = keys.get(active).cloned().unwrap_or_default();
+        row.keys = ModelRc::from(Rc::new(VecModel::from(keys.clone())));
+        vec_model.set_row_data(index, row);
+        ui.set_model_edit_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
+        ui.set_model_edit_active(active as i32);
+        let mut st = settings_keyrm.lock().unwrap();
+        sync_models_settings(&models_keyrm, &mut st);
+        save_settings(&st);
+    });
+
+    let models_keychg = models.clone();
+    let settings_keychg = app_settings.clone();
+    ui.on_change_model_key(move |index, key_idx, text| {
+        let model_rc = ModelRc::from(models_keychg.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 || key_idx < 0 {
+            return;
+        }
+        let index = index as usize;
+        let key_idx = key_idx as usize;
+        if index >= vec_model.row_count() {
+            return;
+        }
+        let mut row = vec_model.row_data(index).unwrap();
+        let mut keys: Vec<slint::SharedString> = row.keys.iter().map(|k| k.clone()).collect();
+        if key_idx >= keys.len() {
+            return;
+        }
+        keys[key_idx] = text.trim().into();
+        if key_idx == row.key_index.max(0) as usize {
+            row.key = keys[key_idx].clone();
+        }
+        row.keys = ModelRc::from(Rc::new(VecModel::from(keys)));
+        vec_model.set_row_data(index, row);
+        let mut st = settings_keychg.lock().unwrap();
+        sync_models_settings(&models_keychg, &mut st);
+        save_settings(&st);
+    });
+
+    let ui_weak = ui.as_weak();
     ui.on_download_file(move |filename, code| {
         let ui = ui_weak.upgrade().unwrap();
         let fname = sanitize_filename(&filename);
@@ -3322,6 +3705,8 @@ fn main() -> Result<(), slint::PlatformError> {
                                     power: "Средняя".into(),
                                     url: url_c.clone().into(),
                                     key: key_c.clone().into(),
+                                    keys: ModelRc::from(Rc::new(VecModel::from(vec![key_c.clone().into()]))),
+                                    key_index: 0,
                                     manual: false,
                                     local: is_local_url(&url_c),
                                     prompt_set: settings_models
@@ -3383,11 +3768,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let cfg = models_send
             .iter()
             .find(|m| m.name.as_str() == selected)
-            .map(|m| ModelCfg {
-                name: m.name.to_string(),
-                url: m.url.to_string(),
-                key: m.key.to_string(),
-            });
+            .map(|m| ModelCfg::from_info(&m));
         let Some(cfg) = cfg else {
             ui.set_status(trs("Модель не подключена — добавьте её в настройках", "No model connected — add one in Settings").into());
             return;
@@ -3405,11 +3786,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 models_send
                     .iter()
                     .find(|m| m.name.as_str() == am)
-                    .map(|m| ModelCfg {
-                        name: m.name.to_string(),
-                        url: m.url.to_string(),
-                        key: m.key.to_string(),
-                    })
+                    .map(|m| ModelCfg::from_info(&m))
                     .unwrap_or(cfg)
             }
         } else {
@@ -3475,11 +3852,24 @@ fn main() -> Result<(), slint::PlatformError> {
         let groups_answer = groups_send.clone();
         let use_streaming = settings_send.lock().unwrap().gen_streaming;
         let stream_rendered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ui_weak_keys = ui_weak2.clone();
+        let settings_keys = settings_send.clone();
         thread::spawn(move || {
+            let model_name = cfg.name.clone();
+            let mut on_switch = |idx: usize, key: String| {
+                persist_active_key(&ui_weak_keys, &settings_keys, &model_name, idx, &key);
+            };
             let result = if use_streaming {
                 let acc = Arc::new(std::sync::Mutex::new(String::new()));
-                match request_chat_stream(&cfg, &msgs, &acc, send_idx, &ui_weak2, &stream_rendered)
-                {
+                match request_chat_stream_keys(
+                    &cfg,
+                    &msgs,
+                    &acc,
+                    send_idx,
+                    &ui_weak2,
+                    &stream_rendered,
+                    &mut on_switch,
+                ) {
                     Ok(answer) => Ok(answer),
                     Err(e) => {
                         let partial = acc.lock().unwrap().clone();
@@ -3491,7 +3881,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             } else {
-                request_chat(&cfg, &msgs)
+                request_chat_keys(&cfg, &msgs, &mut on_switch)
             };
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak2.upgrade() {
@@ -3911,6 +4301,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let groups_gsend = groups.clone();
     let active_group_gsend = active_group.clone();
     let models_gsend = models.clone();
+    let settings_gsend = app_settings.clone();
     let stop_gsend = group_stop.clone();
     ui.on_send_group_message(move |text| {
         let ui = ui_weak.upgrade().unwrap();
@@ -4067,16 +4458,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         let cfgs: std::collections::HashMap<String, ModelCfg> = models_gsend
             .iter()
-            .map(|m| {
-                (
-                    m.name.to_string(),
-                    ModelCfg {
-                        name: m.name.to_string(),
-                        url: m.url.to_string(),
-                        key: m.key.to_string(),
-                    },
-                )
-            })
+            .map(|m| (m.name.to_string(), ModelCfg::from_info(&m)))
             .collect();
         if members.is_empty() {
             return;
@@ -4087,10 +4469,11 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_group_generating(true);
         stop_gsend.store(false, std::sync::atomic::Ordering::Relaxed);
         let groups_mgr = groups_gsend.clone();
+        let settings_mgr = settings_gsend.clone();
         let stop_mgr = stop_gsend.clone();
         let ui_weak_mgr = ui_weak.clone();
         thread::spawn(move || {
-            group_manager_run(groups_mgr, gi, cfgs, stop_mgr, ui_weak_mgr);
+            group_manager_run(groups_mgr, gi, cfgs, stop_mgr, ui_weak_mgr, settings_mgr);
         });
     });
 
@@ -4117,6 +4500,8 @@ mod tests {
             name: "m".into(),
             url: "http://x".into(),
             key: String::new(),
+            keys: Vec::new(),
+            key_idx: 0,
         };
         let body = chat_request_body(&cfg, &[("user".to_string(), "hi".to_string())], false);
         assert_eq!(body["temperature"], 0.5);
@@ -4133,6 +4518,8 @@ mod tests {
             name: "m".into(),
             url: "u".into(),
             key: String::new(),
+            keys: Vec::new(),
+            key_idx: 0,
         };
         let msgs = vec![("user".to_string(), "hello".to_string())];
         assert_eq!(cache_key(&cfg, &msgs, 0.7), cache_key(&cfg, &msgs, 0.7));
@@ -4141,6 +4528,8 @@ mod tests {
             name: "m2".into(),
             url: "u".into(),
             key: String::new(),
+            keys: Vec::new(),
+            key_idx: 0,
         };
         assert_ne!(cache_key(&cfg, &msgs, 0.7), cache_key(&other, &msgs, 0.7));
     }
@@ -4174,7 +4563,9 @@ mod tests {
         s.models.push(StoredModel {
             name: "gpt-test".into(),
             url: "https://api.example.com/v1".into(),
-            key: "sk-test".into(),
+            key: "sk-2".into(),
+            keys: vec!["sk-1".into(), "sk-2".into()],
+            key_index: 1,
             power: "Средняя".into(),
             manual: true,
         });
@@ -4182,6 +4573,8 @@ mod tests {
             name: "auto-model".into(),
             url: "https://api.example.com/v1".into(),
             key: String::new(),
+            keys: Vec::new(),
+            key_index: 0,
             power: "Лёгкая".into(),
             manual: false,
         });
@@ -4199,6 +4592,8 @@ mod tests {
                     "name": m.name,
                     "url": m.url,
                     "key": m.key,
+                    "keys": m.keys,
+                    "key_index": m.key_index,
                     "power": m.power,
                     "manual": m.manual,
                 }))
@@ -4210,6 +4605,66 @@ mod tests {
         assert_eq!(arr[0].get("name").and_then(|v| v.as_str()), Some("gpt-test"));
         assert_eq!(arr[1].get("power").and_then(|v| v.as_str()), Some("Лёгкая"));
         assert_eq!(arr[1].get("manual").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            arr[0].get("keys").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(2)
+        );
+        assert_eq!(arr[0].get("key_index").and_then(|v| v.as_u64()), Some(1));
+    }
+
+    #[test]
+    fn model_cfg_uses_active_key() {
+        let keys = ModelRc::from(Rc::new(VecModel::from(vec![
+            slint::SharedString::from("k1"),
+            slint::SharedString::from("k2"),
+        ])));
+        let info = ModelInfo {
+            name: "m".into(),
+            power: "".into(),
+            url: "u".into(),
+            key: "k1".into(),
+            keys,
+            key_index: 1,
+            manual: true,
+            local: false,
+            prompt_set: false,
+        };
+        let cfg = ModelCfg::from_info(&info);
+        assert_eq!(cfg.key, "k2");
+        assert_eq!(cfg.key_idx, 1);
+        assert_eq!(rotate_step(2, 1), 0);
+        assert_eq!(rotate_step(2, 0), 1);
+
+        let keys = ModelRc::from(Rc::new(VecModel::from(vec![slint::SharedString::from("k1")])));
+        let info = ModelInfo {
+            name: "m".into(),
+            power: "".into(),
+            url: "u".into(),
+            key: "k1".into(),
+            keys,
+            key_index: 7,
+            manual: true,
+            local: false,
+            prompt_set: false,
+        };
+        let cfg = ModelCfg::from_info(&info);
+        assert_eq!(cfg.key, "k1");
+        assert_eq!(cfg.key_idx, 0);
+
+        let info = ModelInfo {
+            name: "m".into(),
+            power: "".into(),
+            url: "u".into(),
+            key: "legacy".into(),
+            keys: ModelRc::default(),
+            key_index: 0,
+            manual: true,
+            local: false,
+            prompt_set: false,
+        };
+        let cfg = ModelCfg::from_info(&info);
+        assert_eq!(cfg.key, "legacy");
+        assert!(cfg.keys.is_empty());
     }
 
     #[test]

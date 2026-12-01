@@ -6,6 +6,8 @@ export struct ModelInfo {
     power: string,
     url: string,
     key: string,
+    keys: [string],
+    key-index: int,
     manual: bool,
     local: bool,
     prompt-set: bool,
@@ -166,6 +168,11 @@ export global L10n {
         if (s == "Общий промпт по умолчанию") { return "Default system prompt"; }
         if (s == "Свой промпт для модели") { return "Model-specific prompt"; }
         if (s == "Сохранить") { return "Save"; }
+        if (s == "Настройка модели") { return "Model settings"; }
+        if (s == "Название") { return "Name"; }
+        if (s == "Адрес URL/IP") { return "Address URL/IP"; }
+        if (s == "API-ключи") { return "API keys"; }
+        if (s == "Добавить api-ключ") { return "Add API key"; }
         if (s == "Сохранено ✓") { return "Saved ✓"; }
         if (s == "Копировать") { return "Copy"; }
         if (s == "Скопировано") { return "Copied"; }
@@ -365,6 +372,16 @@ component XIcon inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     commands: "M18 6L6 18 M6 6l12 12";
+}
+
+component PencilIcon inherits Path {
+    in property <color> icon-color: Theme.text-dim;
+    fill: transparent;
+    stroke: root.icon-color;
+    stroke-width: 1.8px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: "M17 3l4 4L8 20l-5 1 1-5L17 3z";
 }
 
 // ---------- Логотип ----------
@@ -1650,6 +1667,13 @@ component SettingsView inherits Rectangle {
     in-out property <string> gen-temperature-text;
     in-out property <bool> gen-streaming;
     in-out property <bool> gen-hashing;
+    in-out property <bool> model-edit-open;
+    in-out property <int> model-edit-index;
+    in-out property <string> model-edit-name;
+    in-out property <string> model-edit-url;
+    in-out property <[string]> model-edit-keys;
+    in-out property <int> model-edit-active;
+    in-out property <string> model-edit-error;
     in-out property <string> sys-prompt-default;
     in-out property <bool> sys-prompt-default-on;
     in-out property <string> prompt-model-name;
@@ -1661,6 +1685,11 @@ component SettingsView inherits Rectangle {
     callback refresh-models(string /* url */, string /* key */);
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
+    callback edit-model(int /* index */);
+    callback save-model-edit(int /* index */, string /* name */, string /* url */);
+    callback add-model-key(int /* index */);
+    callback remove-model-key(int /* index */, int /* key index */);
+    callback change-model-key(int /* index */, int /* key index */, string /* key */);
     callback theme-changed(int /* theme id */);
     callback lang-changed(bool /* english */);
     callback opts-changed;
@@ -2738,6 +2767,27 @@ component SettingsView inherits Rectangle {
                                 width: 26px;
                                 height: 26px;
                                 border-radius: 7px;
+                                background: pen-touch.has-hover ? Theme.hover-bg : transparent;
+                                animate background { duration: 120ms; }
+
+                                pen-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.edit-model(i); }
+                                }
+
+                                PencilIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 13px;
+                                    height: 13px;
+                                    icon-color: pen-touch.has-hover ? Theme.copper-light : Theme.text-faint;
+                                }
+                            }
+
+                            Rectangle {
+                                width: 26px;
+                                height: 26px;
+                                border-radius: 7px;
                                 background: del-touch.has-hover ? Theme.del-hover-bg : transparent;
                                 animate background { duration: 120ms; }
 
@@ -2818,6 +2868,217 @@ component SettingsView inherits Rectangle {
 
         Rectangle { vertical-stretch: 1; }
     }
+    }
+
+    // ===== Диалог настройки модели =====
+    if root.model-edit-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000080;
+
+        TouchArea { }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 430px;
+            height: min(parent.height - 40px, edit-col.preferred-height + 32px);
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.menu-border;
+            background: Theme.card;
+            clip: true;
+
+            edit-col := VerticalLayout {
+                x: 16px;
+                y: 16px;
+                width: parent.width - 32px;
+                spacing: 9px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: L10n.tr("Настройка модели");
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 7px;
+                        background: edit-close-touch.has-hover ? Theme.del-hover-bg : transparent;
+                        animate background { duration: 120ms; }
+                        edit-close-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.model-edit-open = false; }
+                        }
+                        XIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 12px;
+                            height: 12px;
+                            icon-color: edit-close-touch.has-hover ? Theme.error : Theme.text-faint;
+                        }
+                    }
+                }
+
+                Text {
+                    text: L10n.tr("Название");
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text-dim;
+                }
+                Rectangle {
+                    height: 34px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.chip-bg;
+                    TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        y: (parent.height - self.preferred-height) / 2;
+                        font-size: 12.5px;
+                        color: Theme.text;
+                        text <=> root.model-edit-name;
+                    }
+                }
+
+                Text {
+                    text: L10n.tr("Адрес URL/IP");
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text-dim;
+                }
+                Rectangle {
+                    height: 34px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.chip-bg;
+                    TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        y: (parent.height - self.preferred-height) / 2;
+                        font-size: 12.5px;
+                        color: Theme.text;
+                        text <=> root.model-edit-url;
+                    }
+                }
+
+                Text {
+                    text: L10n.tr("API-ключи");
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text-dim;
+                }
+
+                for k[j] in root.model-edit-keys: HorizontalLayout {
+                    spacing: 6px;
+                    Rectangle {
+                        height: 32px;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: j == root.model-edit-active ? Theme.copper : Theme.stroke-soft;
+                        background: Theme.chip-bg;
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            spacing: 6px;
+                            Rectangle {
+                                width: 8px;
+                                Rectangle {
+                                    x: (parent.width - 6px) / 2;
+                                    y: (parent.height - 6px) / 2;
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: j == root.model-edit-active ? Theme.copper-light : Theme.text-faint;
+                                }
+                            }
+                            TextInput {
+                                y: (parent.height - self.preferred-height) / 2;
+                                horizontal-stretch: 1;
+                                font-size: 12px;
+                                color: Theme.text;
+                                text: k;
+                                edited => { root.change-model-key(root.model-edit-index, j, self.text); }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 7px;
+                        background: key-del-touch.has-hover ? Theme.del-hover-bg : transparent;
+                        animate background { duration: 120ms; }
+                        key-del-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.remove-model-key(root.model-edit-index, j); }
+                        }
+                        XIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 11px;
+                            height: 11px;
+                            icon-color: key-del-touch.has-hover ? Theme.error : Theme.text-faint;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 30px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: add-key-touch.has-hover ? Theme.copper : Theme.stroke-soft;
+                    background: add-key-touch.has-hover ? Theme.hover-bg : Theme.chip-bg;
+                    animate background { duration: 120ms; }
+                    add-key-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.add-model-key(root.model-edit-index); }
+                    }
+                    Text {
+                        width: parent.width;
+                        text: L10n.tr("Добавить api-ключ");
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        color: Theme.copper-light;
+                    }
+                }
+
+                if root.model-edit-error != "": Text {
+                    text: root.model-edit-error;
+                    font-size: 11px;
+                    color: Theme.error;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    height: 34px;
+                    border-radius: 9px;
+                    background: @linear-gradient(180deg, Theme.user-border 0%, Theme.user-grad-2 100%);
+                    edit-save-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.save-model-edit(root.model-edit-index, root.model-edit-name, root.model-edit-url); }
+                    }
+                    Text {
+                        width: parent.width;
+                        text: L10n.tr("Сохранить");
+                        font-size: 12.5px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -3290,6 +3551,13 @@ export component AppWindow inherits Window {
     in-out property <string> gen-temperature-text: "0.7";
     in-out property <bool> gen-streaming: false;
     in-out property <bool> gen-hashing: false;
+    in-out property <bool> model-edit-open: false;
+    in-out property <int> model-edit-index: 0;
+    in-out property <string> model-edit-name: "";
+    in-out property <string> model-edit-url: "";
+    in-out property <[string]> model-edit-keys;
+    in-out property <int> model-edit-active: 0;
+    in-out property <string> model-edit-error: "";
     in-out property <string> sys-prompt-default: "";
     in-out property <bool> sys-prompt-default-on: false;
     in-out property <string> prompt-model-name: "";
@@ -3316,6 +3584,11 @@ export component AppWindow inherits Window {
     callback refresh-models(string /* url */, string /* key */);
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
+    callback edit-model(int /* index */);
+    callback save-model-edit(int /* index */, string /* name */, string /* url */);
+    callback add-model-key(int /* index */);
+    callback remove-model-key(int /* index */, int /* key index */);
+    callback change-model-key(int /* index */, int /* key index */, string /* key */);
     callback download-file(string /* filename */, string /* code */);
     callback new-chat;
     callback sidebar-click(int /* kind: 0 project, 1 project chat, 2 root chat, 5 assistant, 7 group */, int /* index */);
@@ -3929,6 +4202,13 @@ export component AppWindow inherits Window {
                 gen-hashing <=> root.gen-hashing;
                 sys-prompt-default <=> root.sys-prompt-default;
                 sys-prompt-default-on <=> root.sys-prompt-default-on;
+                model-edit-open <=> root.model-edit-open;
+                model-edit-index <=> root.model-edit-index;
+                model-edit-name <=> root.model-edit-name;
+                model-edit-url <=> root.model-edit-url;
+                model-edit-keys <=> root.model-edit-keys;
+                model-edit-active <=> root.model-edit-active;
+                model-edit-error <=> root.model-edit-error;
                 prompt-model-name <=> root.prompt-model-name;
                 prompt-model-text <=> root.prompt-model-text;
                 prompt-model-on <=> root.prompt-model-on;
@@ -3938,6 +4218,11 @@ export component AppWindow inherits Window {
                 refresh-models(url, key) => { root.refresh-models(url, key); }
                 set-model-power(index, power) => { root.set-model-power(index, power); }
                 remove-model(index) => { root.remove-model(index); }
+                edit-model(index) => { root.edit-model(index); }
+                save-model-edit(index, name, url) => { root.save-model-edit(index, name, url); }
+                add-model-key(index) => { root.add-model-key(index); }
+                remove-model-key(index, key) => { root.remove-model-key(index, key); }
+                change-model-key(index, key, text) => { root.change-model-key(index, key, text); }
                 theme-changed(id) => { root.theme-changed(id); }
                 lang-changed(en) => { root.lang-changed(en); }
                 opts-changed => { root.opts-changed(); }
