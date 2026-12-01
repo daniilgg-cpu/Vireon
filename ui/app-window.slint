@@ -1306,19 +1306,19 @@ component WelcomeView inherits Rectangle {
                 height: 132px;
 
                 Rectangle {
-                    x: (parent.width - 220px) / 2;
-                    y: (parent.height - 120px) / 2;
-                    width: 220px;
-                    height: 120px;
-                    border-radius: 60px;
+                    x: (parent.width - 232px) / 2;
+                    y: (parent.height - 128px) / 2;
+                    width: 232px;
+                    height: 128px;
+                    border-radius: 64px;
                     background: @radial-gradient(circle, Theme.glow-ring 0%, Theme.glow-ring-0 70%);
                 }
                 Image {
                     source: root.theme-id >= 2 ? @image-url("images/sakura-logo.png") : @image-url("images/jemchug-logo.png");
-                    x: (parent.width - 82px) / 2;
-                    y: (parent.height - 82px) / 2;
-                    width: 82px;
-                    height: 82px;
+                    x: (parent.width - 96px) / 2;
+                    y: (parent.height - 96px) / 2;
+                    width: 96px;
+                    height: 96px;
                     image-fit: contain;
                 }
             }
@@ -3557,13 +3557,13 @@ export component AppWindow inherits Window {
                     Image {
                         source: root.theme-id >= 2 ? @image-url("images/sakura-logo.png") : @image-url("images/jemchug-logo.png");
                         x: 0px;
-                        y: (parent.height - 30px) / 2;
-                        width: 30px;
-                        height: 30px;
+                        y: (parent.height - 36px) / 2;
+                        width: 36px;
+                        height: 36px;
                         image-fit: contain;
                     }
                     Text {
-                        x: 38px;
+                        x: 44px;
                         height: parent.height;
                         vertical-alignment: center;
                         text: "Vireon";
