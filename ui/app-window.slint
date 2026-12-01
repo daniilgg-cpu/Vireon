@@ -2465,6 +2465,8 @@ export component AppWindow inherits Window {
     in-out property <string> prompt-model-text: "";
     in-out property <bool> prompt-model-on: false;
     in-out property <string> assistant-model: "";
+    in-out property <int> assistant-index: -1;
+    in-out property <bool> assistant-active: false;
 
     callback send-message(string /* text */);
     callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
@@ -2563,6 +2565,38 @@ export component AppWindow inherits Window {
                 }
 
                 Rectangle { height: 12px; }
+
+                // Системный чат «Ассистент» — над разделом «Проекты»
+                Rectangle {
+                    height: 30px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: root.assistant-active
+                        ? Theme.user-border
+                        : (assist-touch.has-hover ? Theme.hover-bg : transparent);
+                    background: root.assistant-active
+                        ? Theme.row-active
+                        : (assist-touch.has-hover ? Theme.row-hover : transparent);
+                    animate background { duration: 140ms; }
+
+                    assist-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.sidebar-click(5, root.assistant-index); }
+                    }
+
+                    Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: L10n.tr("Ассистент");
+                        font-size: 11px;
+                        overflow: elide;
+                        color: root.assistant-active ? Theme.text : Theme.text-dim;
+                    }
+                }
+
+                Rectangle { height: 4px; }
 
                 // Раздел «Проекты»
                 Rectangle {

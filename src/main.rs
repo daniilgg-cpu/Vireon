@@ -690,17 +690,18 @@ fn refresh_sidebar(
     active_chat: usize,
 ) {
     let mut items: Vec<SidebarItem> = Vec::new();
-    // Системный чат «Ассистент» — один, всегда первым в списке
+    // Системный чат «Ассистент» — вне плоского списка, над разделом «Проекты»
+    let mut assistant_index: i32 = -1;
+    let mut assistant_active = false;
     for (si, s) in sessions.iter().enumerate() {
         if s.project == ASSISTANT_MARK {
-            items.push(SidebarItem {
-                kind: 5,
-                title: s.title.clone().into(),
-                index: si as i32,
-                active: (si == active_chat).into(),
-            });
+            assistant_index = si as i32;
+            assistant_active = si == active_chat;
+            break;
         }
     }
+    ui.set_assistant_index(assistant_index);
+    ui.set_assistant_active(assistant_active);
     for (pi, p) in projects.iter().enumerate() {
         let proj_active = sessions
             .get(active_chat)
