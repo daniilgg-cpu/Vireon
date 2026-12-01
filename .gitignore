@@ -5,3 +5,4 @@
 *.deb
 *.AppImage
 linuxdeploy-*.AppImage
+/.cargo/
