@@ -1,6 +1,7 @@
 slint::include_modules!();
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
@@ -11,8 +12,40 @@ use std::time::Duration;
 #[derive(Clone)]
 struct ModelCfg {
     name: String,
+    id: String,
     url: String,
     key: String,
+    keys: Vec<String>,
+    key_idx: usize,
+}
+
+impl ModelCfg {
+    fn from_info(m: &ModelInfo) -> Self {
+        let keys: Vec<String> = m.keys.iter().map(|k| k.to_string()).collect();
+        let id = {
+            let s = m.id.trim();
+            if s.is_empty() { m.name.to_string() } else { s.to_string() }
+        };
+        if keys.is_empty() {
+            return Self {
+                name: m.name.to_string(),
+                id,
+                url: m.url.to_string(),
+                key: m.key.to_string(),
+                keys,
+                key_idx: 0,
+            };
+        }
+        let idx = (m.key_index.max(0) as usize).min(keys.len() - 1);
+        Self {
+            name: m.name.to_string(),
+            id,
+            url: m.url.to_string(),
+            key: keys[idx].clone(),
+            keys,
+            key_idx: idx,
+        }
+    }
 }
 
 fn normalize_endpoint(url: &str) -> String {
@@ -48,25 +81,43 @@ fn normalize_models_endpoint(url: &str) -> String {
     }
 }
 
-fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_read(Duration::from_secs(120))
-        .timeout_write(Duration::from_secs(30))
-        .build();
-    let url = normalize_endpoint(&cfg.url);
-    let mut req = agent.post(&url);
-    if !cfg.key.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {}", cfg.key));
-    }
-    let body = serde_json::json!({
-        "model": cfg.name,
+static GEN_TEMPERATURE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static GEN_HASHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn gen_temperature() -> f32 {
+    f32::from_bits(GEN_TEMPERATURE.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+fn set_gen_options(temperature: f32, hashing: bool) {
+    GEN_TEMPERATURE.store(
+        temperature.to_bits(),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    GEN_HASHING.store(hashing, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn chat_request_body(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    stream: bool,
+) -> serde_json::Value {
+    let t = gen_temperature();
+    let mut body = serde_json::json!({
+        "model": cfg.id,
         "messages": messages
             .iter()
             .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
             .collect::<Vec<_>>(),
-        "stream": false
+        "stream": stream
     });
-    let resp = req.send_json(body).map_err(|e| match e {
+    if t > 0.0 {
+        body["temperature"] = serde_json::json!(t);
+    }
+    body
+}
+
+fn request_error(e: ureq::Error) -> String {
+    match e {
         ureq::Error::Status(code, r) => format!(
             "HTTP {code}: {}",
             r.into_string()
@@ -76,12 +127,250 @@ fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String,
                 .collect::<String>()
         ),
         ureq::Error::Transport(t) => format!("Сеть: {t}"),
-    })?;
+    }
+}
+
+fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String, String> {
+    let hashing = GEN_HASHING.load(std::sync::atomic::Ordering::SeqCst);
+    let key = if hashing {
+        Some(cache_key(cfg, messages, gen_temperature()))
+    } else {
+        None
+    };
+    if let Some(k) = &key {
+        if let Some(hit) = cache_lookup(k) {
+            return Ok(hit);
+        }
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(30))
+        .build();
+    let mut req = agent.post(&normalize_endpoint(&cfg.url));
+    if !cfg.key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", cfg.key));
+    }
+    let resp = req
+        .send_json(chat_request_body(cfg, messages, false))
+        .map_err(request_error)?;
     let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
-    v["choices"][0]["message"]["content"]
+    let answer = v["choices"][0]["message"]["content"]
         .as_str()
         .map(|s| s.to_string())
-        .ok_or_else(|| "Неожиданный формат ответа".to_string())
+        .ok_or_else(|| "Неожиданный формат ответа".to_string())?;
+    if let Some(k) = &key {
+        cache_store(k, &answer);
+    }
+    Ok(answer)
+}
+
+fn request_chat_stream(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    acc: &std::sync::Mutex<String>,
+    send_idx: usize,
+    ui_weak: &slint::Weak<AppWindow>,
+    rendered: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<String, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(30))
+        .build();
+    let mut req = agent.post(&normalize_endpoint(&cfg.url));
+    if !cfg.key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", cfg.key));
+    }
+    let resp = req
+        .send_json(chat_request_body(cfg, messages, true))
+        .map_err(request_error)?;
+    let reader = std::io::BufReader::new(resp.into_reader());
+    for line in reader.lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        let line = line.trim();
+        if !line.starts_with("data:") {
+            continue;
+        }
+        let data = line[5..].trim();
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        let Some(chunk) = v["choices"][0]["delta"]["content"].as_str() else {
+            continue;
+        };
+        let full = {
+            let mut a = acc.lock().unwrap();
+            a.push_str(chunk);
+            a.clone()
+        };
+        let ui_w = ui_weak.clone();
+        let rendered = rendered.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = ui_w.upgrade() else { return };
+                if ui.get_active_chat() as usize != send_idx {
+                    return;
+                }
+                let model = ui.get_chat_history();
+                let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() else {
+                    return;
+                };
+                let msg = ChatMsg {
+                    role: "assistant".into(),
+                    blocks: parse_markdown(&full),
+                };
+                if rendered.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(last) = vm.row_count().checked_sub(1) {
+                        vm.set_row_data(last, msg);
+                    }
+                } else {
+                    vm.push(msg);
+                }
+            });
+    }
+    let answer = acc.lock().unwrap().clone();
+    if answer.trim().is_empty() {
+        return Err("Пустой ответ модели".to_string());
+    }
+    Ok(answer)
+}
+
+type KeySwitch<'a> = &'a mut dyn FnMut(usize, String);
+
+fn rotate_step(keys_len: usize, current: usize) -> usize {
+    if keys_len == 0 {
+        0
+    } else {
+        (current + 1) % keys_len
+    }
+}
+
+fn request_chat_keys(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    on_switch: KeySwitch,
+) -> Result<String, String> {
+    if cfg.keys.len() <= 1 {
+        return request_chat(cfg, messages);
+    }
+    let start = cfg.key_idx.min(cfg.keys.len() - 1);
+    let mut idx = start;
+    let mut last_err = String::new();
+    for _ in 0..cfg.keys.len() {
+        if idx != cfg.key_idx {
+            on_switch(idx, cfg.keys[idx].clone());
+        }
+        let mut c = cfg.clone();
+        c.key_idx = idx;
+        c.key = cfg.keys[idx].clone();
+        match request_chat(&c, messages) {
+            Ok(a) => return Ok(a),
+            Err(e) => {
+                last_err = e;
+                idx = rotate_step(cfg.keys.len(), idx);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn request_chat_stream_keys(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    acc: &std::sync::Mutex<String>,
+    send_idx: usize,
+    ui_weak: &slint::Weak<AppWindow>,
+    rendered: &Arc<std::sync::atomic::AtomicBool>,
+    on_switch: KeySwitch,
+) -> Result<String, String> {
+    if cfg.keys.len() <= 1 {
+        return request_chat_stream(cfg, messages, acc, send_idx, ui_weak, rendered);
+    }
+    let start = cfg.key_idx.min(cfg.keys.len() - 1);
+    let mut idx = start;
+    let mut last_err = String::new();
+    for _ in 0..cfg.keys.len() {
+        if idx != cfg.key_idx {
+            on_switch(idx, cfg.keys[idx].clone());
+        }
+        let mut c = cfg.clone();
+        c.key_idx = idx;
+        c.key = cfg.keys[idx].clone();
+        match request_chat_stream(&c, messages, acc, send_idx, ui_weak, rendered) {
+            Ok(a) => return Ok(a),
+            Err(e) => {
+                if !acc.lock().unwrap().trim().is_empty() {
+                    return Err(e);
+                }
+                last_err = e;
+                idx = rotate_step(cfg.keys.len(), idx);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+thread_local! {
+    static KEY_TOAST_TIMER: std::cell::RefCell<Option<slint::Timer>> =
+        std::cell::RefCell::new(None);
+}
+
+fn persist_active_key(
+    ui_weak: &slint::Weak<AppWindow>,
+    settings: &Arc<Mutex<AppSettings>>,
+    name: &str,
+    idx: usize,
+    key: &str,
+) {
+    let name = name.to_string();
+    let key = key.to_string();
+    let settings = settings.clone();
+    let ui_weak = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(ui) = ui_weak.upgrade() else {
+            return;
+        };
+        let model_rc = ui.get_connected_models();
+        let Some(vm) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>() else {
+            return;
+        };
+        for i in 0..vm.row_count() {
+            let Some(mut row) = vm.row_data(i) else {
+                continue;
+            };
+            if row.name.as_str() == name {
+                row.key_index = idx as i32;
+                row.key = key.clone().into();
+                vm.set_row_data(i, row);
+                break;
+            }
+        }
+        let mut st = settings.lock().unwrap();
+        sync_models_settings(&vm, &mut st);
+        save_settings(&st);
+        drop(st);
+        ui.set_key_toast_text(trf(
+            "Ошибка генерации — переключён на другой API-ключ (№{})",
+            "Generation error — switched to another API key (#{})",
+            &[&(idx + 1)],
+        ).into());
+        ui.set_key_toast_visible(true);
+        let ui2 = ui_weak.clone();
+        KEY_TOAST_TIMER.with(|t| {
+            let mut t = t.borrow_mut();
+            let timer = t.get_or_insert_with(slint::Timer::default);
+            timer.start(
+                slint::TimerMode::SingleShot,
+                std::time::Duration::from_secs(4),
+                move || {
+                    if let Some(ui) = ui2.upgrade() {
+                        ui.set_key_toast_visible(false);
+                    }
+                },
+            );
+        });
+    });
 }
 
 fn fetch_models(base: &str, key: &str) -> Result<Vec<String>, String> {
@@ -1133,7 +1422,12 @@ fn refresh_sidebar(
     }
     ui.set_assistant_index(assistant_index);
     ui.set_assistant_active(assistant_active);
+    let feat_projects = ui.get_feat_projects();
+    let feat_groups = ui.get_feat_groups();
     for (pi, p) in projects.iter().enumerate() {
+        if !feat_projects {
+            break;
+        }
         let proj_active = sessions
             .get(active_chat)
             .map(|s| s.project == p.name)
@@ -1175,22 +1469,70 @@ fn refresh_sidebar(
         }
     }
     // Секция групповых чатов
-    items.push(SidebarItem {
+    if feat_groups {
+        items.push(SidebarItem {
         kind: 6,
         title: "Группы".into(),
         index: -1,
         active: false.into(),
     });
-    for (gi, g) in groups.iter().enumerate() {
-        items.push(SidebarItem {
-            kind: 7,
-            title: g.name.clone().into(),
-            index: gi as i32,
-            active: (group_mode && gi as i32 == active_group).into(),
-        });
+        for (gi, g) in groups.iter().enumerate() {
+            items.push(SidebarItem {
+                kind: 7,
+                title: g.name.clone().into(),
+                index: gi as i32,
+                active: (group_mode && gi as i32 == active_group).into(),
+            });
+        }
     }
     ui.set_sidebar_items(ModelRc::from(Rc::new(VecModel::from(items))));
     ui.set_active_chat(active_chat as i32);
+}
+
+fn enforce_features(
+    ui: &AppWindow,
+    sessions: &Arc<Mutex<Vec<ChatSession>>>,
+    active: &std::cell::Cell<usize>,
+) {
+    let feat_projects = ui.get_feat_projects();
+    let feat_assistant = ui.get_feat_assistant();
+    let idx = active.get();
+    let blocked = {
+        let st = sessions.lock().unwrap();
+        match st.get(idx) {
+            Some(s) => {
+                (s.project == ASSISTANT_MARK && !feat_assistant)
+                    || (!s.project.is_empty()
+                        && s.project != ASSISTANT_MARK
+                        && !feat_projects)
+            }
+            None => false,
+        }
+    };
+    if !blocked {
+        return;
+    }
+    let target = {
+        let mut st = sessions.lock().unwrap();
+        let mut found = None;
+        for (i, s) in st.iter().enumerate() {
+            if s.project.is_empty() {
+                found = Some(i);
+                break;
+            }
+        }
+        found.unwrap_or_else(|| {
+            st.push(ChatSession {
+                title: String::new(),
+                messages: Vec::new(),
+                project: String::new(),
+            });
+            st.len() - 1
+        })
+    };
+    active.set(target);
+    let cur = sessions.lock().unwrap()[target].clone();
+    load_chat_into_ui(ui, &cur);
 }
 
 fn first_letter(name: &str) -> String {
@@ -1343,6 +1685,7 @@ fn group_run_round(
     cfgs: &std::collections::HashMap<String, ModelCfg>,
     stop: &std::sync::atomic::AtomicBool,
     ui_weak: &slint::Weak<AppWindow>,
+    settings: &Arc<Mutex<AppSettings>>,
     mention_disp: &str,
     is_required: &dyn Fn(usize) -> bool,
 ) -> usize {
@@ -1405,7 +1748,17 @@ fn group_run_round(
             (hist, sys)
         };
         group_set_status(ui_weak, &member.id, 2);
-        let result = request_chat(cfg, &with_system_prompt(&history_snapshot, Some(&sys_prompt)));
+        let ui_weak_keys = ui_weak.clone();
+        let settings_keys = settings.clone();
+        let model_name = member.model.clone();
+        let mut on_switch = |idx: usize, key: String| {
+            persist_active_key(&ui_weak_keys, &settings_keys, &model_name, idx, &key);
+        };
+        let result = request_chat_keys(
+            cfg,
+            &with_system_prompt(&history_snapshot, Some(&sys_prompt)),
+            &mut on_switch,
+        );
         match result {
             Ok(answer) => {
                 let answer_clean = answer.trim().to_string();
@@ -1490,6 +1843,7 @@ fn group_run_offer_votes(
     cfgs: &std::collections::HashMap<String, ModelCfg>,
     stop: &std::sync::atomic::AtomicBool,
     ui_weak: &slint::Weak<AppWindow>,
+    settings: &Arc<Mutex<AppSettings>>,
 ) {
     let mut likes = 0i32;
     let mut dislikes = 0i32;
@@ -1512,7 +1866,17 @@ fn group_run_offer_votes(
             (hist, sys)
         };
         group_set_status(ui_weak, &member.id, 2);
-        if let Ok(answer) = request_chat(cfg, &with_system_prompt(&hist, Some(&sys))) {
+        let ui_weak_keys = ui_weak.clone();
+        let settings_keys = settings.clone();
+        let model_name = member.model.clone();
+        let mut on_switch = |idx: usize, key: String| {
+            persist_active_key(&ui_weak_keys, &settings_keys, &model_name, idx, &key);
+        };
+        if let Ok(answer) = request_chat_keys(
+            cfg,
+            &with_system_prompt(&hist, Some(&sys)),
+            &mut on_switch,
+        ) {
             match parse_vote(&answer) {
                 Some(true) => likes += 1,
                 Some(false) => dislikes += 1,
@@ -1564,6 +1928,7 @@ fn group_manager_run(
     cfgs: std::collections::HashMap<String, ModelCfg>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     ui_weak: slint::Weak<AppWindow>,
+    settings: Arc<Mutex<AppSettings>>,
 ) {
     let members = {
         let gs = groups.lock().unwrap();
@@ -1596,7 +1961,7 @@ fn group_manager_run(
         };
 
         if last_user.offer {
-            group_run_offer_votes(&groups, gi, &members, &cfgs, &stop, &ui_weak);
+            group_run_offer_votes(&groups, gi, &members, &cfgs, &stop, &ui_weak, &settings);
         } else if !last_user.private_to.is_empty() {
             if let Some(mi) = members
                 .iter()
@@ -1610,6 +1975,7 @@ fn group_manager_run(
                     &cfgs,
                     &stop,
                     &ui_weak,
+                    &settings,
                     &last_user.mentions,
                     &|_| true,
                 );
@@ -1639,6 +2005,7 @@ fn group_manager_run(
                 &cfgs,
                 &stop,
                 &ui_weak,
+                &settings,
                 &last_user.mentions,
                 &is_required,
             );
@@ -1685,6 +2052,7 @@ fn group_manager_run(
                     &cfgs,
                     &stop,
                     &ui_weak,
+                    &settings,
                     &disp,
                     &|_| false,
                 );
@@ -1773,18 +2141,27 @@ struct PromptEntry {
 #[derive(Clone)]
 struct StoredModel {
     name: String,
+    id: String,
     url: String,
     key: String,
+    keys: Vec<String>,
+    key_index: usize,
     power: String,
     manual: bool,
 }
 
 #[derive(Clone)]
 struct AppSettings {
-    theme_dark: bool,
+    theme_id: i32,
     lang_en: bool,
     auto_scroll: bool,
     open_last_chat: bool,
+    feat_projects: bool,
+    feat_groups: bool,
+    feat_assistant: bool,
+    gen_temperature: f32,
+    gen_streaming: bool,
+    gen_hashing: bool,
     assistant_model: String,
     sys_default: PromptEntry,
     model_prompts: std::collections::BTreeMap<String, PromptEntry>,
@@ -1794,10 +2171,16 @@ struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme_dark: true,
+            theme_id: 0,
             lang_en: false,
             auto_scroll: true,
             open_last_chat: true,
+            feat_projects: true,
+            feat_groups: true,
+            feat_assistant: true,
+            gen_temperature: 0.7,
+            gen_streaming: false,
+            gen_hashing: false,
             assistant_model: String::new(),
             sys_default: PromptEntry {
                 enabled: false,
@@ -1816,16 +2199,78 @@ fn settings_file() -> Option<PathBuf> {
     Some(dir.join("settings.json"))
 }
 
+fn cache_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".local/share/vireon");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("response_cache.json"))
+}
+
+fn cache_key(cfg: &ModelCfg, messages: &[(String, String)], temperature: f32) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    feed(cfg.name.as_bytes());
+    feed(&temperature.to_bits().to_le_bytes());
+    for (role, content) in messages {
+        feed(role.as_bytes());
+        feed(b"\x1f");
+        feed(content.as_bytes());
+        feed(b"\x1e");
+    }
+    format!("{h:016x}")
+}
+
+fn cache_lookup(key: &str) -> Option<String> {
+    let path = cache_file()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let doc = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    doc.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+fn cache_store(key: &str, answer: &str) {
+    let Some(path) = cache_file() else {
+        return;
+    };
+    let mut doc = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&t).ok())
+        .unwrap_or_default();
+    while doc.len() >= 100 {
+        let Some(first) = doc.keys().next().cloned() else {
+            break;
+        };
+        doc.remove(&first);
+    }
+    doc.insert(
+        key.to_string(),
+        serde_json::Value::String(answer.to_string()),
+    );
+    let _ = std::fs::write(&path, serde_json::Value::Object(doc).to_string());
+}
+
 fn save_settings(s: &AppSettings) {
     let Some(path) = settings_file() else {
         return;
     };
     let prompts = |m: &PromptEntry| serde_json::json!({ "enabled": m.enabled, "text": m.text });
     let doc = serde_json::json!({
-        "theme_dark": s.theme_dark,
+        "theme_id": s.theme_id,
         "lang_en": s.lang_en,
         "auto_scroll": s.auto_scroll,
         "open_last_chat": s.open_last_chat,
+        "feat_projects": s.feat_projects,
+        "feat_groups": s.feat_groups,
+        "feat_assistant": s.feat_assistant,
+        "gen_temperature": s.gen_temperature,
+        "gen_streaming": s.gen_streaming,
+        "gen_hashing": s.gen_hashing,
         "assistant_model": s.assistant_model,
         "sys_default": prompts(&s.sys_default),
         "model_prompts": s
@@ -1838,8 +2283,11 @@ fn save_settings(s: &AppSettings) {
             .iter()
             .map(|m| serde_json::json!({
                 "name": m.name,
+                "id": m.id,
                 "url": m.url,
                 "key": m.key,
+                "keys": m.keys,
+                "key_index": m.key_index,
                 "power": m.power,
                 "manual": m.manual,
             }))
@@ -1892,18 +2340,44 @@ fn load_settings() -> AppSettings {
             if name.is_empty() {
                 continue;
             }
+            let key = m
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut keys: Vec<String> = m
+                .get("keys")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|k| k.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if keys.is_empty() && !key.is_empty() {
+                keys.push(key.clone());
+            }
+            let id = m
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| name.clone());
             models.push(StoredModel {
                 name,
+                id,
                 url: m
                     .get("url")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
-                key: m
-                    .get("key")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                key,
+                keys,
+                key_index: m
+                    .get("key_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    .max(0) as usize,
                 power: m
                     .get("power")
                     .and_then(|v| v.as_str())
@@ -1914,13 +2388,56 @@ fn load_settings() -> AppSettings {
         }
     }
     AppSettings {
-        theme_dark: doc.get("theme_dark").and_then(|t| t.as_bool()).unwrap_or(true),
+        theme_id: doc
+            .get("theme_id")
+            .and_then(|t| t.as_i64())
+            .map(|v| if v == 7 {
+                3
+            } else if v == 6 {
+                1
+            } else if v == 1 {
+                2
+            } else {
+                0
+            })
+            .unwrap_or_else(|| {
+                if doc.get("theme_dark").and_then(|t| t.as_bool()).unwrap_or(true) {
+                    0
+                } else {
+                    1
+                }
+            }),
         lang_en: doc.get("lang_en").and_then(|t| t.as_bool()).unwrap_or(false),
         auto_scroll: doc.get("auto_scroll").and_then(|t| t.as_bool()).unwrap_or(true),
         open_last_chat: doc
             .get("open_last_chat")
             .and_then(|t| t.as_bool())
             .unwrap_or(true),
+        feat_projects: doc
+            .get("feat_projects")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(true),
+        feat_groups: doc
+            .get("feat_groups")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(true),
+        feat_assistant: doc
+            .get("feat_assistant")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(true),
+        gen_temperature: doc
+            .get("gen_temperature")
+            .and_then(|t| t.as_f64())
+            .map(|v| (v as f32).clamp(0.0, 2.0))
+            .unwrap_or(0.7),
+        gen_streaming: doc
+            .get("gen_streaming")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(false),
+        gen_hashing: doc
+            .get("gen_hashing")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(false),
         assistant_model: doc
             .get("assistant_model")
             .and_then(|t| t.as_str())
@@ -1937,8 +2454,11 @@ fn sync_models_settings(vec_model: &VecModel<ModelInfo>, s: &mut AppSettings) {
         .iter()
         .map(|m| StoredModel {
             name: m.name.to_string(),
+            id: m.id.to_string(),
             url: m.url.to_string(),
             key: m.key.to_string(),
+            keys: m.keys.iter().map(|k| k.to_string()).collect(),
+            key_index: m.key_index.max(0) as usize,
             power: m.power.to_string(),
             manual: m.manual,
         })
@@ -1970,116 +2490,242 @@ fn with_system_prompt(history: &[(String, String)], sys: Option<&str>) -> Vec<(S
     out
 }
 
-fn apply_theme(ui: &AppWindow, dark: bool) {
-    use slint::Color;
-    let th = ui.global::<Theme>();
-    let c = |r: u8, g: u8, b: u8| Color::from_rgb_u8(r, g, b);
-    if dark {
-        th.set_bg(c(0x15, 0x0d, 0x07));
-        th.set_surface(c(0x1d, 0x12, 0x0a));
-        th.set_card(c(0x23, 0x17, 0x10));
-        th.set_card_hover(c(0x2d, 0x1d, 0x12));
-        th.set_stroke(c(0x46, 0x30, 0x1d));
-        th.set_stroke_soft(c(0x33, 0x22, 0x0f));
-        th.set_copper(c(0xc8, 0x7e, 0x4f));
-        th.set_copper_deep(c(0x8f, 0x4f, 0x28));
-        th.set_copper_light(c(0xe8, 0xa7, 0x6b));
-        th.set_text(c(0xf2, 0xdd, 0xc4));
-        th.set_text_dim(c(0xb3, 0x9a, 0x7e));
-        th.set_text_faint(c(0x7d, 0x68, 0x52));
-        th.set_error(c(0xe0, 0x76, 0x5a));
-        th.set_bg_grad_1(c(0x1c, 0x11, 0x09));
-        th.set_bg_grad_2(c(0x15, 0x0d, 0x07));
-        th.set_bg_grad_3(c(0x0f, 0x09, 0x04));
-        th.set_side_grad_1(c(0x1e, 0x13, 0x0b));
-        th.set_side_grad_2(c(0x17, 0x0e, 0x07));
-        th.set_menu_bg(c(0x14, 0x0c, 0x06));
-        th.set_menu_border(c(0x2c, 0x1d, 0x10));
-        th.set_hover_bg(c(0x2c, 0x1d, 0x10));
-        th.set_chip_bg(c(0x25, 0x18, 0x10));
-        th.set_chip_hover(c(0x31, 0x20, 0x0f));
-        th.set_code_bg(c(0x12, 0x0b, 0x06));
-        th.set_row_bg(c(0x1a, 0x10, 0x09));
-        th.set_row_hover(c(0x24, 0x17, 0x10));
-        th.set_row_active(c(0x2c, 0x1c, 0x0e));
-        th.set_input_grad_1(c(0x24, 0x18, 0x12));
-        th.set_input_grad_2(c(0x1d, 0x12, 0x0b));
-        th.set_badge_bg(Color::from_argb_u8(0x88, 0x35, 0x22, 0x13));
-        th.set_del_hover_bg(c(0x3a, 0x1d, 0x14));
-        th.set_btn_grad_1(c(0xe0, 0x8a, 0x4c));
-        th.set_btn_grad_2(c(0xb8, 0x5c, 0x2a));
-        th.set_btn_grad_hover_1(c(0xf0, 0x9a, 0x5c));
-        th.set_btn_grad_hover_2(c(0xc9, 0x6a, 0x32));
-        th.set_user_grad_1(c(0xa3, 0x5c, 0x2e));
-        th.set_user_grad_2(c(0x8f, 0x4f, 0x28));
-        th.set_user_border(c(0xb0, 0x6a, 0x3c));
-        th.set_user_text(c(0xff, 0xe9, 0xd2));
-        th.set_logo_grad_1(c(0xf5, 0xc0, 0x8b));
-        th.set_logo_grad_2(c(0xd9, 0x7a, 0x3e));
-        th.set_welcome_grad_1(c(0xf5, 0xc0, 0x8b));
-        th.set_welcome_grad_2(c(0xe0, 0x8a, 0x4c));
-        th.set_welcome_grad_3(c(0xc9, 0x6a, 0x32));
-        th.set_copper_btn_text(c(0xff, 0xf3, 0xe2));
-        th.set_mode_grad_1(c(0x3a, 0x24, 0x14));
-        th.set_mode_grad_2(c(0x2a, 0x1a, 0x0e));
-        th.set_mode_border(c(0x55, 0x3a, 0x22));
-        th.set_code_keyword(c(0xe8, 0xa7, 0x6b));
-        th.set_code_string(c(0xa9, 0xc1, 0x78));
-        th.set_code_number(c(0xd4, 0xb0, 0x6a));
-    } else {
-        th.set_bg(c(0xf2, 0xea, 0xdf));
-        th.set_surface(c(0xf4, 0xed, 0xe2));
-        th.set_card(c(0xfa, 0xf5, 0xec));
-        th.set_card_hover(c(0xf1, 0xe9, 0xdb));
-        th.set_stroke(c(0xc6, 0xb0, 0x96));
-        th.set_stroke_soft(c(0xdc, 0xcb, 0xb2));
-        th.set_copper(c(0xb9, 0x6a, 0x38));
-        th.set_copper_deep(c(0xa0, 0x5a, 0x2e));
-        th.set_copper_light(c(0xa8, 0x5c, 0x2e));
-        th.set_text(c(0x36, 0x2a, 0x1d));
-        th.set_text_dim(c(0x71, 0x5d, 0x47));
-        th.set_text_faint(c(0x9c, 0x88, 0x71));
-        th.set_error(c(0xc2, 0x54, 0x3c));
-        th.set_bg_grad_1(c(0xf6, 0xf0, 0xe7));
-        th.set_bg_grad_2(c(0xf2, 0xea, 0xdf));
-        th.set_bg_grad_3(c(0xec, 0xe2, 0xd3));
-        th.set_side_grad_1(c(0xfa, 0xf5, 0xec));
-        th.set_side_grad_2(c(0xf2, 0xeb, 0xe0));
-        th.set_menu_bg(c(0xe9, 0xdf, 0xcf));
-        th.set_menu_border(c(0xd8, 0xc8, 0xae));
-        th.set_hover_bg(c(0xe6, 0xd9, 0xc3));
-        th.set_chip_bg(c(0xee, 0xe3, 0xd2));
-        th.set_chip_hover(c(0xe0, 0xd2, 0xbd));
-        th.set_code_bg(c(0xfa, 0xf6, 0xee));
-        th.set_row_bg(c(0xf1, 0xe9, 0xda));
-        th.set_row_hover(c(0xea, 0xe0, 0xcc));
-        th.set_row_active(c(0xf2, 0xe2, 0xc8));
-        th.set_input_grad_1(c(0xf2, 0xeb, 0xdf));
-        th.set_input_grad_2(c(0xec, 0xe4, 0xd5));
-        th.set_badge_bg(Color::from_argb_u8(0xaa, 0xe3, 0xd3, 0xb8));
-        th.set_del_hover_bg(c(0xec, 0xd0, 0xc0));
-        th.set_btn_grad_1(c(0xe0, 0x8a, 0x4c));
-        th.set_btn_grad_2(c(0xb8, 0x5c, 0x2a));
-        th.set_btn_grad_hover_1(c(0xf0, 0x9a, 0x5c));
-        th.set_btn_grad_hover_2(c(0xc9, 0x6a, 0x32));
-        th.set_user_grad_1(c(0xa3, 0x5c, 0x2e));
-        th.set_user_grad_2(c(0x8f, 0x4f, 0x28));
-        th.set_user_border(c(0xb0, 0x6a, 0x3c));
-        th.set_user_text(c(0xff, 0xe9, 0xd2));
-        th.set_logo_grad_1(c(0xb9, 0x6a, 0x38));
-        th.set_logo_grad_2(c(0x8f, 0x4f, 0x28));
-        th.set_welcome_grad_1(c(0xb9, 0x6a, 0x38));
-        th.set_welcome_grad_2(c(0xa8, 0x5c, 0x2e));
-        th.set_welcome_grad_3(c(0x8f, 0x4f, 0x28));
-        th.set_copper_btn_text(c(0xff, 0xf3, 0xe2));
-        th.set_mode_grad_1(c(0xf0, 0xe4, 0xd2));
-        th.set_mode_grad_2(c(0xe4, 0xd6, 0xc0));
-        th.set_mode_border(c(0xd0, 0xbd, 0x9f));
-        th.set_code_keyword(c(0xb9, 0x6a, 0x38));
-        th.set_code_string(c(0x7d, 0x8f, 0x4a));
-        th.set_code_number(c(0xa3, 0x74, 0x2e));
+
+struct Palette {
+    bg: slint::Color,
+    surface: slint::Color,
+    card: slint::Color,
+    card_hover: slint::Color,
+    stroke: slint::Color,
+    stroke_soft: slint::Color,
+    copper: slint::Color,
+    copper_deep: slint::Color,
+    copper_light: slint::Color,
+    text: slint::Color,
+    text_dim: slint::Color,
+    text_faint: slint::Color,
+    error: slint::Color,
+    bg_grad_1: slint::Color,
+    bg_grad_2: slint::Color,
+    bg_grad_3: slint::Color,
+    side_grad_1: slint::Color,
+    side_grad_2: slint::Color,
+    menu_bg: slint::Color,
+    menu_border: slint::Color,
+    hover_bg: slint::Color,
+    chip_bg: slint::Color,
+    chip_hover: slint::Color,
+    code_bg: slint::Color,
+    row_bg: slint::Color,
+    row_hover: slint::Color,
+    row_active: slint::Color,
+    input_grad_1: slint::Color,
+    input_grad_2: slint::Color,
+    badge_bg: slint::Color,
+    del_hover_bg: slint::Color,
+    btn_grad_1: slint::Color,
+    btn_grad_2: slint::Color,
+    btn_grad_hover_1: slint::Color,
+    btn_grad_hover_2: slint::Color,
+    user_grad_1: slint::Color,
+    user_grad_2: slint::Color,
+    user_border: slint::Color,
+    user_text: slint::Color,
+    logo_grad_1: slint::Color,
+    logo_grad_2: slint::Color,
+    welcome_grad_1: slint::Color,
+    welcome_grad_2: slint::Color,
+    welcome_grad_3: slint::Color,
+    copper_btn_text: slint::Color,
+    mode_grad_1: slint::Color,
+    mode_grad_2: slint::Color,
+    mode_border: slint::Color,
+    code_keyword: slint::Color,
+    code_string: slint::Color,
+    code_number: slint::Color,
+    glow: slint::Color,
+    glow_soft: slint::Color,
+    glow_ring: slint::Color,
+    glow_ring_0: slint::Color,
+}
+
+macro_rules! palette {
+    ($($field:ident : ($($ch:expr),*)),+ $(,)?) => {
+        Palette {
+            $($field: slint::Color::from_argb_u8($($ch),*)),+
+        }
+    };
+}
+
+fn apply_palette(th: &Theme, p: &Palette) {
+    th.set_bg(p.bg);
+    th.set_surface(p.surface);
+    th.set_card(p.card);
+    th.set_card_hover(p.card_hover);
+    th.set_stroke(p.stroke);
+    th.set_stroke_soft(p.stroke_soft);
+    th.set_copper(p.copper);
+    th.set_copper_deep(p.copper_deep);
+    th.set_copper_light(p.copper_light);
+    th.set_text(p.text);
+    th.set_text_dim(p.text_dim);
+    th.set_text_faint(p.text_faint);
+    th.set_error(p.error);
+    th.set_bg_grad_1(p.bg_grad_1);
+    th.set_bg_grad_2(p.bg_grad_2);
+    th.set_bg_grad_3(p.bg_grad_3);
+    th.set_side_grad_1(p.side_grad_1);
+    th.set_side_grad_2(p.side_grad_2);
+    th.set_menu_bg(p.menu_bg);
+    th.set_menu_border(p.menu_border);
+    th.set_hover_bg(p.hover_bg);
+    th.set_chip_bg(p.chip_bg);
+    th.set_chip_hover(p.chip_hover);
+    th.set_code_bg(p.code_bg);
+    th.set_row_bg(p.row_bg);
+    th.set_row_hover(p.row_hover);
+    th.set_row_active(p.row_active);
+    th.set_input_grad_1(p.input_grad_1);
+    th.set_input_grad_2(p.input_grad_2);
+    th.set_badge_bg(p.badge_bg);
+    th.set_del_hover_bg(p.del_hover_bg);
+    th.set_btn_grad_1(p.btn_grad_1);
+    th.set_btn_grad_2(p.btn_grad_2);
+    th.set_btn_grad_hover_1(p.btn_grad_hover_1);
+    th.set_btn_grad_hover_2(p.btn_grad_hover_2);
+    th.set_user_grad_1(p.user_grad_1);
+    th.set_user_grad_2(p.user_grad_2);
+    th.set_user_border(p.user_border);
+    th.set_user_text(p.user_text);
+    th.set_logo_grad_1(p.logo_grad_1);
+    th.set_logo_grad_2(p.logo_grad_2);
+    th.set_welcome_grad_1(p.welcome_grad_1);
+    th.set_welcome_grad_2(p.welcome_grad_2);
+    th.set_welcome_grad_3(p.welcome_grad_3);
+    th.set_copper_btn_text(p.copper_btn_text);
+    th.set_mode_grad_1(p.mode_grad_1);
+    th.set_mode_grad_2(p.mode_grad_2);
+    th.set_mode_border(p.mode_border);
+    th.set_code_keyword(p.code_keyword);
+    th.set_code_string(p.code_string);
+    th.set_code_number(p.code_number);
+    th.set_glow(p.glow);
+    th.set_glow_soft(p.glow_soft);
+    th.set_glow_ring(p.glow_ring);
+    th.set_glow_ring_0(p.glow_ring_0);
+}
+
+fn theme_pearl() -> Palette {
+    palette! {
+        bg: (0xFF,0x0d,0x12,0x1a), surface: (0xFF,0x11,0x17,0x21), card: (0xFF,0x16,0x1e,0x2b),
+        card_hover: (0xFF,0x1c,0x26,0x35), stroke: (0xFF,0x2e,0x3d,0x52), stroke_soft: (0xFF,0x22,0x2e,0x40),
+        copper: (0xFF,0x5f,0x9f,0xd9), copper_deep: (0xFF,0x2f,0x6e,0xa0), copper_light: (0xFF,0x9f,0xc8,0xe8),
+        text: (0xFF,0xe4,0xec,0xf4), text_dim: (0xFF,0x93,0xa5,0xb8), text_faint: (0xFF,0x62,0x74,0x88),
+        error: (0xFF,0xe0,0x76,0x6a), bg_grad_1: (0xFF,0x12,0x19,0x24), bg_grad_2: (0xFF,0x0d,0x12,0x1a),
+        bg_grad_3: (0xFF,0x08,0x0c,0x12), side_grad_1: (0xFF,0x13,0x1a,0x26), side_grad_2: (0xFF,0x0f,0x15,0x1f),
+        menu_bg: (0xFF,0x0c,0x11,0x19), menu_border: (0xFF,0x24,0x30,0x42), hover_bg: (0xFF,0x24,0x30,0x42),
+        chip_bg: (0xFF,0x18,0x22,0x30), chip_hover: (0xFF,0x22,0x2f,0x42), code_bg: (0xFF,0x0a,0x0f,0x17),
+        row_bg: (0xFF,0x11,0x18,0x24), row_hover: (0xFF,0x18,0x22,0x30), row_active: (0xFF,0x20,0x2c,0x3e),
+        input_grad_1: (0xFF,0x17,0x20,0x2d), input_grad_2: (0xFF,0x12,0x19,0x24), badge_bg: (0x88,0x22,0x2f,0x42),
+        del_hover_bg: (0xFF,0x3a,0x20,0x26), btn_grad_1: (0xFF,0x4f,0x9f,0xd9), btn_grad_2: (0xFF,0x2a,0x6c,0xa8),
+        btn_grad_hover_1: (0xFF,0x5f,0xae,0xe8), btn_grad_hover_2: (0xFF,0x3a,0x7c,0xbc),
+        user_grad_1: (0xFF,0x2e,0x5f,0x9a), user_grad_2: (0xFF,0x27,0x50,0x84), user_border: (0xFF,0x3a,0x72,0xb4),
+        user_text: (0xFF,0xe6,0xf4,0xff), logo_grad_1: (0xFF,0x9f,0xc8,0xe8), logo_grad_2: (0xFF,0x4f,0x8f,0xc8),
+        welcome_grad_1: (0xFF,0x9f,0xc8,0xe8), welcome_grad_2: (0xFF,0x5f,0x9f,0xd9), welcome_grad_3: (0xFF,0x3a,0x7c,0xbc),
+        copper_btn_text: (0xFF,0xf2,0xfa,0xff), mode_grad_1: (0xFF,0x20,0x2a,0x3c), mode_grad_2: (0xFF,0x18,0x21,0x2e),
+        mode_border: (0xFF,0x2e,0x3d,0x52), code_keyword: (0xFF,0x9f,0xc8,0xe8), code_string: (0xFF,0xa9,0xc1,0x78),
+        code_number: (0xFF,0xe8,0xc0,0x7a),
+        glow: (0x52,0x5f,0x9f,0xd9), glow_soft: (0x1a,0x5f,0x9f,0xd9),
+        glow_ring: (0x38,0x5f,0x9f,0xd9), glow_ring_0: (0x00,0x5f,0x9f,0xd9)
     }
 }
+
+fn theme_pearl_light() -> Palette {
+    palette! {
+        bg: (0xFF,0xe8,0xed,0xf2), surface: (0xFF,0xec,0xf1,0xf5), card: (0xFF,0xf7,0xfa,0xfc),
+        card_hover: (0xFF,0xea,0xef,0xf4), stroke: (0xFF,0xb3,0xc2,0xcf), stroke_soft: (0xFF,0xcd,0xd8,0xe0),
+        copper: (0xFF,0x2f,0x7f,0xb8), copper_deep: (0xFF,0x25,0x6a,0x99), copper_light: (0xFF,0x25,0x6a,0x99),
+        text: (0xFF,0x1e,0x2a,0x35), text_dim: (0xFF,0x55,0x67,0x7a), text_faint: (0xFF,0x82,0x92,0xa2),
+        error: (0xFF,0xc2,0x54,0x3c), bg_grad_1: (0xFF,0xee,0xf2,0xf7), bg_grad_2: (0xFF,0xe8,0xed,0xf2),
+        bg_grad_3: (0xFF,0xdf,0xe6,0xed), side_grad_1: (0xFF,0xf7,0xfa,0xfc), side_grad_2: (0xFF,0xee,0xf2,0xf7),
+        menu_bg: (0xFF,0xdd,0xe5,0xec), menu_border: (0xFF,0xc5,0xd1,0xdb), hover_bg: (0xFF,0xd5,0xdf,0xe8),
+        chip_bg: (0xFF,0xe2,0xea,0xf1), chip_hover: (0xFF,0xd3,0xde,0xe8), code_bg: (0xFF,0xf9,0xfb,0xfd),
+        row_bg: (0xFF,0xe9,0xee,0xf4), row_hover: (0xFF,0xe0,0xe8,0xef), row_active: (0xFF,0xdf,0xe9,0xf2),
+        input_grad_1: (0xFF,0xee,0xf2,0xf6), input_grad_2: (0xFF,0xe7,0xed,0xf2), badge_bg: (0xaa,0xaa,0xc3,0xd8),
+        del_hover_bg: (0xFF,0xec,0xc8,0xc0), btn_grad_1: (0xFF,0x3f,0x93,0xcc), btn_grad_2: (0xFF,0x28,0x67,0x9c),
+        btn_grad_hover_1: (0xFF,0x4f,0xa3,0xdc), btn_grad_hover_2: (0xFF,0x2f,0x76,0xac),
+        user_grad_1: (0xFF,0x28,0x67,0x9c), user_grad_2: (0xFF,0x22,0x5a,0x88), user_border: (0xFF,0x2f,0x7f,0xb8),
+        user_text: (0xFF,0xff,0xff,0xff), logo_grad_1: (0xFF,0x2f,0x7f,0xb8), logo_grad_2: (0xFF,0x1f,0x54,0x80),
+        welcome_grad_1: (0xFF,0x2f,0x7f,0xb8), welcome_grad_2: (0xFF,0x28,0x67,0x9c), welcome_grad_3: (0xFF,0x1f,0x54,0x80),
+        copper_btn_text: (0xFF,0xff,0xff,0xff), mode_grad_1: (0xFF,0xe6,0xec,0xf2), mode_grad_2: (0xFF,0xdb,0xe3,0xea),
+        mode_border: (0xFF,0xc0,0xcd,0xd8), code_keyword: (0xFF,0x2f,0x7f,0xb8), code_string: (0xFF,0x5c,0x7a,0x3f),
+        code_number: (0xFF,0x8a,0x63,0x20),
+        glow: (0x52,0x2f,0x7f,0xb8), glow_soft: (0x1a,0x2f,0x7f,0xb8),
+        glow_ring: (0x38,0x2f,0x7f,0xb8), glow_ring_0: (0x00,0x2f,0x7f,0xb8)
+    }
+}
+
+fn theme_sakura() -> Palette {
+    palette! {
+        bg: (0xFF,0x1a,0x0f,0x15), surface: (0xFF,0x20,0x13,0x1a), card: (0xFF,0x28,0x18,0x20),
+        card_hover: (0xFF,0x33,0x1f,0x2a), stroke: (0xFF,0x52,0x32,0x42), stroke_soft: (0xFF,0x3c,0x24,0x31),
+        copper: (0xFF,0xe0,0x8b,0xb0), copper_deep: (0xFF,0xb0,0x4a,0x74), copper_light: (0xFF,0xf0,0xa8,0xc6),
+        text: (0xFF,0xf5,0xe0,0xe8), text_dim: (0xFF,0xc0,0x9a,0xab), text_faint: (0xFF,0x8a,0x66,0x77),
+        error: (0xFF,0xe0,0x7a,0x6a), bg_grad_1: (0xFF,0x21,0x13,0x1b), bg_grad_2: (0xFF,0x1a,0x0f,0x15),
+        bg_grad_3: (0xFF,0x12,0x09,0x0e), side_grad_1: (0xFF,0x23,0x15,0x1d), side_grad_2: (0xFF,0x1c,0x11,0x17),
+        menu_bg: (0xFF,0x17,0x0d,0x12), menu_border: (0xFF,0x3e,0x26,0x31), hover_bg: (0xFF,0x3e,0x26,0x31),
+        chip_bg: (0xFF,0x2b,0x1a,0x22), chip_hover: (0xFF,0x3c,0x24,0x2e), code_bg: (0xFF,0x14,0x0b,0x10),
+        row_bg: (0xFF,0x21,0x14,0x1a), row_hover: (0xFF,0x2c,0x1b,0x23), row_active: (0xFF,0x3a,0x23,0x2e),
+        input_grad_1: (0xFF,0x2a,0x19,0x21), input_grad_2: (0xFF,0x21,0x13,0x1a), badge_bg: (0x88,0x3c,0x24,0x2e),
+        del_hover_bg: (0xFF,0x3a,0x1d,0x24), btn_grad_1: (0xFF,0xe0,0x8b,0xb0), btn_grad_2: (0xFF,0xb4,0x50,0x7c),
+        btn_grad_hover_1: (0xFF,0xf0,0x9b,0xc0), btn_grad_hover_2: (0xFF,0xc4,0x60,0x8c),
+        user_grad_1: (0xFF,0xb4,0x50,0x7c), user_grad_2: (0xFF,0x9c,0x3f,0x64), user_border: (0xFF,0xd4,0x6a,0x94),
+        user_text: (0xFF,0xff,0xf0,0xf6), logo_grad_1: (0xFF,0xf0,0xa8,0xc6), logo_grad_2: (0xFF,0xd4,0x70,0x9a),
+        welcome_grad_1: (0xFF,0xf0,0xa8,0xc6), welcome_grad_2: (0xFF,0xe0,0x8b,0xb0), welcome_grad_3: (0xFF,0xc4,0x60,0x8c),
+        copper_btn_text: (0xFF,0xff,0xf4,0xf8), mode_grad_1: (0xFF,0x3a,0x24,0x2e), mode_grad_2: (0xFF,0x2b,0x1a,0x22),
+        mode_border: (0xFF,0x52,0x32,0x42), code_keyword: (0xFF,0xf0,0xa8,0xc6), code_string: (0xFF,0xa9,0xc1,0x78),
+        code_number: (0xFF,0xe8,0xc0,0x7a),
+        glow: (0x52,0xe0,0x8b,0xb0), glow_soft: (0x1a,0xe0,0x8b,0xb0),
+        glow_ring: (0x38,0xe0,0x8b,0xb0), glow_ring_0: (0x00,0xe0,0x8b,0xb0)
+    }
+}
+
+fn theme_sakura_light() -> Palette {
+    palette! {
+        bg: (0xFF,0xf7,0xed,0xf0), surface: (0xFF,0xf9,0xf0,0xf3), card: (0xFF,0xfd,0xf6,0xf8),
+        card_hover: (0xFF,0xf5,0xe8,0xec), stroke: (0xFF,0xd4,0xb3,0xbf), stroke_soft: (0xFF,0xe6,0xcc,0xd4),
+        copper: (0xFF,0xc2,0x57,0x7f), copper_deep: (0xFF,0xa8,0x44,0x6a), copper_light: (0xFF,0xa8,0x44,0x6a),
+        text: (0xFF,0x3a,0x25,0x30), text_dim: (0xFF,0x8a,0x63,0x73), text_faint: (0xFF,0xab,0x8a,0x98),
+        error: (0xFF,0xc2,0x54,0x3c), bg_grad_1: (0xFF,0xfa,0xf0,0xf3), bg_grad_2: (0xFF,0xf7,0xed,0xf0),
+        bg_grad_3: (0xFF,0xf2,0xe2,0xe8), side_grad_1: (0xFF,0xfd,0xf6,0xf8), side_grad_2: (0xFF,0xf9,0xf0,0xf3),
+        menu_bg: (0xFF,0xf0,0xdd,0xe4), menu_border: (0xFF,0xe0,0xc2,0xcc), hover_bg: (0xFF,0xec,0xd4,0xdd),
+        chip_bg: (0xFF,0xf6,0xe4,0xea), chip_hover: (0xFF,0xee,0xd5,0xde), code_bg: (0xFF,0xfd,0xf8,0xfa),
+        row_bg: (0xFF,0xf6,0xe8,0xed), row_hover: (0xFF,0xf0,0xdd,0xe5), row_active: (0xFF,0xf5,0xdf,0xe7),
+        input_grad_1: (0xFF,0xf7,0xee,0xf1), input_grad_2: (0xFF,0xf2,0xe7,0xeb), badge_bg: (0xaa,0xd8,0xaa,0xbc),
+        del_hover_bg: (0xFF,0xec,0xc0,0xc8), btn_grad_1: (0xFF,0xd4,0x70,0x9a), btn_grad_2: (0xFF,0xb0,0x4a,0x74),
+        btn_grad_hover_1: (0xFF,0xe0,0x80,0xaa), btn_grad_hover_2: (0xFF,0xc0,0x5a,0x84),
+        user_grad_1: (0xFF,0xb0,0x4a,0x74), user_grad_2: (0xFF,0x9c,0x3f,0x64), user_border: (0xFF,0xc2,0x57,0x7f),
+        user_text: (0xFF,0xff,0xf2,0xf6), logo_grad_1: (0xFF,0xc2,0x57,0x7f), logo_grad_2: (0xFF,0x9c,0x3f,0x64),
+        welcome_grad_1: (0xFF,0xc2,0x57,0x7f), welcome_grad_2: (0xFF,0xb0,0x4a,0x74), welcome_grad_3: (0xFF,0x9c,0x3f,0x64),
+        copper_btn_text: (0xFF,0xff,0xf8,0xfa), mode_grad_1: (0xFF,0xf6,0xe4,0xea), mode_grad_2: (0xFF,0xee,0xd6,0xde),
+        mode_border: (0xFF,0xdc,0xc0,0xcb), code_keyword: (0xFF,0xc2,0x57,0x7f), code_string: (0xFF,0x5c,0x7a,0x3f),
+        code_number: (0xFF,0x8a,0x63,0x20),
+        glow: (0x52,0xc2,0x57,0x7f), glow_soft: (0x1a,0xc2,0x57,0x7f),
+        glow_ring: (0x38,0xc2,0x57,0x7f), glow_ring_0: (0x00,0xc2,0x57,0x7f)
+    }
+}
+
+fn apply_theme(ui: &AppWindow, theme_id: i32) {
+    let th = ui.global::<Theme>();
+    let p = match theme_id {
+        1 => theme_pearl_light(),
+        2 => theme_sakura(),
+        3 => theme_sakura_light(),
+        _ => theme_pearl(),
+    };
+    apply_palette(&th, &p);
+}
+
 
 // ---------- Подсветка синтаксиса кода ----------
 
@@ -2273,20 +2919,32 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let s = app_settings.lock().unwrap().clone();
         LANG_EN.store(s.lang_en, std::sync::atomic::Ordering::SeqCst);
-        apply_theme(&ui, s.theme_dark);
+        apply_theme(&ui, s.theme_id);
         ui.global::<L10n>().set_en(s.lang_en);
-        ui.set_theme_dark(s.theme_dark);
+        ui.set_theme_id(s.theme_id);
         ui.set_lang_en(s.lang_en);
         ui.set_opt_auto_scroll(s.auto_scroll);
         ui.set_opt_open_last(s.open_last_chat);
+        ui.set_feat_projects(s.feat_projects);
+        ui.set_feat_groups(s.feat_groups);
+        ui.set_feat_assistant(s.feat_assistant);
+        ui.set_gen_temperature_text(format!("{}", s.gen_temperature).into());
+        ui.set_gen_streaming(s.gen_streaming);
+        ui.set_gen_hashing(s.gen_hashing);
+        set_gen_options(s.gen_temperature, s.gen_hashing);
         ui.set_sys_prompt_default(s.sys_default.text.clone().into());
         ui.set_sys_prompt_default_on(s.sys_default.enabled);
         for m in &s.models {
             models.push(ModelInfo {
                 name: m.name.clone().into(),
+                id: m.id.clone().into(),
                 power: m.power.clone().into(),
                 url: m.url.clone().into(),
                 key: m.key.clone().into(),
+                keys: ModelRc::from(Rc::new(VecModel::from(
+                    m.keys.iter().map(|k| k.clone().into()).collect::<Vec<slint::SharedString>>(),
+                ))),
+                key_index: m.key_index as i32,
                 manual: m.manual,
                 local: is_local_url(&m.url),
                 prompt_set: s
@@ -2319,6 +2977,16 @@ fn main() -> Result<(), slint::PlatformError> {
         refresh_sidebar(&ui, &projects.lock().unwrap(), &sessions.lock().unwrap(), idx, &groups.lock().unwrap(), -1, false);
         save_sessions(&sessions.lock().unwrap(), &projects.lock().unwrap(), idx);
     }
+    enforce_features(&ui, &sessions, &active);
+    refresh_sidebar(
+        &ui,
+        &projects.lock().unwrap(),
+        &sessions.lock().unwrap(),
+        active.get(),
+        &groups.lock().unwrap(),
+        ui.get_active_group_index(),
+        ui.get_group_mode(),
+    );
 
     let ui_weak = ui.as_weak();
     let sessions_new = sessions.clone();
@@ -2659,24 +3327,35 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_weak = ui.as_weak();
     let models_add = models.clone();
     let settings_add = app_settings.clone();
-    ui.on_add_model(move |name, url, key, power| {
+    ui.on_add_model(move |name, id, url, key, power| {
         let ui = ui_weak.upgrade().unwrap();
         let name = name.trim().to_string();
+        let mut mid = id.trim().to_string();
         let url = url.trim().to_string();
         if name.is_empty() || url.is_empty() {
             ui.set_settings_error(trs("Заполните название и адрес", "Fill in the name and address").into());
             return;
         }
+        if mid.is_empty() {
+            mid = name.clone();
+        }
         if models_add.iter().any(|m| m.name.as_str() == name) {
             ui.set_settings_error(trs("Модель с таким названием уже подключена", "A model with this name is already connected").into());
+            return;
+        }
+        if models_add.iter().any(|m| m.id.as_str() == mid) {
+            ui.set_settings_error(trs("Модель с таким ID уже подключена", "A model with this ID is already connected").into());
             return;
         }
         ui.set_settings_error("".into());
         models_add.push(ModelInfo {
             name: name.clone().into(),
+            id: mid.into(),
             power,
             url: url.clone().into(),
             key: key.trim().to_string().into(),
+            keys: ModelRc::from(Rc::new(VecModel::from(vec![key.trim().to_string().into()]))),
+            key_index: 0,
             manual: true,
             local: is_local_url(&url),
             prompt_set: false,
@@ -2749,6 +3428,209 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let ui_weak = ui.as_weak();
+    let models_edit = models.clone();
+    ui.on_edit_model(move |index| {
+        let ui = ui_weak.upgrade().unwrap();
+        let model_rc = ModelRc::from(models_edit.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 {
+            return;
+        }
+        let Some(row) = vec_model.row_data(index as usize) else {
+            return;
+        };
+        ui.set_model_edit_index(index);
+        ui.set_model_edit_name(row.name.clone());
+        ui.set_model_edit_id(row.id.clone());
+        ui.set_model_edit_url(row.url.clone());
+        ui.set_model_edit_active(row.key_index);
+        let keys: Vec<slint::SharedString> = row.keys.iter().map(|k| k.clone()).collect();
+        ui.set_model_edit_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
+        ui.set_model_edit_error("".into());
+        ui.set_model_edit_open(true);
+    });
+
+    let ui_weak = ui.as_weak();
+    let models_save = models.clone();
+    let settings_save = app_settings.clone();
+    let groups_edit = groups.clone();
+    ui.on_save_model_edit(move |index, name, id, url| {
+        let ui = ui_weak.upgrade().unwrap();
+        let model_rc = ModelRc::from(models_save.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 || index as usize >= vec_model.row_count() {
+            return;
+        }
+        let index = index as usize;
+        let name = name.trim().to_string();
+        let mut mid = id.trim().to_string();
+        let url = url.trim().to_string();
+        if name.is_empty() || url.is_empty() {
+            ui.set_model_edit_error(
+                trs("Заполните название и адрес", "Fill in the name and address").into(),
+            );
+            return;
+        }
+        if mid.is_empty() {
+            mid = name.clone();
+        }
+        let mut row = vec_model.row_data(index).unwrap();
+        let old_name = row.name.to_string();
+        let old_id = row.id.to_string();
+        if name != old_name && vec_model.iter().any(|m| m.name.as_str() == name) {
+            ui.set_model_edit_error(
+                trs("Модель с таким названием уже подключена", "A model with this name is already connected").into(),
+            );
+            return;
+        }
+        if mid != old_id && vec_model.iter().any(|m| m.id.as_str() == mid) {
+            ui.set_model_edit_error(
+                trs("Модель с таким ID уже подключена", "A model with this ID is already connected").into(),
+            );
+            return;
+        }
+        row.name = name.clone().into();
+        row.id = mid.into();
+        row.url = url.clone().into();
+        row.local = is_local_url(&url);
+        vec_model.set_row_data(index, row);
+        if name != old_name {
+            if ui.get_selected_model() == old_name {
+                ui.set_selected_model(name.clone().into());
+            }
+            if ui.get_assistant_model() == old_name {
+                ui.set_assistant_model(name.clone().into());
+            }
+            let mut st = settings_save.lock().unwrap();
+            if let Some(p) = st.model_prompts.remove(old_name.as_str()) {
+                st.model_prompts.insert(name.clone(), p);
+            }
+            drop(st);
+            {
+                let mut gs = groups_edit.lock().unwrap();
+                let mut changed = false;
+                for g in gs.iter_mut() {
+                    for mem in g.members.iter_mut() {
+                        if mem.model == old_name {
+                            mem.model = name.clone();
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    save_groups(&gs);
+                }
+            }
+        }
+        {
+            let mut st = settings_save.lock().unwrap();
+            sync_models_settings(&models_save, &mut st);
+            save_settings(&st);
+        }
+        ui.set_model_edit_error("".into());
+        ui.set_model_edit_open(false);
+    });
+
+    let ui_weak = ui.as_weak();
+    let models_keyadd = models.clone();
+    let settings_keyadd = app_settings.clone();
+    ui.on_add_model_key(move |index| {
+        let ui = ui_weak.upgrade().unwrap();
+        let model_rc = ModelRc::from(models_keyadd.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 || index as usize >= vec_model.row_count() {
+            return;
+        }
+        let index = index as usize;
+        let mut row = vec_model.row_data(index).unwrap();
+        let mut keys: Vec<slint::SharedString> = row.keys.iter().map(|k| k.clone()).collect();
+        keys.push("".into());
+        row.keys = ModelRc::from(Rc::new(VecModel::from(keys.clone())));
+        vec_model.set_row_data(index, row);
+        ui.set_model_edit_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
+        let mut st = settings_keyadd.lock().unwrap();
+        sync_models_settings(&models_keyadd, &mut st);
+        save_settings(&st);
+    });
+
+    let ui_weak = ui.as_weak();
+    let models_keyrm = models.clone();
+    let settings_keyrm = app_settings.clone();
+    ui.on_remove_model_key(move |index, key_idx| {
+        let ui = ui_weak.upgrade().unwrap();
+        let model_rc = ModelRc::from(models_keyrm.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 || key_idx < 0 {
+            return;
+        }
+        let index = index as usize;
+        let key_idx = key_idx as usize;
+        if index >= vec_model.row_count() {
+            return;
+        }
+        let mut row = vec_model.row_data(index).unwrap();
+        let mut keys: Vec<slint::SharedString> = row.keys.iter().map(|k| k.clone()).collect();
+        if key_idx >= keys.len() {
+            return;
+        }
+        keys.remove(key_idx);
+        let active = (row.key_index.max(0) as usize).min(keys.len().saturating_sub(1));
+        row.key_index = active as i32;
+        row.key = keys.get(active).cloned().unwrap_or_default();
+        row.keys = ModelRc::from(Rc::new(VecModel::from(keys.clone())));
+        vec_model.set_row_data(index, row);
+        ui.set_model_edit_keys(ModelRc::from(Rc::new(VecModel::from(keys))));
+        ui.set_model_edit_active(active as i32);
+        let mut st = settings_keyrm.lock().unwrap();
+        sync_models_settings(&models_keyrm, &mut st);
+        save_settings(&st);
+    });
+
+    let models_keychg = models.clone();
+    let settings_keychg = app_settings.clone();
+    ui.on_change_model_key(move |index, key_idx, text| {
+        let model_rc = ModelRc::from(models_keychg.clone());
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+        else {
+            return;
+        };
+        if index < 0 || key_idx < 0 {
+            return;
+        }
+        let index = index as usize;
+        let key_idx = key_idx as usize;
+        if index >= vec_model.row_count() {
+            return;
+        }
+        let mut row = vec_model.row_data(index).unwrap();
+        let mut keys: Vec<slint::SharedString> = row.keys.iter().map(|k| k.clone()).collect();
+        if key_idx >= keys.len() {
+            return;
+        }
+        keys[key_idx] = text.trim().into();
+        if key_idx == row.key_index.max(0) as usize {
+            row.key = keys[key_idx].clone();
+        }
+        row.keys = ModelRc::from(Rc::new(VecModel::from(keys)));
+        vec_model.set_row_data(index, row);
+        let mut st = settings_keychg.lock().unwrap();
+        sync_models_settings(&models_keychg, &mut st);
+        save_settings(&st);
+    });
+
+    let ui_weak = ui.as_weak();
     ui.on_download_file(move |filename, code| {
         let ui = ui_weak.upgrade().unwrap();
         let fname = sanitize_filename(&filename);
@@ -2809,14 +3691,17 @@ fn main() -> Result<(), slint::PlatformError> {
                                 vec_model.iter().filter(|m| m.manual).collect();
                             let mut rows = manual.clone();
                             for id in &list {
-                                if rows.iter().any(|m| m.name.as_str() == id.as_str()) {
+                                if rows.iter().any(|m| m.id.as_str() == id.as_str()) {
                                     continue;
                                 }
                                 rows.push(ModelInfo {
                                     name: id.clone().into(),
+                                    id: id.clone().into(),
                                     power: "Средняя".into(),
                                     url: url_c.clone().into(),
                                     key: key_c.clone().into(),
+                                    keys: ModelRc::from(Rc::new(VecModel::from(vec![key_c.clone().into()]))),
+                                    key_index: 0,
                                     manual: false,
                                     local: is_local_url(&url_c),
                                     prompt_set: settings_models
@@ -2878,11 +3763,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let cfg = models_send
             .iter()
             .find(|m| m.name.as_str() == selected)
-            .map(|m| ModelCfg {
-                name: m.name.to_string(),
-                url: m.url.to_string(),
-                key: m.key.to_string(),
-            });
+            .map(|m| ModelCfg::from_info(&m));
         let Some(cfg) = cfg else {
             ui.set_status(trs("Модель не подключена — добавьте её в настройках", "No model connected — add one in Settings").into());
             return;
@@ -2900,11 +3781,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 models_send
                     .iter()
                     .find(|m| m.name.as_str() == am)
-                    .map(|m| ModelCfg {
-                        name: m.name.to_string(),
-                        url: m.url.to_string(),
-                        key: m.key.to_string(),
-                    })
+                    .map(|m| ModelCfg::from_info(&m))
                     .unwrap_or(cfg)
             }
         } else {
@@ -2968,8 +3845,39 @@ fn main() -> Result<(), slint::PlatformError> {
         let sessions_answer = sessions_send.clone();
         let projects_answer = projects_send.clone();
         let groups_answer = groups_send.clone();
+        let use_streaming = settings_send.lock().unwrap().gen_streaming;
+        let stream_rendered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ui_weak_keys = ui_weak2.clone();
+        let settings_keys = settings_send.clone();
         thread::spawn(move || {
-            let result = request_chat(&cfg, &msgs);
+            let model_name = cfg.name.clone();
+            let mut on_switch = |idx: usize, key: String| {
+                persist_active_key(&ui_weak_keys, &settings_keys, &model_name, idx, &key);
+            };
+            let result = if use_streaming {
+                let acc = Arc::new(std::sync::Mutex::new(String::new()));
+                match request_chat_stream_keys(
+                    &cfg,
+                    &msgs,
+                    &acc,
+                    send_idx,
+                    &ui_weak2,
+                    &stream_rendered,
+                    &mut on_switch,
+                ) {
+                    Ok(answer) => Ok(answer),
+                    Err(e) => {
+                        let partial = acc.lock().unwrap().clone();
+                        if partial.trim().is_empty() {
+                            Err(e)
+                        } else {
+                            Ok(partial)
+                        }
+                    }
+                }
+            } else {
+                request_chat_keys(&cfg, &msgs, &mut on_switch)
+            };
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak2.upgrade() {
                     ui.set_generating(false);
@@ -2984,7 +3892,9 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                             }
                             let active_now = ui.get_active_chat() as usize;
-                            if active_now == send_idx {
+                            let already_streamed =
+                                use_streaming && stream_rendered.load(std::sync::atomic::Ordering::SeqCst);
+                            if active_now == send_idx && !already_streamed {
                                 let model = ui.get_chat_history();
                                 if let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() {
                                     vm.push(ChatMsg {
@@ -3024,12 +3934,12 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let ui_weak = ui.as_weak();
     let settings_theme = app_settings.clone();
-    ui.on_theme_changed(move |dark| {
+    ui.on_theme_changed(move |id| {
         let ui = ui_weak.upgrade().unwrap();
-        apply_theme(&ui, dark);
-        ui.set_theme_dark(dark);
+        apply_theme(&ui, id);
+        ui.set_theme_id(id);
         let mut s = settings_theme.lock().unwrap();
-        s.theme_dark = dark;
+        s.theme_id = id;
         save_settings(&s);
     });
 
@@ -3052,6 +3962,56 @@ fn main() -> Result<(), slint::PlatformError> {
         let mut s = settings_opts.lock().unwrap();
         s.auto_scroll = ui.get_opt_auto_scroll();
         s.open_last_chat = ui.get_opt_open_last();
+        save_settings(&s);
+    });
+
+    let ui_weak = ui.as_weak();
+    let settings_feat = app_settings.clone();
+    let sessions_feat = sessions.clone();
+    let projects_feat = projects.clone();
+    let active_feat = active.clone();
+    let groups_feat = groups.clone();
+    let active_group_feat = active_group.clone();
+    ui.on_features_changed(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        {
+            let mut s = settings_feat.lock().unwrap();
+            s.feat_projects = ui.get_feat_projects();
+            s.feat_groups = ui.get_feat_groups();
+            s.feat_assistant = ui.get_feat_assistant();
+            save_settings(&s);
+        }
+        if !ui.get_feat_groups() && ui.get_group_mode() {
+            active_group_feat.set(-1);
+            ui.set_group_mode(false);
+            ui.set_active_group_index(-1);
+        }
+        enforce_features(&ui, &sessions_feat, &active_feat);
+        refresh_sidebar(
+            &ui,
+            &projects_feat.lock().unwrap(),
+            &sessions_feat.lock().unwrap(),
+            active_feat.get(),
+            &groups_feat.lock().unwrap(),
+            ui.get_active_group_index(),
+            ui.get_group_mode(),
+        );
+    });
+
+    let ui_weak = ui.as_weak();
+    let settings_chatgen = app_settings.clone();
+    ui.on_chatgen_changed(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let text = ui.get_gen_temperature_text().trim().replace(',', ".");
+        let mut s = settings_chatgen.lock().unwrap();
+        if let Ok(v) = text.parse::<f32>() {
+            let v = v.clamp(0.0, 2.0);
+            s.gen_temperature = v;
+            ui.set_gen_temperature_text(format!("{v}").into());
+        }
+        s.gen_streaming = ui.get_gen_streaming();
+        s.gen_hashing = ui.get_gen_hashing();
+        set_gen_options(s.gen_temperature, s.gen_hashing);
         save_settings(&s);
     });
 
@@ -3336,6 +4296,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let groups_gsend = groups.clone();
     let active_group_gsend = active_group.clone();
     let models_gsend = models.clone();
+    let settings_gsend = app_settings.clone();
     let stop_gsend = group_stop.clone();
     ui.on_send_group_message(move |text| {
         let ui = ui_weak.upgrade().unwrap();
@@ -3492,16 +4453,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         let cfgs: std::collections::HashMap<String, ModelCfg> = models_gsend
             .iter()
-            .map(|m| {
-                (
-                    m.name.to_string(),
-                    ModelCfg {
-                        name: m.name.to_string(),
-                        url: m.url.to_string(),
-                        key: m.key.to_string(),
-                    },
-                )
-            })
+            .map(|m| (m.name.to_string(), ModelCfg::from_info(&m)))
             .collect();
         if members.is_empty() {
             return;
@@ -3512,10 +4464,11 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_group_generating(true);
         stop_gsend.store(false, std::sync::atomic::Ordering::Relaxed);
         let groups_mgr = groups_gsend.clone();
+        let settings_mgr = settings_gsend.clone();
         let stop_mgr = stop_gsend.clone();
         let ui_weak_mgr = ui_weak.clone();
         thread::spawn(move || {
-            group_manager_run(groups_mgr, gi, cfgs, stop_mgr, ui_weak_mgr);
+            group_manager_run(groups_mgr, gi, cfgs, stop_mgr, ui_weak_mgr, settings_mgr);
         });
     });
 
@@ -3534,6 +4487,50 @@ fn main() -> Result<(), slint::PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_request_body_includes_temperature() {
+        set_gen_options(0.5, false);
+        let cfg = ModelCfg {
+            name: "m".into(),
+            id: "m-id".into(),
+            url: "http://x".into(),
+            key: String::new(),
+            keys: Vec::new(),
+            key_idx: 0,
+        };
+        let body = chat_request_body(&cfg, &[("user".to_string(), "hi".to_string())], false);
+        assert_eq!(body["temperature"], 0.5);
+        assert_eq!(body["stream"], false);
+        set_gen_options(0.0, false);
+        let body = chat_request_body(&cfg, &[("user".to_string(), "hi".to_string())], false);
+        assert!(body.get("temperature").is_none());
+        set_gen_options(0.7, false);
+    }
+
+    #[test]
+    fn cache_key_is_stable_and_sensitive() {
+        let cfg = ModelCfg {
+            name: "m".into(),
+            id: "m".into(),
+            url: "u".into(),
+            key: String::new(),
+            keys: Vec::new(),
+            key_idx: 0,
+        };
+        let msgs = vec![("user".to_string(), "hello".to_string())];
+        assert_eq!(cache_key(&cfg, &msgs, 0.7), cache_key(&cfg, &msgs, 0.7));
+        assert_ne!(cache_key(&cfg, &msgs, 0.7), cache_key(&cfg, &msgs, 0.8));
+        let other = ModelCfg {
+            name: "m2".into(),
+            id: "m2".into(),
+            url: "u".into(),
+            key: String::new(),
+            keys: Vec::new(),
+            key_idx: 0,
+        };
+        assert_ne!(cache_key(&cfg, &msgs, 0.7), cache_key(&other, &msgs, 0.7));
+    }
 
     #[test]
     fn parse_markdown_keeps_text_around_code() {
@@ -3563,20 +4560,26 @@ mod tests {
         let mut s = AppSettings::default();
         s.models.push(StoredModel {
             name: "gpt-test".into(),
+            id: "gpt-4o-mini".into(),
             url: "https://api.example.com/v1".into(),
-            key: "sk-test".into(),
+            key: "sk-2".into(),
+            keys: vec!["sk-1".into(), "sk-2".into()],
+            key_index: 1,
             power: "Средняя".into(),
             manual: true,
         });
         s.models.push(StoredModel {
             name: "auto-model".into(),
+            id: "auto-model".into(),
             url: "https://api.example.com/v1".into(),
             key: String::new(),
+            keys: Vec::new(),
+            key_index: 0,
             power: "Лёгкая".into(),
             manual: false,
         });
         let doc = serde_json::json!({
-            "theme_dark": s.theme_dark,
+            "theme_id": s.theme_id,
             "lang_en": s.lang_en,
             "auto_scroll": s.auto_scroll,
             "open_last_chat": s.open_last_chat,
@@ -3587,8 +4590,11 @@ mod tests {
                 .iter()
                 .map(|m| serde_json::json!({
                     "name": m.name,
+                    "id": m.id,
                     "url": m.url,
                     "key": m.key,
+                    "keys": m.keys,
+                    "key_index": m.key_index,
                     "power": m.power,
                     "manual": m.manual,
                 }))
@@ -3600,6 +4606,75 @@ mod tests {
         assert_eq!(arr[0].get("name").and_then(|v| v.as_str()), Some("gpt-test"));
         assert_eq!(arr[1].get("power").and_then(|v| v.as_str()), Some("Лёгкая"));
         assert_eq!(arr[1].get("manual").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(
+            arr[0].get("keys").and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(2)
+        );
+        assert_eq!(arr[0].get("key_index").and_then(|v| v.as_u64()), Some(1));
+        assert_eq!(
+            arr[0].get("id").and_then(|v| v.as_str()),
+            Some("gpt-4o-mini")
+        );
+    }
+
+    #[test]
+    fn model_cfg_uses_active_key() {
+        let keys = ModelRc::from(Rc::new(VecModel::from(vec![
+            slint::SharedString::from("k1"),
+            slint::SharedString::from("k2"),
+        ])));
+        let info = ModelInfo {
+            name: "m".into(),
+            id: "m-id".into(),
+            power: "".into(),
+            url: "u".into(),
+            key: "k1".into(),
+            keys,
+            key_index: 1,
+            manual: true,
+            local: false,
+            prompt_set: false,
+        };
+        let cfg = ModelCfg::from_info(&info);
+        assert_eq!(cfg.key, "k2");
+        assert_eq!(cfg.key_idx, 1);
+        assert_eq!(cfg.id, "m-id");
+        assert_eq!(rotate_step(2, 1), 0);
+        assert_eq!(rotate_step(2, 0), 1);
+
+        let keys = ModelRc::from(Rc::new(VecModel::from(vec![slint::SharedString::from("k1")])));
+        let info = ModelInfo {
+            name: "m".into(),
+            id: "".into(),
+            power: "".into(),
+            url: "u".into(),
+            key: "k1".into(),
+            keys,
+            key_index: 7,
+            manual: true,
+            local: false,
+            prompt_set: false,
+        };
+        let cfg = ModelCfg::from_info(&info);
+        assert_eq!(cfg.key, "k1");
+        assert_eq!(cfg.key_idx, 0);
+
+        let info = ModelInfo {
+            name: "m".into(),
+            id: "".into(),
+            power: "".into(),
+            url: "u".into(),
+            key: "legacy".into(),
+            keys: ModelRc::default(),
+            key_index: 0,
+            manual: true,
+            local: false,
+            prompt_set: false,
+        };
+        let cfg = ModelCfg::from_info(&info);
+        assert_eq!(cfg.key, "legacy");
+        assert!(cfg.keys.is_empty());
+        assert_eq!(cfg.id, "m");
     }
 
     #[test]

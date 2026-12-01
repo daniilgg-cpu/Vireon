@@ -1,11 +1,14 @@
 // Vireon — главный экран приложения.
-// Тёмная кофейная палитра, медные акценты, скругления и мягкое свечение.
+// Тёмная палитра по умолчанию (Жемчуг), серебристо-голубые акценты, скругления и мягкое свечение.
 
 export struct ModelInfo {
     name: string,
+    id: string,
     power: string,
     url: string,
     key: string,
+    keys: [string],
+    key-index: int,
     manual: bool,
     local: bool,
     prompt-set: bool,
@@ -75,58 +78,62 @@ export struct GroupCheckModel {
 
 export global Theme {
     in-out property <color> bg: #150d07;
-    in-out property <color> surface: #1d120a;
-    in-out property <color> card: #231710;
-    in-out property <color> card-hover: #2d1d12;
-    in-out property <color> stroke: #46301d;
-    in-out property <color> stroke-soft: #33220f;
-    in-out property <color> copper: #c87e4f;
-    in-out property <color> copper-deep: #8f4f28;
-    in-out property <color> copper-light: #e8a76b;
-    in-out property <color> accent: #ff8a3d;
-    in-out property <color> text: #f2ddc4;
-    in-out property <color> text-dim: #b39a7e;
-    in-out property <color> text-faint: #7d6852;
+    in-out property <color> surface: #111721;
+    in-out property <color> card: #161e2b;
+    in-out property <color> card-hover: #1c2635;
+    in-out property <color> stroke: #2e3d52;
+    in-out property <color> stroke-soft: #222e40;
+    in-out property <color> copper: #5f9fd9;
+    in-out property <color> copper-deep: #2f6ea0;
+    in-out property <color> copper-light: #9fc8e8;
+    in-out property <color> accent: #5f9fd9;
+    in-out property <color> text: #e4ecf4;
+    in-out property <color> text-dim: #93a5b8;
+    in-out property <color> text-faint: #627488;
     in-out property <color> error: #e0765a;
-    // Производные токены (тёмная тема по умолчанию; светлая применяется из Rust)
-    in-out property <color> bg-grad-1: #1c1109;
-    in-out property <color> bg-grad-2: #150d07;
-    in-out property <color> bg-grad-3: #0f0904;
-    in-out property <color> side-grad-1: #1e130b;
-    in-out property <color> side-grad-2: #170e07;
-    in-out property <color> menu-bg: #140c06;
-    in-out property <color> menu-border: #2c1d10;
-    in-out property <color> hover-bg: #2c1d10;
-    in-out property <color> chip-bg: #251810;
-    in-out property <color> chip-hover: #31200f;
-    in-out property <color> code-bg: #120b06;
-    in-out property <color> row-bg: #1a1009;
-    in-out property <color> row-hover: #241710;
-    in-out property <color> row-active: #2c1c0e;
-    in-out property <color> input-grad-1: #241812;
-    in-out property <color> input-grad-2: #1d120b;
-    in-out property <color> badge-bg: #35221388;
-    in-out property <color> del-hover-bg: #3a1d14;
-    in-out property <color> btn-grad-1: #e08a4c;
-    in-out property <color> btn-grad-2: #b85c2a;
-    in-out property <color> btn-grad-hover-1: #f09a5c;
-    in-out property <color> btn-grad-hover-2: #c96a32;
-    in-out property <color> user-grad-1: #a35c2e;
-    in-out property <color> user-grad-2: #8f4f28;
-    in-out property <color> user-border: #b06a3c;
-    in-out property <color> user-text: #ffe9d2;
-    in-out property <color> logo-grad-1: #f5c08b;
-    in-out property <color> logo-grad-2: #d97a3e;
-    in-out property <color> welcome-grad-1: #f5c08b;
-    in-out property <color> welcome-grad-2: #e08a4c;
-    in-out property <color> welcome-grad-3: #c96a32;
-    in-out property <color> copper-btn-text: #fff3e2;
-    in-out property <color> mode-grad-1: #3a2414;
-    in-out property <color> mode-grad-2: #2a1a0e;
-    in-out property <color> mode-border: #553a22;
-    in-out property <color> code-keyword: #e8a76b;
+    // Производные токены (значения тёмного Жемчуга по умолчанию; тема применяется из Rust)
+    in-out property <color> bg-grad-1: #121924;
+    in-out property <color> bg-grad-2: #0d121a;
+    in-out property <color> bg-grad-3: #080c12;
+    in-out property <color> side-grad-1: #131a26;
+    in-out property <color> side-grad-2: #0f151f;
+    in-out property <color> menu-bg: #0c1119;
+    in-out property <color> menu-border: #243042;
+    in-out property <color> hover-bg: #243042;
+    in-out property <color> chip-bg: #182230;
+    in-out property <color> chip-hover: #222f42;
+    in-out property <color> code-bg: #0a0f17;
+    in-out property <color> row-bg: #111824;
+    in-out property <color> row-hover: #182230;
+    in-out property <color> row-active: #202c3e;
+    in-out property <color> input-grad-1: #17202d;
+    in-out property <color> input-grad-2: #121924;
+    in-out property <color> badge-bg: #222f4288;
+    in-out property <color> del-hover-bg: #3a2026;
+    in-out property <color> btn-grad-1: #4f9fd9;
+    in-out property <color> btn-grad-2: #2a6ca8;
+    in-out property <color> btn-grad-hover-1: #5faee8;
+    in-out property <color> btn-grad-hover-2: #3a7cbc;
+    in-out property <color> user-grad-1: #2e5f9a;
+    in-out property <color> user-grad-2: #275084;
+    in-out property <color> user-border: #3a72b4;
+    in-out property <color> user-text: #e6f4ff;
+    in-out property <color> logo-grad-1: #9fc8e8;
+    in-out property <color> logo-grad-2: #4f8fc8;
+    in-out property <color> welcome-grad-1: #9fc8e8;
+    in-out property <color> welcome-grad-2: #5f9fd9;
+    in-out property <color> welcome-grad-3: #3a7cbc;
+    in-out property <color> copper-btn-text: #f2faff;
+    in-out property <color> glow: #5f9fd952;
+    in-out property <color> glow-soft: #5f9fd91a;
+    in-out property <color> glow-ring: #5f9fd938;
+    in-out property <color> glow-ring-0: #5f9fd900;
+    in-out property <color> mode-grad-1: #202a3c;
+    in-out property <color> mode-grad-2: #18212e;
+    in-out property <color> mode-border: #2e3d52;
+    in-out property <color> code-keyword: #9fc8e8;
     in-out property <color> code-string: #a9c178;
-    in-out property <color> code-number: #d4b06a;
+    in-out property <color> code-number: #e8c07a;
 }
 
 export global L10n {
@@ -146,15 +153,33 @@ export global L10n {
         if (s == "Поведение приложения") { return "App behavior"; }
         if (s == "Модели") { return "Models"; }
         if (s == "Подключённые") { return "Connected"; }
+        if (s == "ID модели") { return "Model ID"; }
+        if (s == "ID модели (как на сервере, напр. qwen2.5:7b)") { return "Model ID (as on the server, e.g. qwen2.5:7b)"; }
         if (s == "Системный промпт") { return "System prompt"; }
         if (s == "Тёмная") { return "Dark"; }
         if (s == "Светлая") { return "Light"; }
         if (s == "Русский") { return "Russian"; }
         if (s == "Автопрокрутка к новым сообщениям") { return "Auto-scroll to new messages"; }
         if (s == "Открывать последний чат при запуске") { return "Open last chat on startup"; }
+        if (s == "Функции") { return "Features"; }
+        if (s == "Чат и генерация") { return "Chat & generation"; }
+        if (s == "Групповые чаты") { return "Group chats"; }
+        if (s == "Температура") { return "Temperature"; }
+        if (s == "Потоковая печать") { return "Streaming output"; }
+        if (s == "Хеширование") { return "Response hashing"; }
+        if (s == "Отключённые разделы скрываются из левого меню") { return "Disabled sections are hidden from the left menu"; }
+        if (s == "Включение и отключение разделов приложения") { return "Enable or disable app sections"; }
+        if (s == "Параметры генерации ответов") { return "Response generation parameters"; }
+        if (s == "Степень случайности ответов (0.0 – 2.0)") { return "Randomness of responses (0.0 – 2.0)"; }
+        if (s == "Потоковая печать выводит ответ по мере генерации; хеширование кэширует ответы для одинаковых запросов") { return "Streaming prints the answer as it is generated; hashing caches responses for identical requests"; }
         if (s == "Общий промпт по умолчанию") { return "Default system prompt"; }
         if (s == "Свой промпт для модели") { return "Model-specific prompt"; }
         if (s == "Сохранить") { return "Save"; }
+        if (s == "Настройка модели") { return "Model settings"; }
+        if (s == "Название") { return "Name"; }
+        if (s == "Адрес URL/IP") { return "Address URL/IP"; }
+        if (s == "API-ключи") { return "API keys"; }
+        if (s == "Добавить api-ключ") { return "Add API key"; }
         if (s == "Сохранено ✓") { return "Saved ✓"; }
         if (s == "Копировать") { return "Copy"; }
         if (s == "Скопировано") { return "Copied"; }
@@ -170,7 +195,6 @@ export global L10n {
         if (s == "Найденные модели добавятся в список автоматически") { return "Discovered models are added to the list automatically"; }
         if (s == "Новая модель") { return "New model"; }
         if (s == "Добавить") { return "Add"; }
-        if (s == "Мощность:") { return "Power:"; }
         if (s == "Название (напр. gpt-4o)") { return "Name (e.g. gpt-4o)"; }
         if (s == "Адрес (URL или IP, напр. http://localhost:1234/v1)") { return "Address (URL or IP, e.g. http://localhost:1234/v1)"; }
         if (s == "API-ключ (необязательно)") { return "API key (optional)"; }
@@ -187,8 +211,15 @@ export global L10n {
         if (s == "Enter — отправить  •  Подключите модель в настройках") { return "Enter to send  •  Connect a model in Settings"; }
         if (s == "Вкл") { return "On"; }
         if (s == "Выкл") { return "Off"; }
-        if (s == "Тёмная кофейная тема (по умолчанию)") { return "Dark coffee theme (default)"; }
-        if (s == "Светлая тема в той же кофейной гамме") { return "Light theme in the same coffee palette"; }
+        if (s == "Жемчуг (тёмный)") { return "Pearl (dark)"; }
+        if (s == "Жемчуг (светлый)") { return "Pearl (light)"; }
+        if (s == "Сакура (тёмная)") { return "Sakura (dark)"; }
+        if (s == "Сакура (светлая)") { return "Sakura (light)"; }
+        if (s == "Тёмная жемчужная тема с серебристо-голубым акцентом (по умолчанию)") { return "Dark pearl theme with a silver-blue accent (default)"; }
+        if (s == "Тёмная тема с мягким розовым акцентом") { return "Dark theme with a soft pink accent"; }
+        if (s == "Светлая жемчужная тема с серебристо-голубым акцентом") { return "Light pearl theme with a silver-blue accent"; }
+        if (s == "Светлая тема с мягким розовым акцентом") { return "Light theme with a soft pink accent"; }
+        if (s == "Четыре темы оформления — Жемчуг и Сакура, тёмные и светлые") { return "Four themes — Pearl and Sakura, dark and light"; }
         if (s == "Промпт отправляется модели сообщением system при каждом запросе.") { return "The prompt is sent to the model as a system message with every request."; }
         if (s == "Инструкции проекта добавляются отдельно и не перезаписываются этим промптом.") { return "Project instructions are added separately and are not overwritten by this prompt."; }
         if (s == "Выберите модель, чтобы задать ей отдельный промпт") { return "Pick a model to give it its own prompt"; }
@@ -341,18 +372,17 @@ component XIcon inherits Path {
     commands: "M18 6L6 18 M6 6l12 12";
 }
 
-// ---------- Логотип ----------
-
-component VMark inherits Rectangle {
-    Path {
-        width: 100%;
-        height: 100%;
-        viewbox-width: 64;
-        viewbox-height: 64;
-        fill: @linear-gradient(180deg, Theme.logo-grad-1 0%, Theme.welcome-grad-2 55%, Theme.btn-grad-2 100%);
-        commands: "M14 8 L27 8 L32 26 L37 8 L50 8 L39 52 L25 52 Z";
-    }
+component PencilIcon inherits Path {
+    in property <color> icon-color: Theme.text-dim;
+    fill: transparent;
+    stroke: root.icon-color;
+    stroke-width: 1.8px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: "M17 3l4 4L8 20l-5 1 1-5L17 3z";
 }
+
+// ---------- Логотип ----------
 
 // ---------- Вкладки меню ----------
 
@@ -658,7 +688,7 @@ component CopperButton inherits Rectangle {
         : @linear-gradient(180deg, Theme.btn-grad-1 0%, Theme.btn-grad-2 100%);
     animate background { duration: 120ms; }
     drop-shadow-blur: 10px;
-    drop-shadow-color: rgba(255, 138, 61, 0.30);
+    drop-shadow-color: Theme.glow;
     drop-shadow-offset-y: 2px;
 
     btn-area := TouchArea {
@@ -954,22 +984,6 @@ component ModelChip inherits Rectangle {
 
 // ---------- Выбор мощности ----------
 
-component PowerSelect inherits Rectangle {
-    in-out property <string> value: "Средняя";
-
-    width: 140px;
-    DropdownChip {
-        width: parent.width;
-        label: root.value;
-        options: [
-            "Большая",
-            "Средняя",
-            "Маленькая",
-        ];
-        option-picked(v) => { root.value = v; }
-    }
-}
-
 // ---------- Блок кода с копированием ----------
 
 component CodeBlock inherits Rectangle {
@@ -1239,6 +1253,7 @@ component ChatBubble inherits Rectangle {
 // ---------- Центральный экран (чат) ----------
 
 component WelcomeView inherits Rectangle {
+    in property <int> theme-id: 0;
     in property <int> current-tab;
     in property <string> selected-model;
     in property <[ModelInfo]> connected-models;
@@ -1286,26 +1301,28 @@ component WelcomeView inherits Rectangle {
 
                         // Логотип со свечением
         Rectangle {
-            height: 132px;
+            height: 320px;
 
             Rectangle {
-                x: (parent.width - 240px) / 2;
-                width: 240px;
-                height: 132px;
+                x: (parent.width - 460px) / 2;
+                width: 460px;
+                height: 320px;
 
                 Rectangle {
-                    x: (parent.width - 220px) / 2;
-                    y: (parent.height - 120px) / 2;
-                    width: 220px;
-                    height: 120px;
-                    border-radius: 60px;
-                    background: @radial-gradient(circle, rgba(255, 138, 61, 0.22) 0%, rgba(255, 138, 61, 0.0) 70%);
+                    x: (parent.width - 420px) / 2;
+                    y: (parent.height - 290px) / 2;
+                    width: 420px;
+                    height: 290px;
+                    border-radius: 145px;
+                    background: @radial-gradient(circle, Theme.glow-ring 0%, Theme.glow-ring-0 70%);
                 }
-                VMark {
-                    x: (parent.width - 82px) / 2;
-                    y: (parent.height - 82px) / 2;
-                    width: 82px;
-                    height: 82px;
+                Image {
+                    source: root.theme-id >= 2 ? @image-url("images/sakura-logo.png") : @image-url("images/jemchug-logo.png");
+                    x: (parent.width - 260px) / 2;
+                    y: (parent.height - 260px) / 2;
+                    width: 260px;
+                    height: 260px;
+                    image-fit: contain;
                 }
             }
         }
@@ -1394,7 +1411,7 @@ component WelcomeView inherits Rectangle {
             border-color: input.has-focus ? Theme.copper : Theme.stroke;
             background: @linear-gradient(180deg, Theme.input-grad-1 0%, Theme.input-grad-2 100%);
             drop-shadow-blur: 16px;
-            drop-shadow-color: rgba(200, 126, 79, 0.10);
+            drop-shadow-color: Theme.glow-soft;
             drop-shadow-offset-y: 3px;
 
             HorizontalLayout {
@@ -1446,7 +1463,7 @@ component WelcomeView inherits Rectangle {
                     border-radius: 10px;
                     background: @linear-gradient(160deg, Theme.btn-grad-1 0%, Theme.btn-grad-2 100%);
                     drop-shadow-blur: 12px;
-                    drop-shadow-color: rgba(255, 138, 61, 0.35);
+                    drop-shadow-color: Theme.glow;
                     drop-shadow-offset-y: 2px;
 
                     TouchArea {
@@ -1614,24 +1631,45 @@ component SettingsView inherits Rectangle {
     in property <string> error;
     in property <string> status;
     in property <string> page: "models";
-    in-out property <bool> theme-dark;
+    in-out property <int> theme-id;
     in-out property <bool> lang-en;
     in-out property <bool> opt-auto-scroll;
     in-out property <bool> opt-open-last;
+    in-out property <bool> feat-projects;
+    in-out property <bool> feat-groups;
+    in-out property <bool> feat-assistant;
+    in-out property <string> gen-temperature-text;
+    in-out property <bool> gen-streaming;
+    in-out property <bool> gen-hashing;
+    in-out property <bool> model-edit-open;
+    in-out property <int> model-edit-index;
+    in-out property <string> model-edit-name;
+    in-out property <string> model-edit-id;
+    in-out property <string> model-edit-url;
+    in-out property <[string]> model-edit-keys;
+    in-out property <int> model-edit-active;
+    in-out property <string> model-edit-error;
     in-out property <string> sys-prompt-default;
     in-out property <bool> sys-prompt-default-on;
     in-out property <string> prompt-model-name;
     in-out property <string> prompt-model-text;
     in-out property <bool> prompt-model-on;
     in property <string> assistant-model;
-    callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
+    callback add-model(string /* name */, string /* id */, string /* url */, string /* key */, string /* power */);
     callback assistant-model-changed(string /* name */);
     callback refresh-models(string /* url */, string /* key */);
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
-    callback theme-changed(bool /* dark */);
+    callback edit-model(int /* index */);
+    callback save-model-edit(int /* index */, string /* name */, string /* id */, string /* url */);
+    callback add-model-key(int /* index */);
+    callback remove-model-key(int /* index */, int /* key index */);
+    callback change-model-key(int /* index */, int /* key index */, string /* key */);
+    callback theme-changed(int /* theme id */);
     callback lang-changed(bool /* english */);
     callback opts-changed;
+    callback features-changed;
+    callback chatgen-changed;
     callback save-default-prompt(string /* text */, bool /* enabled */);
     callback select-prompt-model(string /* name */);
     callback save-model-prompt(string /* name */, string /* text */, bool /* enabled */);
@@ -1639,9 +1677,9 @@ component SettingsView inherits Rectangle {
 
     property <bool> models-open: true;
     property <string> new-name;
+    property <string> new-id;
     property <string> new-url;
     property <string> new-key;
-    property <string> new-power: "Средняя";
     property <string> auto-url;
     property <string> auto-key;
     property <bool> def-saved: false;
@@ -1664,8 +1702,10 @@ component SettingsView inherits Rectangle {
             text: root.page == "theme" ? L10n.tr("Тема оформления")
                 : root.page == "lang" ? L10n.tr("Язык интерфейса")
                 : root.page == "behavior" ? L10n.tr("Поведение приложения")
+                : root.page == "features" ? L10n.tr("Функции")
                 : root.page == "prompt" ? L10n.tr("Системный промпт")
                 : root.page == "assistant" ? L10n.tr("Ассистент")
+                : root.page == "chatgen" ? L10n.tr("Чат и генерация")
                 : L10n.tr("Модели");
             font-size: 22px;
             font-weight: 800;
@@ -1675,11 +1715,13 @@ component SettingsView inherits Rectangle {
         Rectangle { height: 4px; }
 
         Text {
-            text: root.page == "theme" ? L10n.tr("Тёмная и светлая темы в кофейной гамме")
+            text: root.page == "theme" ? L10n.tr("Четыре темы оформления — Жемчуг и Сакура, тёмные и светлые")
                 : root.page == "lang" ? L10n.tr("Русский или English")
                 : root.page == "behavior" ? L10n.tr("Как приложение ведёт себя при работе")
+                : root.page == "features" ? L10n.tr("Включение и отключение разделов приложения")
                 : root.page == "prompt" ? L10n.tr("Системные инструкции для моделей")
                 : root.page == "assistant" ? L10n.tr("Настройки системного помощника")
+                : root.page == "chatgen" ? L10n.tr("Параметры генерации ответов")
                 : L10n.tr("Подключение AI-моделей (OpenAI-совместимый API)");
             font-size: 12.5px;
             color: Theme.text-dim;
@@ -1709,26 +1751,49 @@ component SettingsView inherits Rectangle {
                 }
 
                 RadioOption {
-                    label: L10n.tr("Тёмная");
-                    active: root.theme-dark;
-                    pick => { root.theme-changed(true); }
+                    label: L10n.tr("Жемчуг (тёмный)");
+                    active: root.theme-id == 0;
+                    pick => { root.theme-changed(0); }
                 }
                 Text {
-                    text: L10n.tr("Тёмная кофейная тема (по умолчанию)");
+                    text: L10n.tr("Тёмная жемчужная тема с серебристо-голубым акцентом (по умолчанию)");
                     font-size: 10.5px;
                     color: Theme.text-faint;
                 }
 
                 RadioOption {
-                    label: L10n.tr("Светлая");
-                    active: !root.theme-dark;
-                    pick => { root.theme-changed(false); }
+                    label: L10n.tr("Жемчуг (светлый)");
+                    active: root.theme-id == 1;
+                    pick => { root.theme-changed(1); }
                 }
                 Text {
-                    text: L10n.tr("Светлая тема в той же кофейной гамме");
+                    text: L10n.tr("Светлая жемчужная тема с серебристо-голубым акцентом");
                     font-size: 10.5px;
                     color: Theme.text-faint;
                 }
+
+                RadioOption {
+                    label: L10n.tr("Сакура (тёмная)");
+                    active: root.theme-id == 2;
+                    pick => { root.theme-changed(2); }
+                }
+                Text {
+                    text: L10n.tr("Тёмная тема с мягким розовым акцентом");
+                    font-size: 10.5px;
+                    color: Theme.text-faint;
+                }
+
+                RadioOption {
+                    label: L10n.tr("Сакура (светлая)");
+                    active: root.theme-id == 3;
+                    pick => { root.theme-changed(3); }
+                }
+                Text {
+                    text: L10n.tr("Светлая тема с мягким розовым акцентом");
+                    font-size: 10.5px;
+                    color: Theme.text-faint;
+                }
+
             }
         }
 
@@ -1830,8 +1895,213 @@ component SettingsView inherits Rectangle {
             }
         }
 
+        // ===== Страница «Функции» =====
+        if root.page == "features": Rectangle {
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.stroke-soft;
+            background: Theme.card;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.45);
+            drop-shadow-offset-y: 4px;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                Text {
+                    text: L10n.tr("Функции");
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.copper-light;
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Проекты");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ToggleSwitch {
+                        y: (parent.height - self.height) / 2;
+                        checked <=> root.feat-projects;
+                        toggled => { root.features-changed(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Групповые чаты");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ToggleSwitch {
+                        y: (parent.height - self.height) / 2;
+                        checked <=> root.feat-groups;
+                        toggled => { root.features-changed(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Ассистент");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ToggleSwitch {
+                        y: (parent.height - self.height) / 2;
+                        checked <=> root.feat-assistant;
+                        toggled => { root.features-changed(); }
+                    }
+                }
+
+                Text {
+                    text: L10n.tr("Отключённые разделы скрываются из левого меню");
+                    font-size: 11.5px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // ===== Страница «Чат и генерация» =====
+        if root.page == "chatgen": Rectangle {
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.stroke-soft;
+            background: Theme.card;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.45);
+            drop-shadow-offset-y: 4px;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                Text {
+                    text: L10n.tr("Чат и генерация");
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.copper-light;
+                }
+
+                HorizontalLayout {
+                    height: 34px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Температура");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    Rectangle {
+                        width: 90px;
+                        height: 34px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: temp-input.has-focus ? Theme.copper : Theme.stroke-soft;
+                        background: Theme.row-bg;
+                        animate border-color { duration: 120ms; }
+
+                        temp-input := TextInput {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            font-size: 12.5px;
+                            color: Theme.text;
+                            single-line: true;
+                            text <=> root.gen-temperature-text;
+                            edited => { root.chatgen-changed(); }
+                            accepted => { root.chatgen-changed(); }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Потоковая печать");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ToggleSwitch {
+                        y: (parent.height - self.height) / 2;
+                        checked <=> root.gen-streaming;
+                        toggled => { root.chatgen-changed(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Хеширование");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ToggleSwitch {
+                        y: (parent.height - self.height) / 2;
+                        checked <=> root.gen-hashing;
+                        toggled => { root.chatgen-changed(); }
+                    }
+                }
+
+                Text {
+                    text: L10n.tr("Степень случайности ответов (0.0 – 2.0)");
+                    font-size: 11.5px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: L10n.tr("Потоковая печать выводит ответ по мере генерации; хеширование кэширует ответы для одинаковых запросов");
+                    font-size: 11.5px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
         // ===== Страница «Системный промпт» =====
         if root.page == "prompt": VerticalLayout {
+            alignment: start;
             spacing: 16px;
 
             // Общий промпт по умолчанию
@@ -2218,28 +2488,16 @@ component SettingsView inherits Rectangle {
                                 text <=> root.new-name;
                             }
                             FieldInput {
+                                placeholder: L10n.tr("ID модели (как на сервере, напр. qwen2.5:7b)");
+                                text <=> root.new-id;
+                            }
+                            FieldInput {
                                 placeholder: L10n.tr("Адрес (URL или IP, напр. http://localhost:1234/v1)");
                                 text <=> root.new-url;
                             }
                             FieldInput {
                                 placeholder: L10n.tr("API-ключ (необязательно)");
                                 text <=> root.new-key;
-                            }
-
-                            HorizontalLayout {
-                                spacing: 10px;
-                                alignment: start;
-
-                                Text {
-                                    text: L10n.tr("Мощность:");
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    color: Theme.text-dim;
-                                }
-
-                                PowerSelect {
-                                    value <=> root.new-power;
-                                }
                             }
 
                             Rectangle {
@@ -2250,8 +2508,9 @@ component SettingsView inherits Rectangle {
                                     height: parent.height;
                                     label: L10n.tr("Добавить");
                                     clicked => {
-                                        root.add-model(root.new-name, root.new-url, root.new-key, root.new-power);
+                                        root.add-model(root.new-name, root.new-id, root.new-url, root.new-key, "Средняя");
                                         root.new-name = "";
+                                        root.new-id = "";
                                         root.new-url = "";
                                         root.new-key = "";
                                     }
@@ -2430,6 +2689,27 @@ component SettingsView inherits Rectangle {
                                 width: 26px;
                                 height: 26px;
                                 border-radius: 7px;
+                                background: pen-touch.has-hover ? Theme.hover-bg : transparent;
+                                animate background { duration: 120ms; }
+
+                                pen-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.edit-model(i); }
+                                }
+
+                                PencilIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 13px;
+                                    height: 13px;
+                                    icon-color: pen-touch.has-hover ? Theme.copper-light : Theme.text-faint;
+                                }
+                            }
+
+                            Rectangle {
+                                width: 26px;
+                                height: 26px;
+                                border-radius: 7px;
                                 background: del-touch.has-hover ? Theme.del-hover-bg : transparent;
                                 animate background { duration: 120ms; }
 
@@ -2510,6 +2790,239 @@ component SettingsView inherits Rectangle {
 
         Rectangle { vertical-stretch: 1; }
     }
+    }
+
+    // ===== Диалог настройки модели =====
+    if root.model-edit-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000080;
+
+        TouchArea { }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 430px;
+            height: min(parent.height - 40px, edit-col.preferred-height + 32px);
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.menu-border;
+            background: Theme.card;
+            clip: true;
+
+            edit-col := VerticalLayout {
+                x: 16px;
+                y: 16px;
+                width: parent.width - 32px;
+                spacing: 9px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: L10n.tr("Настройка модели");
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 7px;
+                        background: edit-close-touch.has-hover ? Theme.del-hover-bg : transparent;
+                        animate background { duration: 120ms; }
+                        edit-close-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.model-edit-open = false; }
+                        }
+                        XIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 12px;
+                            height: 12px;
+                            icon-color: edit-close-touch.has-hover ? Theme.error : Theme.text-faint;
+                        }
+                    }
+                }
+
+                Text {
+                    text: L10n.tr("Название");
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text-dim;
+                }
+                Rectangle {
+                    height: 34px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.chip-bg;
+                    TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        y: (parent.height - self.preferred-height) / 2;
+                        font-size: 12.5px;
+                        color: Theme.text;
+                        text <=> root.model-edit-name;
+                    }
+                }
+
+                Text {
+                    text: L10n.tr("ID модели");
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text-dim;
+                }
+                Rectangle {
+                    height: 34px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.chip-bg;
+                    TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        y: (parent.height - self.preferred-height) / 2;
+                        font-size: 12.5px;
+                        color: Theme.text;
+                        text <=> root.model-edit-id;
+                    }
+                }
+
+                Text {
+                    text: L10n.tr("Адрес URL/IP");
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text-dim;
+                }
+                Rectangle {
+                    height: 34px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.chip-bg;
+                    TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        y: (parent.height - self.preferred-height) / 2;
+                        font-size: 12.5px;
+                        color: Theme.text;
+                        text <=> root.model-edit-url;
+                    }
+                }
+
+                Text {
+                    text: L10n.tr("API-ключи");
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text-dim;
+                }
+
+                for k[j] in root.model-edit-keys: HorizontalLayout {
+                    spacing: 6px;
+                    Rectangle {
+                        height: 32px;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: j == root.model-edit-active ? Theme.copper : Theme.stroke-soft;
+                        background: Theme.chip-bg;
+                        horizontal-stretch: 1;
+                        HorizontalLayout {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            spacing: 6px;
+                            Rectangle {
+                                width: 8px;
+                                Rectangle {
+                                    x: (parent.width - 6px) / 2;
+                                    y: (parent.height - 6px) / 2;
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 3px;
+                                    background: j == root.model-edit-active ? Theme.copper-light : Theme.text-faint;
+                                }
+                            }
+                            TextInput {
+                                y: (parent.height - self.preferred-height) / 2;
+                                horizontal-stretch: 1;
+                                font-size: 12px;
+                                color: Theme.text;
+                                text: k;
+                                edited => { root.change-model-key(root.model-edit-index, j, self.text); }
+                            }
+                        }
+                    }
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 7px;
+                        background: key-del-touch.has-hover ? Theme.del-hover-bg : transparent;
+                        animate background { duration: 120ms; }
+                        key-del-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.remove-model-key(root.model-edit-index, j); }
+                        }
+                        XIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 11px;
+                            height: 11px;
+                            icon-color: key-del-touch.has-hover ? Theme.error : Theme.text-faint;
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 30px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: add-key-touch.has-hover ? Theme.copper : Theme.stroke-soft;
+                    background: add-key-touch.has-hover ? Theme.hover-bg : Theme.chip-bg;
+                    animate background { duration: 120ms; }
+                    add-key-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.add-model-key(root.model-edit-index); }
+                    }
+                    Text {
+                        width: parent.width;
+                        text: L10n.tr("Добавить api-ключ");
+                        font-size: 11.5px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        color: Theme.copper-light;
+                    }
+                }
+
+                if root.model-edit-error != "": Text {
+                    text: root.model-edit-error;
+                    font-size: 11px;
+                    color: Theme.error;
+                    wrap: word-wrap;
+                }
+
+                Rectangle {
+                    height: 34px;
+                    border-radius: 9px;
+                    background: @linear-gradient(180deg, Theme.user-border 0%, Theme.user-grad-2 100%);
+                    edit-save-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.save-model-edit(root.model-edit-index, root.model-edit-name, root.model-edit-id, root.model-edit-url); }
+                    }
+                    Text {
+                        width: parent.width;
+                        text: L10n.tr("Сохранить");
+                        font-size: 12.5px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2875,6 +3388,7 @@ component GroupView inherits Rectangle {
                             content-height: max(self.height, gmem-col.preferred-height);
 
                             gmem-col := VerticalLayout {
+                                alignment: start;
                                 spacing: 8px;
 
                                 for mem in root.group-members: VerticalLayout {
@@ -2972,10 +3486,24 @@ export component AppWindow inherits Window {
     in-out property <string> wizard-folder;
     in-out property <string> wizard-error;
     in-out property <string> settings-page: "models";
-    in-out property <bool> theme-dark: true;
+    in-out property <int> theme-id: 0;
     in-out property <bool> lang-en: false;
     in-out property <bool> opt-auto-scroll: true;
     in-out property <bool> opt-open-last: true;
+    in-out property <bool> feat-projects: true;
+    in-out property <bool> feat-groups: true;
+    in-out property <bool> feat-assistant: true;
+    in-out property <string> gen-temperature-text: "0.7";
+    in-out property <bool> gen-streaming: false;
+    in-out property <bool> gen-hashing: false;
+    in-out property <bool> model-edit-open: false;
+    in-out property <int> model-edit-index: 0;
+    in-out property <string> model-edit-name: "";
+    in-out property <string> model-edit-id: "";
+    in-out property <string> model-edit-url: "";
+    in-out property <[string]> model-edit-keys;
+    in-out property <int> model-edit-active: 0;
+    in-out property <string> model-edit-error: "";
     in-out property <string> sys-prompt-default: "";
     in-out property <bool> sys-prompt-default-on: false;
     in-out property <string> prompt-model-name: "";
@@ -2997,11 +3525,16 @@ export component AppWindow inherits Window {
     in-out property <[GroupCheckModel]> group-check-models;
 
     callback send-message(string /* text */);
-    callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
+    callback add-model(string /* name */, string /* id */, string /* url */, string /* key */, string /* power */);
     callback assistant-model-changed(string /* name */);
     callback refresh-models(string /* url */, string /* key */);
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
+    callback edit-model(int /* index */);
+    callback save-model-edit(int /* index */, string /* name */, string /* id */, string /* url */);
+    callback add-model-key(int /* index */);
+    callback remove-model-key(int /* index */, int /* key index */);
+    callback change-model-key(int /* index */, int /* key index */, string /* key */);
     callback download-file(string /* filename */, string /* code */);
     callback new-chat;
     callback sidebar-click(int /* kind: 0 project, 1 project chat, 2 root chat, 5 assistant, 7 group */, int /* index */);
@@ -3016,9 +3549,11 @@ export component AppWindow inherits Window {
     callback new-project-chat(int /* project index */);
     callback pick-project-folder() -> string;
     callback wizard-advance;
-    callback theme-changed(bool /* dark */);
+    callback theme-changed(int /* theme id */);
     callback lang-changed(bool /* english */);
     callback opts-changed;
+    callback features-changed;
+    callback chatgen-changed;
     callback save-default-prompt(string /* text */, bool /* enabled */);
     callback select-prompt-model(string /* name */);
     callback save-model-prompt(string /* name */, string /* text */, bool /* enabled */);
@@ -3030,6 +3565,8 @@ export component AppWindow inherits Window {
     out property <length> group-view-height: gv.group-view-height;
     out property <length> group-content-height: gv.group-content-height;
     in-out property <length> group-content-y <=> gv.group-content-y;
+    in property <string> key-toast-text;
+    in property <bool> key-toast-visible: false;
 
     public function set-tab(index: int) {
         root.current-tab = index == 1 ? root.current-tab : index;
@@ -3048,16 +3585,18 @@ export component AppWindow inherits Window {
 
                 // Логотип
                 Rectangle {
-                    height: 40px;
+                    height: 48px;
 
-                    VMark {
+                    Image {
+                        source: root.theme-id >= 2 ? @image-url("images/sakura-logo.png") : @image-url("images/jemchug-logo.png");
                         x: 0px;
-                        y: (parent.height - 30px) / 2;
-                        width: 30px;
-                        height: 30px;
+                        y: (parent.height - 44px) / 2;
+                        width: 44px;
+                        height: 44px;
+                        image-fit: contain;
                     }
                     Text {
-                        x: 38px;
+                        x: 52px;
                         height: parent.height;
                         vertical-alignment: center;
                         text: "Vireon";
@@ -3105,7 +3644,7 @@ export component AppWindow inherits Window {
                 Rectangle { height: 12px; }
 
                 // Системный чат «Ассистент» — над разделом «Проекты»
-                Rectangle {
+                if root.feat-assistant: Rectangle {
                     height: 30px;
                     border-radius: 8px;
                     border-width: 1px;
@@ -3137,7 +3676,7 @@ export component AppWindow inherits Window {
                 Rectangle { height: 4px; }
 
                 // Раздел «Проекты»
-                Rectangle {
+                if root.feat-projects: Rectangle {
                     height: 26px;
                     border-radius: 8px;
                     background: proj-head-touch.has-hover ? Theme.row-hover : transparent;
@@ -3474,6 +4013,12 @@ export component AppWindow inherits Window {
                         active: root.settings-page == "behavior";
                         open => { root.settings-page = "behavior"; }
                     }
+                    NavItem {
+                        vertical-stretch: 0;
+                        label: L10n.tr("Функции");
+                        active: root.settings-page == "features";
+                        open => { root.settings-page = "features"; }
+                    }
 
                     Rectangle { vertical-stretch: 0; height: 16px; }
 
@@ -3488,6 +4033,12 @@ export component AppWindow inherits Window {
 
                     Rectangle { vertical-stretch: 0; height: 6px; }
 
+                    NavItem {
+                        vertical-stretch: 0;
+                        label: L10n.tr("Чат и генерация");
+                        active: root.settings-page == "chatgen";
+                        open => { root.settings-page = "chatgen"; }
+                    }
                     NavItem {
                         vertical-stretch: 0;
                         label: L10n.tr("Подключённые");
@@ -3556,6 +4107,7 @@ export component AppWindow inherits Window {
                 width: 100%;
                 height: 100%;
                 visible: !root.settings-open && !root.group-mode;
+                theme-id: root.theme-id;
                 current-tab: root.current-tab;
                 set-tab(index) => { root.set-tab(index); }
                 selected-model: root.selected-model;
@@ -3589,24 +4141,45 @@ export component AppWindow inherits Window {
                 connected-models: root.connected-models;
                 error: root.settings-error;
                 status: root.settings-status;
-                theme-dark <=> root.theme-dark;
+                theme-id <=> root.theme-id;
                 lang-en <=> root.lang-en;
                 opt-auto-scroll <=> root.opt-auto-scroll;
                 opt-open-last <=> root.opt-open-last;
+                feat-projects <=> root.feat-projects;
+                feat-groups <=> root.feat-groups;
+                feat-assistant <=> root.feat-assistant;
+                gen-temperature-text <=> root.gen-temperature-text;
+                gen-streaming <=> root.gen-streaming;
+                gen-hashing <=> root.gen-hashing;
                 sys-prompt-default <=> root.sys-prompt-default;
                 sys-prompt-default-on <=> root.sys-prompt-default-on;
+                model-edit-open <=> root.model-edit-open;
+                model-edit-index <=> root.model-edit-index;
+                model-edit-name <=> root.model-edit-name;
+                model-edit-id <=> root.model-edit-id;
+                model-edit-url <=> root.model-edit-url;
+                model-edit-keys <=> root.model-edit-keys;
+                model-edit-active <=> root.model-edit-active;
+                model-edit-error <=> root.model-edit-error;
                 prompt-model-name <=> root.prompt-model-name;
                 prompt-model-text <=> root.prompt-model-text;
                 prompt-model-on <=> root.prompt-model-on;
-                add-model(name, url, key, power) => { root.add-model(name, url, key, power); }
+                add-model(name, id, url, key, power) => { root.add-model(name, id, url, key, power); }
                 assistant-model: root.assistant-model;
                 assistant-model-changed(name) => { root.assistant-model-changed(name); }
                 refresh-models(url, key) => { root.refresh-models(url, key); }
                 set-model-power(index, power) => { root.set-model-power(index, power); }
                 remove-model(index) => { root.remove-model(index); }
-                theme-changed(dark) => { root.theme-changed(dark); }
+                edit-model(index) => { root.edit-model(index); }
+                save-model-edit(index, name, id, url) => { root.save-model-edit(index, name, id, url); }
+                add-model-key(index) => { root.add-model-key(index); }
+                remove-model-key(index, key) => { root.remove-model-key(index, key); }
+                change-model-key(index, key, text) => { root.change-model-key(index, key, text); }
+                theme-changed(id) => { root.theme-changed(id); }
                 lang-changed(en) => { root.lang-changed(en); }
                 opts-changed => { root.opts-changed(); }
+                features-changed => { root.features-changed(); }
+                chatgen-changed => { root.chatgen-changed(); }
                 save-default-prompt(text, enabled) => { root.save-default-prompt(text, enabled); }
                 select-prompt-model(name) => { root.select-prompt-model(name); }
                 save-model-prompt(name, text, enabled) => { root.save-model-prompt(name, text, enabled); }
@@ -4104,6 +4677,38 @@ export component AppWindow inherits Window {
                         clicked => { root.create-group(); }
                     }
                 }
+            }
+        }
+    }
+
+    // ===== Всплывающее уведомление о переключении API-ключа =====
+    if root.key-toast-visible: Rectangle {
+        x: parent.width - self.width - 20px;
+        y: 20px;
+        width: min(max(key-toast-text.preferred-width + 44px, 280px), 420px);
+        height: 42px;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.copper;
+        background: Theme.card;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: rgba(0, 0, 0, 0.5);
+        drop-shadow-offset-y: 3px;
+
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 10px;
+
+            key-toast-text := Text {
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.key-toast-text;
+                font-size: 12px;
+                font-weight: 600;
+                wrap: no-wrap;
+                overflow: elide;
+                color: Theme.copper-light;
             }
         }
     }
