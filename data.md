@@ -37,8 +37,8 @@ Vireon — десктопное приложение, объединяющее �
 
 ## 3. Структура файлов
 
-Весь Rust — в `src/main.rs` (~3860 строк), вся разметка — в
-`ui/app-window.slint` (~4070 строк). Полная построчная карта — в `map.md`.
+Весь Rust — в `src/main.rs` (~3890 строк), вся разметка — в
+`ui/app-window.slint` (~4110 строк). Полная построчная карта — в `map.md`.
 Системные промпты — в `prompts/` (`assistant.md`, `group.md`), вкомпилированные
 через `include_str!`.
 
@@ -123,6 +123,9 @@ AppWindow
 │   ├── История: Flickable → for m in group-history → GroupAvatar +
 │   │   имя автора, чип упоминаний «→ @…», строка «🔒 Личный вопрос → @Имя»,
     │   │   голоса «👍 N / 👎 N» у предложений (is-offer), пузырь (ошибка — красным);
+    │   │   текст сообщения рендерится блоками (for b in gm.blocks): абзацы,
+    │   │   заголовки и код-блоки CodeBlock с подсветкой, «Копировать» (скрытый
+    │   │   copy-proxy) и «Скачать» (→ root.download-file);
     │   │   пустое состояние с подсказками @Имя/@all и /private, /offer
 │   ├── Поле ввода (52px): TextInput + «Отправить» (всегда видна —
     │   можно писать во время обсуждения) / «Остановить» (при генерации)
@@ -304,7 +307,7 @@ AppWindow
 `on_set_model_power`, `on_remove_model`, `on_refresh_models` через `sync_models_settings`)
 и восстанавливается при старте приложения — модели переживают перезапуск.
 
-### Block.kind (рендеринг в ChatBubble)
+### Block.kind (рендеринг в ChatBubble и GroupView)
 - `0` — параграф (сообщения пользователя — всегда один блок kind 0)
 - `1` — код-блок (CodeBlock, есть `lang` и `filename`; поле `code-lines` —
   код из `highlight_code`: по одному `CodeLine {text, kind}` на строку, рендер —
@@ -447,7 +450,10 @@ AppWindow
    Window (у `GroupView` `export` снят); `Theme.user-bg` не существует —
    использовать `Theme.row-active`. Оркестрация групп — только в фоновом
    потоке, UI-обновления строго через `slint::invoke_from_event_loop`
-   (`Rc`-модели не Send, `slint::Weak<AppWindow>` — Send).
+   (`Rc`-модели не Send, `slint::Weak<AppWindow>` — Send); `GroupMsg` содержит
+   `blocks: [Block]` (`ModelRc`) и сам не Send — в `invoke_from_event_loop`
+   передаётся Send-обёртка `GroupMsgUi` (String-поля), а `GroupMsg` со
+   `parse_markdown` строится уже на UI-потоке (как в обычном чате).
 
 ## 9. История развития (кратко)
 
@@ -531,3 +537,8 @@ AppWindow
     текстовых ответов), молчание `<NO_RESPONSE>`, ошибки участников
     изолированы, персистентность groups.json, системные инструкции
     участников в prompts/group.md (`include_str!`).
+21. Markdown-рендеринг в групповом чате: `GroupMsg.blocks` (`parse_markdown`),
+    сообщения в GroupView рендерятся блоками — абзацы, заголовки и код-блоки
+    `CodeBlock` с подсветкой синтаксиса, «Копировать» (скрытый `copy-proxy` в
+    GroupView) и «Скачать» (→ `root.download-file`); `GroupMsg` не Send — в
+    `invoke_from_event_loop` передаётся обёртка `GroupMsgUi`.

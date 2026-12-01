@@ -63,6 +63,7 @@ export struct GroupMsg {
     is-offer: bool,
     likes: int,
     dislikes: int,
+    blocks: [Block],
 }
 
 export struct GroupCheckModel {
@@ -2522,6 +2523,13 @@ component GroupView inherits Rectangle {
     callback send-group-message(string /* text */);
     callback stop-group-discussion;
     callback delete-group;
+    callback download-request(string /* filename */, string /* code */);
+
+    copy-proxy := TextInput {
+        visible: false;
+        height: 0px;
+        width: 0px;
+    }
 
     out property <length> group-view-height: gflick.height;
     out property <length> group-content-height: gflick.content-height;
@@ -2711,12 +2719,40 @@ component GroupView inherits Rectangle {
                                             padding-right: 10px;
                                             padding-top: 7px;
                                             padding-bottom: 7px;
-                                            
-                                            Text {
-                                                text: gm.text;
-                                                font-size: 12.5px;
-                                                color: gm.err ? Theme.error : Theme.text;
-                                                wrap: word-wrap;
+                                            spacing: 4px;
+
+                                            for b in gm.blocks: VerticalLayout {
+                                                spacing: 4px;
+
+                                                if b.kind == 0 || b.kind == 3: Text {
+                                                    max-width: 520px;
+                                                    text: b.text;
+                                                    font-size: 12.5px;
+                                                    color: gm.err ? Theme.error : Theme.text;
+                                                    wrap: word-wrap;
+                                                }
+
+                                                if b.kind == 2: Text {
+                                                    max-width: 520px;
+                                                    text: b.text;
+                                                    font-size: 14px;
+                                                    font-weight: 700;
+                                                    color: gm.err ? Theme.error : Theme.copper-light;
+                                                    wrap: word-wrap;
+                                                }
+
+                                                if b.kind == 1: CodeBlock {
+                                                    code: b.text;
+                                                    lang: b.lang;
+                                                    filename: b.filename;
+                                                    code-lines: b.code-lines;
+                                                    copy-request(t) => {
+                                                        copy-proxy.text = t;
+                                                        copy-proxy.select-all();
+                                                        copy-proxy.copy();
+                                                    }
+                                                    download-request(f, c) => { root.download-request(f, c); }
+                                                }
                                             }
 
                                             if gm.is-offer: HorizontalLayout {
@@ -3543,6 +3579,7 @@ export component AppWindow inherits Window {
                 send-group-message(text) => { root.send-group-message(text); }
                 stop-group-discussion => { root.stop-group-discussion(); }
                 delete-group => { root.delete-group(root.active-group-index); }
+                download-request(f, c) => { root.download-file(f, c); }
             }
 
             if root.settings-open: SettingsView {

@@ -1221,6 +1221,7 @@ fn load_group_into_ui(ui: &AppWindow, g: &GroupChat) {
                     .unwrap_or(0)
             },
             text: m.text.clone().into(),
+            blocks: parse_markdown(&m.text),
             is_user: m.author == "user",
             err: m.err,
             mentions: m.mentions.clone().into(),
@@ -1272,13 +1273,41 @@ fn group_set_status(ui_weak: &slint::Weak<AppWindow>, member_id: &str, status: i
     });
 }
 
-fn group_push_msg(ui_weak: &slint::Weak<AppWindow>, msg: GroupMsg) {
+struct GroupMsgUi {
+    name: String,
+    letter: String,
+    color: i32,
+    text: String,
+    is_user: bool,
+    err: bool,
+    mentions: String,
+    private_to: String,
+    is_offer: bool,
+    likes: i32,
+    dislikes: i32,
+}
+
+fn group_push_msg(ui_weak: &slint::Weak<AppWindow>, msg: GroupMsgUi) {
     let ui_weak = ui_weak.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(ui) = ui_weak.upgrade() {
+            let item = GroupMsg {
+                name: msg.name.into(),
+                letter: msg.letter.into(),
+                color: msg.color,
+                text: msg.text.clone().into(),
+                blocks: parse_markdown(&msg.text),
+                is_user: msg.is_user,
+                err: msg.err,
+                mentions: msg.mentions.into(),
+                private_to: msg.private_to.into(),
+                is_offer: msg.is_offer,
+                likes: msg.likes,
+                dislikes: msg.dislikes,
+            };
             let model = ui.get_group_history();
             if let Some(vm) = model.as_any().downcast_ref::<VecModel<GroupMsg>>() {
-                vm.push(msg);
+                vm.push(item);
             }
             let ui_weak_s = ui.as_weak();
             slint::Timer::single_shot(Duration::from_millis(50), move || {
@@ -1342,11 +1371,11 @@ fn group_run_round(
             );
             group_push_msg(
                 ui_weak,
-                GroupMsg {
-                    name: member.name.clone().into(),
-                    letter: first_letter(&member.name).into(),
+                GroupMsgUi {
+                    name: member.name.clone(),
+                    letter: first_letter(&member.name),
                     color: member.color as i32,
-                    text: err_text.into(),
+                    text: err_text,
                     is_user: false,
                     err: true,
                     mentions: "".into(),
@@ -1400,14 +1429,14 @@ fn group_run_round(
                 );
                 group_push_msg(
                     ui_weak,
-                    GroupMsg {
-                        name: member.name.clone().into(),
-                        letter: first_letter(&member.name).into(),
+                    GroupMsgUi {
+                        name: member.name.clone(),
+                        letter: first_letter(&member.name),
                         color: member.color as i32,
-                        text: answer_clean.into(),
+                        text: answer_clean,
                         is_user: false,
                         err: false,
-                        mentions: mentions_in.into(),
+                        mentions: mentions_in,
                         private_to: "".into(),
                         is_offer: false,
                         likes: 0,
@@ -1433,11 +1462,11 @@ fn group_run_round(
                 );
                 group_push_msg(
                     ui_weak,
-                    GroupMsg {
-                        name: member.name.clone().into(),
-                        letter: first_letter(&member.name).into(),
+                    GroupMsgUi {
+                        name: member.name.clone(),
+                        letter: first_letter(&member.name),
                         color: member.color as i32,
-                        text: err_text.into(),
+                        text: err_text,
                         is_user: false,
                         err: true,
                         mentions: "".into(),
@@ -3444,15 +3473,15 @@ fn main() -> Result<(), slint::PlatformError> {
         save_groups(&groups_gsend.lock().unwrap());
         group_push_msg(
             &ui_weak,
-            GroupMsg {
-                name: trs("Вы", "You").into(),
-                letter: first_letter(&trs("Вы", "You")).into(),
+            GroupMsgUi {
+                name: trs("Вы", "You"),
+                letter: first_letter(&trs("Вы", "You")),
                 color: -1,
-                text: msg.text.clone().into(),
+                text: msg.text.clone(),
                 is_user: true,
                 err: msg.err,
-                mentions: mention_disp.clone().into(),
-                private_to: msg.private_to.clone().into(),
+                mentions: mention_disp.clone(),
+                private_to: msg.private_to.clone(),
                 is_offer: msg.offer,
                 likes: msg.likes,
                 dislikes: msg.dislikes,
