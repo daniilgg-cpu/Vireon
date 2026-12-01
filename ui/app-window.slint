@@ -41,6 +41,32 @@ export struct SidebarItem {
     active: bool,
 }
 
+export struct GroupMemberInfo {
+    id: string,
+    name: string,
+    letter: string,
+    model: string,
+    local: bool,
+    color: int,
+    status: int, // 0 подключена, 1 думает, 2 генерирует ответ, 3 неактивна, 4 ошибка
+}
+
+export struct GroupMsg {
+    name: string,
+    letter: string,
+    color: int,
+    text: string,
+    is-user: bool,
+    err: bool,
+    mentions: string,
+}
+
+export struct GroupCheckModel {
+    name: string,
+    local: bool,
+    checked: bool,
+}
+
 export global Theme {
     in-out property <color> bg: #150d07;
     in-out property <color> surface: #1d120a;
@@ -195,6 +221,29 @@ export global L10n {
         if (s == "Создать проект") { return "Create project"; }
         if (s == "Применяется ко всем чатам внутри проекта") { return "Applied to all chats inside the project"; }
         if (s == "Код и файлы проекта создаются в выбранной директории") { return "Project code and files are created in the chosen directory"; }
+        if (s == "Группы") { return "Groups"; }
+        if (s == "участников") { return "members"; }
+        if (s == "Вы") { return "You"; }
+        if (s == "Удалить группу") { return "Delete group"; }
+        if (s == "Групповой чат") { return "Group chat"; }
+        if (s == "Задайте вопрос группе — участники увидят сообщение и решат, кто ответит") { return "Ask the group — members will see the message and decide who replies"; }
+        if (s == "Упомяните участника через @Имя или напишите @all, чтобы ответили все") { return "Mention a member via @Name or write @all so everyone replies"; }
+        if (s == "Сообщение группе...") { return "Message the group..."; }
+        if (s == "Отправить") { return "Send"; }
+        if (s == "Остановить") { return "Stop"; }
+        if (s == "Участники") { return "Members"; }
+        if (s == "Участники (подключённые модели)") { return "Members (connected models)"; }
+        if (s == "Подключена") { return "Connected"; }
+        if (s == "Думает...") { return "Thinking..."; }
+        if (s == "Генерирует ответ...") { return "Generating..."; }
+        if (s == "Неактивна") { return "Inactive"; }
+        if (s == "Ошибка подключения") { return "Connection error"; }
+        if (s == "Создание группы") { return "Create group"; }
+        if (s == "Название группы") { return "Group name"; }
+        if (s == "Введите название группы") { return "Enter group name"; }
+        if (s == "Системный промпт группы") { return "Group system prompt"; }
+        if (s == "Общая тема, роль команды моделей, правила обсуждения...") { return "Shared topic, team role, discussion rules..."; }
+        if (s == "Создать группу") { return "Create group"; }
         return s;
     }
 }
@@ -480,6 +529,35 @@ component IconButton inherits Rectangle {
         width: 17px;
         height: 17px;
         icon-color: touch.has-hover ? Theme.copper-light : Theme.text-dim;
+    }
+}
+
+// ---------- Цвет участника группы ----------
+
+component GroupAvatar inherits Rectangle {
+    in property <string> letter;
+    in property <int> color-index: 0;
+    width: 26px;
+    height: 26px;
+    border-radius: 13px;
+    background: self.color-index == 0 ? #c87e4f
+        : self.color-index == 1 ? #7e9cc8
+        : self.color-index == 2 ? #8fc87e
+        : self.color-index == 3 ? #c87ea6
+        : self.color-index == 4 ? #c8b37e
+        : self.color-index == 5 ? #7ec8c0
+        : self.color-index == 6 ? #a17ec8
+        : #c86e5a;
+
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.letter;
+        font-size: 12px;
+        font-weight: 800;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        color: #150d07;
     }
 }
 
@@ -2425,6 +2503,361 @@ component SettingsView inherits Rectangle {
     }
 }
 
+// ---------- Экран группового чата ----------
+
+component GroupView inherits Rectangle {
+    in property <string> group-name;
+    in property <[GroupMsg]> group-history;
+    in property <[GroupMemberInfo]> group-members;
+    in property <bool> group-generating: false;
+    callback send-group-message(string /* text */);
+    callback stop-group-discussion;
+    callback delete-group;
+
+    out property <length> group-view-height: gflick.height;
+    out property <length> group-content-height: gflick.content-height;
+    in-out property <length> group-content-y <=> gflick.content-y;
+
+    VerticalLayout {
+        spacing: 0;
+
+        // Верхняя панель группы
+        Rectangle {
+            height: 46px;
+
+            Text {
+                x: 4px;
+                width: parent.width - 220px;
+                height: parent.height;
+                vertical-alignment: center;
+                text: root.group-name;
+                font-size: 16px;
+                font-weight: 800;
+                overflow: elide;
+                color: @linear-gradient(90deg, Theme.logo-grad-1 0%, Theme.logo-grad-2 100%);
+            }
+            Text {
+                x: 4px;
+                y: 30px;
+                height: 14px;
+                text: root.group-members.length + " " + L10n.tr("участников");
+                font-size: 10px;
+                color: Theme.text-faint;
+            }
+
+            Rectangle {
+                x: parent.width - 150px;
+                y: (parent.height - 28px) / 2;
+                width: 140px;
+                height: 28px;
+                border-radius: 9px;
+                border-width: 1px;
+                border-color: gdel.has-hover ? Theme.error : Theme.menu-border;
+                background: gdel.has-hover ? Theme.del-hover-bg : Theme.row-bg;
+                animate background { duration: 140ms; }
+
+                gdel := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.delete-group(); }
+                }
+
+                XIcon {
+                    x: 10px;
+                    y: (parent.height - 11px) / 2;
+                    width: 11px;
+                    height: 11px;
+                    icon-color: gdel.has-hover ? Theme.error : Theme.text-dim;
+                    animate icon-color { duration: 140ms; }
+                }
+                Text {
+                    x: 28px;
+                    width: parent.width - 34px;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    text: L10n.tr("Удалить группу");
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: gdel.has-hover ? Theme.error : Theme.text-dim;
+                    animate color { duration: 140ms; }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.stroke-soft; }
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 12px;
+
+            // Общая переписка
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 0;
+
+                Rectangle {
+                    vertical-stretch: 1;
+
+                    gflick := Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.width;
+                        content-height: max(gflick.height, gcol.preferred-height);
+
+                        gcol := VerticalLayout {
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            padding-right: 4px;
+                            spacing: 14px;
+
+                            if root.group-history.length == 0 && !root.group-generating: VerticalLayout {
+                                spacing: 6px;
+
+                                Rectangle { vertical-stretch: 1; }
+                                Text {
+                                    text: L10n.tr("Групповой чат");
+                                    font-size: 20px;
+                                    font-weight: 800;
+                                    horizontal-alignment: center;
+                                    color: @linear-gradient(90deg, Theme.welcome-grad-1 0%, Theme.welcome-grad-2 60%, Theme.welcome-grad-3 100%);
+                                }
+                                Text {
+                                    text: L10n.tr("Задайте вопрос группе — участники увидят сообщение и решат, кто ответит");
+                                    font-size: 12px;
+                                    horizontal-alignment: center;
+                                    color: Theme.text-dim;
+                                    wrap: word-wrap;
+                                }
+                                Text {
+                                    text: L10n.tr("Упомяните участника через @Имя или напишите @all, чтобы ответили все");
+                                    font-size: 11px;
+                                    horizontal-alignment: center;
+                                    color: Theme.text-faint;
+                                    wrap: word-wrap;
+                                }
+                                Rectangle { vertical-stretch: 1; }
+                            }
+
+                            for gm in root.group-history: HorizontalLayout {
+                                alignment: start;
+                                spacing: 8px;
+
+                                GroupAvatar {
+                                    y: 2px;
+                                    letter: gm.letter;
+                                    color-index: gm.color;
+                                }
+
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 3px;
+
+                                    Text {
+                                        text: gm.is-user ? L10n.tr("Вы") : gm.name;
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        color: gm.err ? Theme.error : Theme.copper-light;
+                                    }
+
+                                    if gm.mentions != "": Text {
+                                        text: "→ " + gm.mentions;
+                                        font-size: 10.5px;
+                                        font-weight: 700;
+                                        color: Theme.copper;
+                                        wrap: word-wrap;
+                                    }
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        border-radius: 10px;
+                                        border-width: 1px;
+                                        border-color: gm.err ? Theme.error
+                                            : (gm.is-user ? Theme.user-border : Theme.stroke-soft);
+                                        background: gm.err ? Theme.del-hover-bg
+                                            : (gm.is-user ? Theme.row-active : Theme.card);
+                                        
+                                        VerticalLayout {
+                                            padding-left: 10px;
+                                            padding-right: 10px;
+                                            padding-top: 7px;
+                                            padding-bottom: 7px;
+                                            
+                                            Text {
+                                                text: gm.text;
+                                                font-size: 12.5px;
+                                                color: gm.err ? Theme.error : Theme.text;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle { vertical-stretch: 1; }
+                        }
+                    }
+                }
+
+                // Поле ввода группы
+                Rectangle {
+                    height: 52px;
+
+                    Rectangle {
+                        y: 8px;
+                        height: 40px;
+                        border-radius: 10px;
+                        border-width: 1px;
+                        border-color: ginput.has-focus ? Theme.copper : Theme.stroke;
+                        background: @linear-gradient(180deg, Theme.input-grad-1 0%, Theme.input-grad-2 100%);
+                        animate border-color { duration: 120ms; }
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 8px;
+                            spacing: 8px;
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                clip: true;
+
+                                ginput := TextInput {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    vertical-alignment: center;
+                                    font-size: 12.5px;
+                                    color: Theme.text;
+                                    single-line: true;
+                                }
+
+                                if ginput.text == "" && !ginput.has-focus: Text {
+                                    y: (parent.height - self.preferred-height) / 2;
+                                    text: L10n.tr("Сообщение группе...");
+                                    font-size: 12.5px;
+                                    color: Theme.text-faint;
+                                }
+                            }
+
+                            if root.group-generating: CopperButton {
+                                width: 110px;
+                                height: 28px;
+                                y: (parent.height - self.height) / 2;
+                                label: L10n.tr("Остановить");
+                                clicked => { root.stop-group-discussion(); }
+                            }
+
+                            if !root.group-generating: CopperButton {
+                                width: 110px;
+                                height: 28px;
+                                y: (parent.height - self.height) / 2;
+                                label: L10n.tr("Отправить");
+                                clicked => {
+                                    root.send-group-message(ginput.text);
+                                    ginput.text = "";
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Панель участников
+            Rectangle {
+                width: 190px;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: Theme.stroke-soft;
+                background: Theme.card;
+
+                VerticalLayout {
+                    padding: 10px;
+                    spacing: 8px;
+
+                    Text {
+                        height: 20px;
+                        text: L10n.tr("Участники");
+                        font-size: 11.5px;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                        color: Theme.copper-light;
+                    }
+
+                    Rectangle {
+                        vertical-stretch: 1;
+                        clip: true;
+
+                        Flickable {
+                            width: 100%;
+                            height: 100%;
+                            content-width: self.width;
+                            content-height: max(self.height, gmem-col.preferred-height);
+
+                            gmem-col := VerticalLayout {
+                                spacing: 8px;
+
+                                for mem in root.group-members: VerticalLayout {
+                                    spacing: 3px;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+
+                                        GroupAvatar {
+                                            y: 2px;
+                                            letter: mem.letter;
+                                            color-index: mem.color;
+                                        }
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: 1px;
+
+                                            Text {
+                                                text: mem.name;
+                                                font-size: 11px;
+                                                font-weight: 700;
+                                                overflow: elide;
+                                                color: Theme.text;
+                                            }
+                                            HorizontalLayout {
+                                                spacing: 4px;
+                                                Text {
+                                                    text: mem.model;
+                                                    font-size: 9.5px;
+                                                    overflow: elide;
+                                                    color: Theme.text-faint;
+                                                }
+                                                if mem.local: Text {
+                                                    text: L10n.tr("локальная");
+                                                    font-size: 8.5px;
+                                                    color: Theme.copper-light;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        padding-left: 34px;
+                                        Text {
+                                            text: mem.status == 1 ? L10n.tr("Думает...")
+                                            : mem.status == 2 ? L10n.tr("Генерирует ответ...")
+                                            : mem.status == 3 ? L10n.tr("Неактивна")
+                                                : mem.status == 4 ? L10n.tr("Ошибка подключения")
+                                                : L10n.tr("Подключена");
+                                            font-size: 9.5px;
+                                            color: mem.status == 1 ? Theme.copper-light
+                                                : mem.status == 2 ? Theme.copper
+                                                : mem.status == 4 ? Theme.error
+                                                : (mem.status == 3 ? Theme.text-faint : Theme.text-dim);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---------- Главное окно ----------
 
 
@@ -2467,6 +2900,17 @@ export component AppWindow inherits Window {
     in-out property <string> assistant-model: "";
     in-out property <int> assistant-index: -1;
     in-out property <bool> assistant-active: false;
+    in-out property <bool> group-mode: false;
+    in-out property <int> active-group-index: -1;
+    in-out property <[GroupMsg]> group-history;
+    in-out property <[GroupMemberInfo]> group-members;
+    in-out property <string> group-name: "";
+    in-out property <bool> group-generating: false;
+    in-out property <bool> group-wizard-open: false;
+    in-out property <string> group-wizard-name: "";
+    in-out property <string> group-wizard-prompt: "";
+    in-out property <string> group-wizard-error: "";
+    in-out property <[GroupCheckModel]> group-check-models;
 
     callback send-message(string /* text */);
     callback add-model(string /* name */, string /* url */, string /* key */, string /* power */);
@@ -2476,8 +2920,14 @@ export component AppWindow inherits Window {
     callback remove-model(int /* index */);
     callback download-file(string /* filename */, string /* code */);
     callback new-chat;
-    callback sidebar-click(int /* kind: 0 project, 1 project chat, 2 root chat, 5 assistant */, int /* index */);
+    callback sidebar-click(int /* kind: 0 project, 1 project chat, 2 root chat, 5 assistant, 7 group */, int /* index */);
     callback delete-chat(int /* kind: 1 project chat, 2 root chat */, int /* index */);
+    callback open-group-wizard;
+    callback group-toggle-model(int /* index in group-check-models */);
+    callback create-group;
+    callback delete-group(int /* group index */);
+    callback send-group-message(string /* text */);
+    callback stop-group-discussion;
     callback new-project-chat(int /* project index */);
     callback pick-project-folder() -> string;
     callback wizard-advance;
@@ -2492,6 +2942,9 @@ export component AppWindow inherits Window {
     out property <length> chat-view-height: wv.chat-view-height;
     out property <length> chat-content-height: wv.chat-content-height;
     in-out property <length> chat-content-y <=> wv.chat-content-y;
+    out property <length> group-view-height: gv.group-view-height;
+    out property <length> group-content-height: gv.group-content-height;
+    in-out property <length> group-content-y <=> gv.group-content-y;
 
     public function set-tab(index: int) {
         root.current-tab = index == 1 ? root.current-tab : index;
@@ -2685,13 +3138,13 @@ export component AppWindow inherits Window {
                             spacing: 2px;
 
                             for it[i] in root.sidebar-items: Rectangle {
-                                height: it.kind == 0 || it.kind == 3 ? 26px : 30px;
+                                height: it.kind == 0 || it.kind == 3 || it.kind == 6 ? 26px : 30px;
                                 border-radius: 8px;
                                 border-width: 1px;
-                                border-color: it.active && it.kind != 0 && it.kind != 3
+                                border-color: it.active && it.kind != 0 && it.kind != 3 && it.kind != 6
                                     ? Theme.user-border
                                     : (side-touch.has-hover ? Theme.hover-bg : transparent);
-                                background: it.active && it.kind != 0 && it.kind != 3
+                                background: it.active && it.kind != 0 && it.kind != 3 && it.kind != 6
                                     ? Theme.row-active
                                     : (side-touch.has-hover ? Theme.row-hover : transparent);
                                 animate background { duration: 140ms; }
@@ -2729,11 +3182,12 @@ export component AppWindow inherits Window {
                                     height: parent.height;
                                     vertical-alignment: center;
                                     text: it.kind == 3 ? L10n.tr("Чаты")
-                                        : (it.title == "" ? L10n.tr("Новый чат") : it.title);
+                                        : (it.kind == 6 ? L10n.tr("Группы")
+                                        : (it.title == "" ? L10n.tr("Новый чат") : it.title));
                                     font-size: 11px;
-                                    font-weight: it.kind == 0 || it.kind == 3 ? 700 : 400;
+                                    font-weight: it.kind == 0 || it.kind == 3 || it.kind == 6 ? 700 : 400;
                                     overflow: elide;
-                                    color: it.active && it.kind != 0 && it.kind != 3 ? Theme.text : Theme.text-dim;
+                                    color: it.active && it.kind != 0 && it.kind != 3 && it.kind != 6 ? Theme.text : Theme.text-dim;
                                 }
 
                                 // «+» у проекта — новый чат внутри проекта
@@ -2794,8 +3248,37 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                // Кнопка удаления у чатов (внутри проекта и обычных)
-                                if it.kind == 1 || it.kind == 2: Rectangle {
+                                // «+» у заголовка «Группы» — мастер создания группы
+                                if it.kind == 6: Rectangle {
+                                    x: parent.width - 24px;
+                                    y: (parent.height - 18px) / 2;
+                                    width: 18px;
+                                    height: 18px;
+                                    border-radius: 5px;
+                                    background: side-groups-plus.has-hover ? Theme.chip-hover : transparent;
+                                    visible: side-touch.has-hover;
+                                    animate background { duration: 140ms; }
+
+                                    side-groups-plus := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.open-group-wizard(); }
+                                    }
+
+                                    Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: "+";
+                                        font-size: 12px;
+                                        font-weight: 700;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        color: side-groups-plus.has-hover ? Theme.copper-light : Theme.text-dim;
+                                        animate color { duration: 140ms; }
+                                    }
+                                }
+
+                                // Кнопка удаления у чатов (внутри проекта и обычных) и у групп
+                                if it.kind == 1 || it.kind == 2 || it.kind == 7: Rectangle {
                                     x: parent.width - 24px;
                                     y: (parent.height - 18px) / 2;
                                     width: 18px;
@@ -2807,7 +3290,11 @@ export component AppWindow inherits Window {
 
                                     side-del-touch := TouchArea {
                                         mouse-cursor: pointer;
-                                        clicked => { root.delete-chat(it.kind, it.index); }
+                                        clicked => {
+                                            it.kind == 7
+                                                ? root.delete-group(it.index)
+                                                : root.delete-chat(it.kind, it.index);
+                                        }
                                     }
 
                                     XIcon {
@@ -2983,7 +3470,7 @@ export component AppWindow inherits Window {
             wv := WelcomeView {
                 width: 100%;
                 height: 100%;
-                visible: !root.settings-open;
+                visible: !root.settings-open && !root.group-mode;
                 current-tab: root.current-tab;
                 set-tab(index) => { root.set-tab(index); }
                 selected-model: root.selected-model;
@@ -2994,6 +3481,19 @@ export component AppWindow inherits Window {
                 select-model(value) => { root.selected-model = value; }
                 send-message(text) => { root.send-message(text); }
                 download-request(f, c) => { root.download-file(f, c); }
+            }
+
+            gv := GroupView {
+                width: 100%;
+                height: 100%;
+                visible: root.group-mode && !root.settings-open;
+                group-name: root.group-name;
+                group-history: root.group-history;
+                group-members: root.group-members;
+                group-generating: root.group-generating;
+                send-group-message(text) => { root.send-group-message(text); }
+                stop-group-discussion => { root.stop-group-discussion(); }
+                delete-group => { root.delete-group(root.active-group-index); }
             }
 
             if root.settings-open: SettingsView {
@@ -3288,6 +3788,201 @@ export component AppWindow inherits Window {
                             label: L10n.tr("Создать проект");
                             clicked => { root.wizard-advance(); }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // ===== Мастер создания группы =====
+    if root.group-wizard-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000080;
+
+        TouchArea { }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 460px;
+            height: 430px;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.menu-border;
+            background: Theme.card;
+            clip: true;
+
+            VerticalLayout {
+                x: 18px;
+                y: 16px;
+                width: parent.width - 36px;
+                height: parent.height - 32px;
+                spacing: 10px;
+
+                Text {
+                    text: L10n.tr("Создание группы");
+                    font-size: 15px;
+                    font-weight: 700;
+                    color: Theme.copper-light;
+                }
+
+                Text {
+                    text: L10n.tr("Название группы");
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text-dim;
+                }
+
+                FieldInput {
+                    placeholder: L10n.tr("Введите название группы");
+                    text <=> root.group-wizard-name;
+                }
+
+                Text {
+                    text: L10n.tr("Участники (подключённые модели)");
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text-dim;
+                }
+
+                Rectangle {
+                    height: 130px;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.row-bg;
+                    clip: true;
+
+                    Flickable {
+                        width: 100%;
+                        height: 100%;
+                        content-width: self.width;
+                        content-height: max(self.height, gcheck-col.preferred-height);
+
+                        gcheck-col := VerticalLayout {
+                            padding: 6px;
+                            spacing: 2px;
+
+                            for cm[i] in root.group-check-models: Rectangle {
+                                height: 26px;
+                                border-radius: 6px;
+                                background: gcheck-touch.has-hover ? Theme.row-hover : transparent;
+                                animate background { duration: 140ms; }
+
+                                gcheck-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.group-toggle-model(i); }
+                                }
+
+                                Rectangle {
+                                    x: 6px;
+                                    y: (parent.height - 15px) / 2;
+                                    width: 15px;
+                                    height: 15px;
+                                    border-radius: 4px;
+                                    border-width: 1px;
+                                    border-color: cm.checked ? Theme.copper : Theme.stroke;
+                                    background: cm.checked ? Theme.copper : transparent;
+
+                                    Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: "✓";
+                                        font-size: 10px;
+                                        font-weight: 800;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        color: #150d07;
+                                        visible: cm.checked;
+                                    }
+                                }
+
+                                Text {
+                                    x: 28px;
+                                    width: parent.width - 90px;
+                                    height: parent.height;
+                                    vertical-alignment: center;
+                                    text: cm.name;
+                                    font-size: 11.5px;
+                                    overflow: elide;
+                                    color: Theme.text;
+                                }
+
+                                Text {
+                                    x: parent.width - 58px;
+                                    width: 52px;
+                                    height: parent.height;
+                                    vertical-alignment: center;
+                                    text: cm.local ? L10n.tr("локальная") : L10n.tr("облачная");
+                                    font-size: 9px;
+                                    horizontal-alignment: right;
+                                    color: cm.local ? Theme.copper-light : Theme.text-faint;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: L10n.tr("Системный промпт группы");
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: Theme.text-dim;
+                }
+
+                WizardArea {
+                    area-height: 80px;
+                    placeholder: L10n.tr("Общая тема, роль команды моделей, правила обсуждения...");
+                    text <=> root.group-wizard-prompt;
+                }
+
+                if root.group-wizard-error != "": Text {
+                    text: root.group-wizard-error;
+                    font-size: 11px;
+                    color: Theme.error;
+                    wrap: word-wrap;
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                HorizontalLayout {
+                    spacing: 10px;
+
+                    Rectangle {
+                        width: 100px;
+                        height: 32px;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: gw-cancel.has-hover ? Theme.copper : Theme.menu-border;
+                        background: gw-cancel.has-hover ? Theme.row-hover : Theme.row-bg;
+                        animate background { duration: 140ms; }
+
+                        gw-cancel := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.group-wizard-open = false; }
+                        }
+
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            text: L10n.tr("Отмена");
+                            font-size: 12px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            color: gw-cancel.has-hover ? Theme.text : Theme.text-dim;
+                            animate color { duration: 140ms; }
+                        }
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    CopperButton {
+                        width: 140px;
+                        height: 32px;
+                        label: L10n.tr("Создать группу");
+                        clicked => { root.create-group(); }
                     }
                 }
             }

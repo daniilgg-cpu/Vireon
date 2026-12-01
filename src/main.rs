@@ -501,6 +501,304 @@ const ASSISTANT_MARK: &str = "__assistant__";
 const ASSISTANT_TITLE: &str = "Ассистент";
 const ASSISTANT_PROMPT: &str = include_str!("../prompts/assistant.md");
 
+const GROUP_SILENCE_MARK: &str = "<NO_RESPONSE>";
+const GROUP_MAX_AUTO: usize = 10;
+const GROUP_PROMPT: &str = include_str!("../prompts/group.md");
+
+#[derive(Clone)]
+struct GroupMember {
+    id: String,
+    name: String,
+    model: String,
+    prompt: String,
+    color: usize,
+    local: bool,
+}
+
+#[derive(Clone)]
+struct GroupMsgData {
+    author: String,
+    name: String,
+    text: String,
+    ts: u64,
+    err: bool,
+    mentions: String,
+}
+
+#[derive(Clone)]
+struct GroupChat {
+    id: String,
+    name: String,
+    prompt: String,
+    members: Vec<GroupMember>,
+    messages: Vec<GroupMsgData>,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn group_uid(prefix: &str) -> String {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{prefix}{n:x}")
+}
+
+fn is_silence(text: &str) -> bool {
+    let t = text
+        .trim()
+        .trim_matches('`')
+        .trim()
+        .trim_matches('"')
+        .trim();
+    t == GROUP_SILENCE_MARK
+}
+
+struct Mentions {
+    indices: Vec<usize>,
+    all: bool,
+    names: Vec<String>,
+}
+
+fn parse_mentions(text: &str, members: &[GroupMember]) -> Mentions {
+    let lower: Vec<(usize, String)> = members
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (i, m.name.to_lowercase()))
+        .collect();
+    let mut all = false;
+    let mut indices: Vec<usize> = Vec::new();
+    for token in text.split_whitespace() {
+        let Some(rest) = token.strip_prefix('@') else {
+            continue;
+        };
+        let cleaned = rest.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'));
+        if cleaned.is_empty() {
+            continue;
+        }
+        let rl = cleaned.to_lowercase();
+        if rl == "all" {
+            all = true;
+            continue;
+        }
+        let mut best: Option<usize> = None;
+        for (i, name) in &lower {
+            if *name == rl {
+                best = Some(*i);
+                break;
+            }
+            if best.is_none() && rl.len() >= 3 && name.starts_with(&rl) {
+                best = Some(*i);
+            }
+        }
+        if let Some(i) = best {
+            if !indices.contains(&i) {
+                indices.push(i);
+            }
+        }
+    }
+    indices.sort_unstable();
+    let names = indices.iter().map(|&i| members[i].name.clone()).collect();
+    Mentions {
+        indices,
+        all,
+        names,
+    }
+}
+
+fn mentions_display(text: &str, members: &[GroupMember]) -> String {
+    let m = parse_mentions(text, members);
+    if m.all {
+        "@all".to_string()
+    } else {
+        m.names
+            .iter()
+            .map(|n| format!("@{n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn trailing_model_messages(msgs: &[GroupMsgData]) -> usize {
+    msgs.iter()
+        .rev()
+        .take_while(|m| m.author != "user" && !m.err)
+        .count()
+}
+
+fn group_request_messages(msgs: &[GroupMsgData], self_id: &str) -> Vec<(String, String)> {
+    msgs.iter()
+        .filter(|m| !m.err && !m.text.trim().is_empty())
+        .map(|m| {
+            if m.author == "user" {
+                ("user".to_string(), m.text.clone())
+            } else if m.author == self_id {
+                ("assistant".to_string(), m.text.clone())
+            } else {
+                ("user".to_string(), format!("{}: {}", m.name, m.text))
+            }
+        })
+        .collect()
+}
+
+fn build_group_system_prompt(
+    g: &GroupChat,
+    member: &GroupMember,
+    mention_disp: &str,
+    required: bool,
+    since_user: usize,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !member.prompt.trim().is_empty() {
+        parts.push(member.prompt.trim().to_string());
+    }
+    parts.push(GROUP_PROMPT.to_string());
+    let mut participants = String::from("Участники группы:\n");
+    for m in &g.members {
+        let mark = if m.id == member.id { " — это ты" } else { "" };
+        participants.push_str(&format!("- {} (модель: {}){}\n", m.name, m.model, mark));
+    }
+    parts.push(participants);
+    parts.push(format!("Твоё имя в группе: {}.", member.name));
+    parts.push(format!("Название группы: «{}».", g.name));
+    if !g.prompt.trim().is_empty() {
+        parts.push(format!(
+            "Системный промпт группы (общие правила команды): {}",
+            g.prompt.trim()
+        ));
+    }
+    if mention_disp.is_empty() {
+        parts.push("Последнее сообщение пользователя не содержит упоминаний.".to_string());
+    } else {
+        parts.push(format!(
+            "Последнее сообщение пользователя содержит упоминания: {mention_disp}."
+        ));
+    }
+    if required {
+        parts.push(
+            "Ты обязан ответить на последнее сообщение — молчание в этом случае запрещено."
+                .to_string(),
+        );
+    } else {
+        parts.push(format!(
+            "Ты можешь ответить или промолчать: для молчания верни в точности только {GROUP_SILENCE_MARK}."
+        ));
+    }
+    if since_user > 0 {
+        parts.push(format!(
+            "В текущем обсуждении уже {} сообщений моделей без пользователя (лимит {}).",
+            since_user, GROUP_MAX_AUTO
+        ));
+    }
+    parts.join("\n\n")
+}
+
+fn groups_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".local/share/vireon");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("groups.json"))
+}
+
+fn build_groups_doc(groups: &[GroupChat]) -> serde_json::Value {
+    serde_json::json!({
+        "groups": groups
+            .iter()
+            .map(|g| serde_json::json!({
+                "id": g.id,
+                "name": g.name,
+                "prompt": g.prompt,
+                "members": g.members.iter().map(|m| serde_json::json!({
+                    "id": m.id,
+                    "name": m.name,
+                    "model": m.model,
+                    "prompt": m.prompt,
+                    "color": m.color,
+                    "local": m.local,
+                })).collect::<Vec<serde_json::Value>>(),
+                "messages": g.messages.iter().map(|m| serde_json::json!({
+                    "author": m.author,
+                    "name": m.name,
+                    "text": m.text,
+                    "ts": m.ts,
+                    "err": m.err,
+                    "mentions": m.mentions,
+                })).collect::<Vec<serde_json::Value>>(),
+            }))
+            .collect::<Vec<serde_json::Value>>()
+    })
+}
+
+fn parse_groups_doc(doc: &serde_json::Value) -> Vec<GroupChat> {
+    let empty: Vec<serde_json::Value> = Vec::new();
+    let mut out = Vec::new();
+    for g in doc.get("groups").and_then(|g| g.as_array()).unwrap_or(&empty) {
+        let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let mut members = Vec::new();
+        for m in g.get("members").and_then(|m| m.as_array()).unwrap_or(&empty) {
+            let mname = m.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if mname.is_empty() {
+                continue;
+            }
+            members.push(GroupMember {
+                id: m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                name: mname,
+                model: m.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                prompt: m.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                color: m.get("color").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                local: m.get("local").and_then(|v| v.as_bool()).unwrap_or(false),
+            });
+        }
+        let mut messages = Vec::new();
+        for m in g.get("messages").and_then(|m| m.as_array()).unwrap_or(&empty) {
+            messages.push(GroupMsgData {
+                author: m.get("author").and_then(|v| v.as_str()).unwrap_or("user").to_string(),
+                name: m.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                text: m.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                ts: m.get("ts").and_then(|v| v.as_u64()).unwrap_or(0),
+                err: m.get("err").and_then(|v| v.as_bool()).unwrap_or(false),
+                mentions: m.get("mentions").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            });
+        }
+        out.push(GroupChat {
+            id: g.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            name,
+            prompt: g.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            members,
+            messages,
+        });
+    }
+    out
+}
+
+fn save_groups(groups: &[GroupChat]) {
+    let Some(path) = groups_file() else {
+        return;
+    };
+    let _ = std::fs::write(&path, build_groups_doc(groups).to_string());
+}
+
+fn load_groups() -> Vec<GroupChat> {
+    let Some(path) = groups_file() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    parse_groups_doc(&doc)
+}
+
 #[derive(Clone)]
 struct ChatSession {
     title: String,
@@ -688,6 +986,9 @@ fn refresh_sidebar(
     projects: &[Project],
     sessions: &[ChatSession],
     active_chat: usize,
+    groups: &[GroupChat],
+    active_group: i32,
+    group_mode: bool,
 ) {
     let mut items: Vec<SidebarItem> = Vec::new();
     // Системный чат «Ассистент» — вне плоского списка, над разделом «Проекты»
@@ -743,8 +1044,367 @@ fn refresh_sidebar(
             });
         }
     }
+    // Секция групповых чатов
+    items.push(SidebarItem {
+        kind: 6,
+        title: "Группы".into(),
+        index: -1,
+        active: false.into(),
+    });
+    for (gi, g) in groups.iter().enumerate() {
+        items.push(SidebarItem {
+            kind: 7,
+            title: g.name.clone().into(),
+            index: gi as i32,
+            active: (group_mode && gi as i32 == active_group).into(),
+        });
+    }
     ui.set_sidebar_items(ModelRc::from(Rc::new(VecModel::from(items))));
     ui.set_active_chat(active_chat as i32);
+}
+
+fn first_letter(name: &str) -> String {
+    name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".to_string())
+}
+
+fn load_group_into_ui(ui: &AppWindow, g: &GroupChat) {
+    ui.set_group_name(g.name.clone().into());
+    let msgs: Vec<GroupMsg> = g
+        .messages
+        .iter()
+        .map(|m| GroupMsg {
+            name: if m.author == "user" {
+                trs("Вы", "You").into()
+            } else {
+                m.name.clone().into()
+            },
+            letter: if m.author == "user" {
+                first_letter(&trs("Вы", "You"))
+            } else {
+                first_letter(&m.name)
+            }.into(),
+            color: if m.author == "user" { -1 } else {
+                g.members
+                    .iter()
+                    .find(|mem| mem.id == m.author)
+                    .map(|mem| mem.color as i32)
+                    .unwrap_or(0)
+            },
+            text: m.text.clone().into(),
+            is_user: m.author == "user",
+            err: m.err,
+            mentions: m.mentions.clone().into(),
+        })
+        .collect();
+    let model = ui.get_group_history();
+    if let Some(vm) = model.as_any().downcast_ref::<VecModel<GroupMsg>>() {
+        vm.set_vec(msgs);
+    }
+    let members: Vec<GroupMemberInfo> = g
+        .members
+        .iter()
+        .map(|m| GroupMemberInfo {
+            id: m.id.clone().into(),
+            name: m.name.clone().into(),
+            letter: first_letter(&m.name).into(),
+            model: m.model.clone().into(),
+            local: m.local,
+            color: m.color as i32,
+            status: 0,
+        })
+        .collect();
+    ui.set_group_members(ModelRc::from(Rc::new(VecModel::from(members))));
+    ui.set_group_content_y(0.0);
+}
+
+fn group_set_status(ui_weak: &slint::Weak<AppWindow>, member_id: &str, status: i32) {
+    let ui_weak = ui_weak.clone();
+    let member_id = member_id.to_string();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            let model = ui.get_group_members();
+            if let Some(vm) = model.as_any().downcast_ref::<VecModel<GroupMemberInfo>>() {
+                for i in 0..vm.row_count() {
+                    if let Some(mut row) = vm.row_data(i) {
+                        if row.id == member_id {
+                            row.status = status;
+                            vm.set_row_data(i, row);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn group_push_msg(ui_weak: &slint::Weak<AppWindow>, msg: GroupMsg) {
+    let ui_weak = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            let model = ui.get_group_history();
+            if let Some(vm) = model.as_any().downcast_ref::<VecModel<GroupMsg>>() {
+                vm.push(msg);
+            }
+            let ui_weak_s = ui.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(50), move || {
+                if let Some(ui) = ui_weak_s.upgrade() {
+                    if ui.get_opt_auto_scroll() {
+                        let view = ui.get_group_view_height();
+                        let content = ui.get_group_content_height();
+                        ui.set_group_content_y((view - content).min(0.0));
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn append_group_message(
+    groups: &Arc<Mutex<Vec<GroupChat>>>,
+    gi: usize,
+    msg: GroupMsgData,
+) {
+    let mut gs = groups.lock().unwrap();
+    if let Some(g) = gs.get_mut(gi) {
+        g.messages.push(msg);
+    }
+    save_groups(&gs);
+}
+
+fn group_run_round(
+    groups: &Arc<Mutex<Vec<GroupChat>>>,
+    gi: usize,
+    members: &[GroupMember],
+    order: &[usize],
+    cfgs: &std::collections::HashMap<String, ModelCfg>,
+    stop: &std::sync::atomic::AtomicBool,
+    ui_weak: &slint::Weak<AppWindow>,
+    mention_disp: &str,
+    is_required: &dyn Fn(usize) -> bool,
+) -> usize {
+    let mut replies = 0usize;
+    for &mi in order {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let member = &members[mi];
+        let Some(cfg) = cfgs.get(&member.model) else {
+            let err_text = trs(
+                "Модель не подключена — добавьте её в настройках",
+                "Model is not connected — add it in Settings",
+            );
+            append_group_message(
+                groups,
+                gi,
+                GroupMsgData {
+                    author: member.id.clone(),
+                    name: member.name.clone(),
+                    text: err_text.clone(),
+                    ts: now_secs(),
+                    err: true,
+                    mentions: String::new(),
+                },
+            );
+            group_push_msg(
+                ui_weak,
+                GroupMsg {
+                    name: member.name.clone().into(),
+                    letter: first_letter(&member.name).into(),
+                    color: member.color as i32,
+                    text: err_text.into(),
+                    is_user: false,
+                    err: true,
+                    mentions: "".into(),
+                },
+            );
+            group_set_status(ui_weak, &member.id, 4);
+            continue;
+        };
+        group_set_status(ui_weak, &member.id, 1);
+        let (history_snapshot, sys_prompt) = {
+            let gs = groups.lock().unwrap();
+            let Some(g) = gs.get(gi) else {
+                return replies;
+            };
+            let hist = group_request_messages(&g.messages, &member.id);
+            let sys = build_group_system_prompt(
+                g,
+                member,
+                mention_disp,
+                is_required(mi),
+                trailing_model_messages(&g.messages),
+            );
+            (hist, sys)
+        };
+        group_set_status(ui_weak, &member.id, 2);
+        let result = request_chat(cfg, &with_system_prompt(&history_snapshot, Some(&sys_prompt)));
+        match result {
+            Ok(answer) => {
+                let answer_clean = answer.trim().to_string();
+                if answer_clean.is_empty() || is_silence(&answer_clean) {
+                    group_set_status(ui_weak, &member.id, 0);
+                    continue;
+                }
+                let mentions_in = mentions_display(&answer_clean, members);
+                append_group_message(
+                    groups,
+                    gi,
+                    GroupMsgData {
+                        author: member.id.clone(),
+                        name: member.name.clone(),
+                        text: answer_clean.clone(),
+                        ts: now_secs(),
+                        err: false,
+                        mentions: mentions_in.clone(),
+                    },
+                );
+                group_push_msg(
+                    ui_weak,
+                    GroupMsg {
+                        name: member.name.clone().into(),
+                        letter: first_letter(&member.name).into(),
+                        color: member.color as i32,
+                        text: answer_clean.into(),
+                        is_user: false,
+                        err: false,
+                        mentions: mentions_in.into(),
+                    },
+                );
+                group_set_status(ui_weak, &member.id, 0);
+                replies += 1;
+            }
+            Err(e) => {
+                let err_text = trf("Ошибка: {}", "Error: {}", &[&e]);
+                append_group_message(
+                    groups,
+                    gi,
+                    GroupMsgData {
+                        author: member.id.clone(),
+                        name: member.name.clone(),
+                        text: err_text.clone(),
+                        ts: now_secs(),
+                        err: true,
+                        mentions: String::new(),
+                    },
+                );
+                group_push_msg(
+                    ui_weak,
+                    GroupMsg {
+                        name: member.name.clone().into(),
+                        letter: first_letter(&member.name).into(),
+                        color: member.color as i32,
+                        text: err_text.into(),
+                        is_user: false,
+                        err: true,
+                        mentions: "".into(),
+                    },
+                );
+                group_set_status(ui_weak, &member.id, 4);
+            }
+        }
+    }
+    replies
+}
+
+fn group_manager_run(
+    groups: Arc<Mutex<Vec<GroupChat>>>,
+    gi: usize,
+    cfgs: std::collections::HashMap<String, ModelCfg>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    ui_weak: slint::Weak<AppWindow>,
+) {
+    let members = {
+        let gs = groups.lock().unwrap();
+        match gs.get(gi) {
+            Some(g) => g.members.clone(),
+            None => return,
+        }
+    };
+    if members.is_empty() {
+        return;
+    }
+    let (mention_indices, all_flag, mention_disp) = {
+        let gs = groups.lock().unwrap();
+        match gs.get(gi) {
+            Some(g) => {
+                let last_user = g.messages.iter().rev().find(|m| m.author == "user");
+                match last_user {
+                    Some(m) => {
+                        let parsed = parse_mentions(&m.text, &members);
+                        (parsed.indices, parsed.all, m.mentions.clone())
+                    }
+                    None => (Vec::new(), false, String::new()),
+                }
+            }
+            None => (Vec::new(), false, String::new()),
+        }
+    };
+    let is_required = |mi: usize| all_flag || mention_indices.contains(&mi);
+
+    let mut order: Vec<usize> = Vec::new();
+    if all_flag {
+        order.extend(0..members.len());
+    } else {
+        order.extend(mention_indices.iter().copied());
+        for i in 0..members.len() {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+        }
+    }
+    group_run_round(
+        &groups,
+        gi,
+        &members,
+        &order,
+        &cfgs,
+        &stop,
+        &ui_weak,
+        &mention_disp,
+        &is_required,
+    );
+
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let since_user = {
+            let gs = groups.lock().unwrap();
+            match gs.get(gi) {
+                Some(g) => trailing_model_messages(&g.messages),
+                None => break,
+            }
+        };
+        if since_user >= GROUP_MAX_AUTO {
+            break;
+        }
+        let order_all: Vec<usize> = (0..members.len()).collect();
+        let replies = group_run_round(
+            &groups,
+            gi,
+            &members,
+            &order_all,
+            &cfgs,
+            &stop,
+            &ui_weak,
+            &mention_disp,
+            &|_| false,
+        );
+        if replies == 0 {
+            break;
+        }
+    }
+
+    for m in &members {
+        group_set_status(&ui_weak, &m.id, 0);
+    }
+    let ui_weak2 = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui_weak2.upgrade() {
+            ui.set_group_generating(false);
+        }
+    });
 }
 
 fn merge_system_prompts(parts: &[Option<String>]) -> Option<String> {
@@ -1250,6 +1910,17 @@ fn main() -> Result<(), slint::PlatformError> {
     let chat = Rc::new(VecModel::<ChatMsg>::default());
     ui.set_chat_history(ModelRc::from(chat.clone()));
 
+    let loaded_groups = load_groups();
+    let groups = Arc::new(Mutex::new(loaded_groups));
+    let active_group = Rc::new(std::cell::Cell::new(-1i32));
+    let group_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let group_chat_model = Rc::new(VecModel::<GroupMsg>::default());
+    ui.set_group_history(ModelRc::from(group_chat_model.clone()));
+    let group_members_model = Rc::new(VecModel::<GroupMemberInfo>::default());
+    ui.set_group_members(ModelRc::from(group_members_model.clone()));
+    let group_check_model = Rc::new(VecModel::<GroupCheckModel>::default());
+    ui.set_group_check_models(ModelRc::from(group_check_model.clone()));
+
     let (loaded_sessions, loaded_projects, loaded_active) = load_sessions();
     let sessions = Arc::new(Mutex::new(if loaded_sessions.is_empty() {
         vec![ChatSession {
@@ -1277,7 +1948,7 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         let cur = sessions.lock().unwrap()[active.get()].clone();
         load_chat_into_ui(&ui, &cur);
-        refresh_sidebar(&ui, &projects.lock().unwrap(), &sessions.lock().unwrap(), active.get());
+        refresh_sidebar(&ui, &projects.lock().unwrap(), &sessions.lock().unwrap(), active.get(), &groups.lock().unwrap(), -1, false);
     }
 
     let app_settings = Arc::new(Mutex::new(load_settings()));
@@ -1327,7 +1998,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let idx = sessions.lock().unwrap().len() - 1;
         active.set(idx);
         load_chat_into_ui(&ui, &sessions.lock().unwrap()[idx].clone());
-        refresh_sidebar(&ui, &projects.lock().unwrap(), &sessions.lock().unwrap(), idx);
+        refresh_sidebar(&ui, &projects.lock().unwrap(), &sessions.lock().unwrap(), idx, &groups.lock().unwrap(), -1, false);
         save_sessions(&sessions.lock().unwrap(), &projects.lock().unwrap(), idx);
     }
 
@@ -1335,8 +2006,13 @@ fn main() -> Result<(), slint::PlatformError> {
     let sessions_new = sessions.clone();
     let projects_new = projects.clone();
     let active_new = active.clone();
+    let groups_new = groups.clone();
+    let active_group_new = active_group.clone();
     ui.on_new_chat(move || {
         let ui = ui_weak.upgrade().unwrap();
+        active_group_new.set(-1);
+        ui.set_group_mode(false);
+        ui.set_active_group_index(-1);
         sessions_new.lock().unwrap().push(ChatSession {
             title: String::new(),
             messages: Vec::new(),
@@ -1349,7 +2025,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_chat_content_y(0.0);
         let cur = sessions_new.lock().unwrap()[idx].clone();
         load_chat_into_ui(&ui, &cur);
-        refresh_sidebar(&ui, &projects_new.lock().unwrap(), &sessions_new.lock().unwrap(), idx);
+        refresh_sidebar(&ui, &projects_new.lock().unwrap(), &sessions_new.lock().unwrap(), idx, &groups_new.lock().unwrap(), -1, false);
         save_sessions(&sessions_new.lock().unwrap(), &projects_new.lock().unwrap(), idx);
     });
 
@@ -1357,7 +2033,55 @@ fn main() -> Result<(), slint::PlatformError> {
     let sessions_sel = sessions.clone();
     let projects_sel = projects.clone();
     let active_sel = active.clone();
+    let groups_sel = groups.clone();
+    let active_group_sel = active_group.clone();
+    let groups_click = groups.clone();
+    let active_group_click = active_group.clone();
+    let models_click = models.clone();
     ui.on_sidebar_click(move |kind, index| {
+        if kind == 6 {
+            let ui = ui_weak.upgrade().unwrap();
+            let rows: Vec<GroupCheckModel> = models_click
+                .iter()
+                .map(|m| GroupCheckModel {
+                    name: m.name.clone(),
+                    local: m.local,
+                    checked: false,
+                })
+                .collect();
+            ui.set_group_check_models(ModelRc::from(Rc::new(VecModel::from(rows))));
+            ui.set_group_wizard_name("".into());
+            ui.set_group_wizard_prompt("".into());
+            ui.set_group_wizard_error("".into());
+            ui.set_group_wizard_open(true);
+            return;
+        }
+        if kind == 7 {
+            if index < 0 {
+                return;
+            }
+            let index = index as usize;
+            let g = {
+                let gs = groups_click.lock().unwrap();
+                gs.get(index).cloned()
+            };
+            let Some(g) = g else { return };
+            let ui = ui_weak.upgrade().unwrap();
+            active_group_click.set(index as i32);
+            ui.set_group_mode(true);
+            ui.set_active_group_index(index as i32);
+            load_group_into_ui(&ui, &g);
+            refresh_sidebar(
+                &ui,
+                &projects_sel.lock().unwrap(),
+                &sessions_sel.lock().unwrap(),
+                active_sel.get(),
+                &groups_click.lock().unwrap(),
+                index as i32,
+                true,
+            );
+            return;
+        }
         if index < 0 {
             return;
         }
@@ -1375,6 +2099,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 &projects_sel.lock().unwrap(),
                 &sessions_sel.lock().unwrap(),
                 active_sel.get(),
+                &groups_sel.lock().unwrap(),
+                active_group_sel.get(),
+                ui.get_group_mode(),
             );
             save_sessions(
                 &sessions_sel.lock().unwrap(),
@@ -1390,6 +2117,9 @@ fn main() -> Result<(), slint::PlatformError> {
             return;
         }
         let ui = ui_weak.upgrade().unwrap();
+        active_group_sel.set(-1);
+        ui.set_group_mode(false);
+        ui.set_active_group_index(-1);
         active_sel.set(index);
         ui.set_generating(false);
         ui.set_status("".into());
@@ -1401,6 +2131,9 @@ fn main() -> Result<(), slint::PlatformError> {
             &projects_sel.lock().unwrap(),
             &sessions_sel.lock().unwrap(),
             index,
+            &groups_sel.lock().unwrap(),
+            -1,
+            false,
         );
         save_sessions(
             &sessions_sel.lock().unwrap(),
@@ -1412,6 +2145,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let sessions_del = sessions.clone();
     let projects_del = projects.clone();
     let active_del = active.clone();
+    let groups_del = groups.clone();
+    let active_group_del = active_group.clone();
     let ui_weak_del = ui.as_weak();
     ui.on_delete_chat(move |kind, index| {
         if (kind != 1 && kind != 2) || index < 0 {
@@ -1440,6 +2175,9 @@ fn main() -> Result<(), slint::PlatformError> {
         drop(st);
         active_del.set(new_active);
         let ui = ui_weak_del.upgrade().unwrap();
+        active_group_del.set(-1);
+        ui.set_group_mode(false);
+        ui.set_active_group_index(-1);
         ui.set_generating(false);
         ui.set_status("".into());
         ui.set_chat_content_y(0.0);
@@ -1450,6 +2188,9 @@ fn main() -> Result<(), slint::PlatformError> {
             &projects_del.lock().unwrap(),
             &sessions_del.lock().unwrap(),
             new_active,
+            &groups_del.lock().unwrap(),
+            -1,
+            false,
         );
         save_sessions(
             &sessions_del.lock().unwrap(),
@@ -1462,6 +2203,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let sessions_pchat = sessions.clone();
     let projects_pchat = projects.clone();
     let active_pchat = active.clone();
+    let groups_pchat = groups.clone();
+    let active_group_pchat = active_group.clone();
     ui.on_new_project_chat(move |project_index| {
         if project_index < 0 {
             return;
@@ -1488,6 +2231,9 @@ fn main() -> Result<(), slint::PlatformError> {
         });
         let idx = sessions_pchat.lock().unwrap().len() - 1;
         active_pchat.set(idx);
+        active_group_pchat.set(-1);
+        ui.set_group_mode(false);
+        ui.set_active_group_index(-1);
         ui.set_generating(false);
         ui.set_status("".into());
         ui.set_chat_content_y(0.0);
@@ -1500,6 +2246,9 @@ fn main() -> Result<(), slint::PlatformError> {
             &projects_pchat.lock().unwrap(),
             &sessions_pchat.lock().unwrap(),
             idx,
+            &groups_pchat.lock().unwrap(),
+            -1,
+            false,
         );
         save_sessions(
             &sessions_pchat.lock().unwrap(),
@@ -1512,6 +2261,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let projects_wiz = projects.clone();
     let sessions_wiz = sessions.clone();
     let active_wiz = active.clone();
+    let groups_wiz = groups.clone();
+    let active_group_wiz = active_group.clone();
     ui.on_pick_project_folder(move || ask_dir_path()
         .map(|p| p.display().to_string())
         .unwrap_or_default()
@@ -1565,6 +2316,9 @@ fn main() -> Result<(), slint::PlatformError> {
         });
         let idx = sessions_wiz.lock().unwrap().len() - 1;
         active_wiz.set(idx);
+        active_group_wiz.set(-1);
+        ui.set_group_mode(false);
+        ui.set_active_group_index(-1);
         ui.set_generating(false);
         ui.set_status("".into());
         ui.set_chat_content_y(0.0);
@@ -1572,7 +2326,7 @@ fn main() -> Result<(), slint::PlatformError> {
             &ui,
             &ChatSession { title: String::new(), messages: Vec::new(), project: pname },
         );
-        refresh_sidebar(&ui, &projects_wiz.lock().unwrap(), &sessions_wiz.lock().unwrap(), idx);
+        refresh_sidebar(&ui, &projects_wiz.lock().unwrap(), &sessions_wiz.lock().unwrap(), idx, &groups_wiz.lock().unwrap(), -1, false);
         save_sessions(&sessions_wiz.lock().unwrap(), &projects_wiz.lock().unwrap(), idx);
         ui.set_wizard_open(false);
         ui.set_wizard_step(0);
@@ -1793,6 +2547,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let projects_send = projects.clone();
     let active_send = active.clone();
     let settings_send = app_settings.clone();
+    let groups_send = groups.clone();
+    let active_group_send = active_group.clone();
     ui.on_send_message(move |text| {
         let ui = ui_weak.upgrade().unwrap();
         let text = text.trim().to_string();
@@ -1852,7 +2608,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 code_lines: empty_code_lines(),
             }]))),
         });
-        refresh_sidebar(&ui, &projects_send.lock().unwrap(), &sessions_send.lock().unwrap(), send_idx);
+        refresh_sidebar(&ui, &projects_send.lock().unwrap(), &sessions_send.lock().unwrap(), send_idx, &groups_send.lock().unwrap(), active_group_send.get(), ui.get_group_mode());
         save_sessions(&sessions_send.lock().unwrap(), &projects_send.lock().unwrap(), send_idx);
         ui.set_generating(true);
         ui.set_status(trf("Отправка запроса к {}...", "Sending request to {}...", &[&cfg.name]).into());
@@ -1892,6 +2648,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         let sessions_answer = sessions_send.clone();
         let projects_answer = projects_send.clone();
+        let groups_answer = groups_send.clone();
         thread::spawn(move || {
             let result = request_chat(&cfg, &msgs);
             let _ = slint::invoke_from_event_loop(move || {
@@ -1917,7 +2674,15 @@ fn main() -> Result<(), slint::PlatformError> {
                                     });
                                 }
                             }
-                            refresh_sidebar(&ui, &projects_answer.lock().unwrap(), &sessions_answer.lock().unwrap(), active_now);
+                            refresh_sidebar(
+                                &ui,
+                                &projects_answer.lock().unwrap(),
+                                &sessions_answer.lock().unwrap(),
+                                active_now,
+                                &groups_answer.lock().unwrap(),
+                                ui.get_active_group_index(),
+                                ui.get_group_mode(),
+                            );
                             save_sessions(&sessions_answer.lock().unwrap(), &projects_answer.lock().unwrap(), active_now);
                             ui.set_status("".into());
                         }
@@ -2034,6 +2799,267 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    let ui_weak = ui.as_weak();
+    let models_gwiz = models.clone();
+    ui.on_open_group_wizard(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let rows: Vec<GroupCheckModel> = models_gwiz
+            .iter()
+            .map(|m| GroupCheckModel {
+                name: m.name.clone(),
+                local: m.local,
+                checked: false,
+            })
+            .collect();
+        ui.set_group_check_models(ModelRc::from(Rc::new(VecModel::from(rows))));
+        ui.set_group_wizard_name("".into());
+        ui.set_group_wizard_prompt("".into());
+        ui.set_group_wizard_error("".into());
+        ui.set_group_wizard_open(true);
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_group_toggle_model(move |index| {
+        let ui = ui_weak.upgrade().unwrap();
+        let model_rc = ui.get_group_check_models();
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<GroupCheckModel>>()
+        else {
+            return;
+        };
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        if index >= vec_model.row_count() {
+            return;
+        }
+        let mut row = vec_model.row_data(index).unwrap();
+        row.checked = !row.checked;
+        vec_model.set_row_data(index, row);
+    });
+
+    let ui_weak = ui.as_weak();
+    let groups_create = groups.clone();
+    let active_group_create = active_group.clone();
+    let models_create = models.clone();
+    let settings_create = app_settings.clone();
+    let projects_create = projects.clone();
+    let sessions_create = sessions.clone();
+    let active_create = active.clone();
+    ui.on_create_group(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let name = ui.get_group_wizard_name().trim().to_string();
+        if name.is_empty() {
+            ui.set_group_wizard_error(
+                trs("Укажите название группы", "Specify the group name").into(),
+            );
+            return;
+        }
+        let checked: Vec<String> = ui
+            .get_group_check_models()
+            .iter()
+            .filter(|c| c.checked)
+            .map(|c| c.name.to_string())
+            .collect();
+        if checked.is_empty() {
+            ui.set_group_wizard_error(
+                trs("Выберите хотя бы одну модель", "Select at least one model").into(),
+            );
+            return;
+        }
+        {
+            let gs = groups_create.lock().unwrap();
+            if gs.iter().any(|g| g.name == name) {
+                ui.set_group_wizard_error(
+                    trs(
+                        "Группа с таким названием уже существует",
+                        "A group with this name already exists",
+                    )
+                    .into(),
+                );
+                return;
+            }
+        }
+        let prompt = ui.get_group_wizard_prompt().to_string();
+        let members: Vec<GroupMember> = checked
+            .iter()
+            .enumerate()
+            .map(|(i, mname)| GroupMember {
+                id: group_uid("m"),
+                name: mname.clone(),
+                model: mname.clone(),
+                prompt: system_prompt_for(&settings_create.lock().unwrap(), mname)
+                    .unwrap_or_default(),
+                color: i % 8,
+                local: models_create
+                    .iter()
+                    .find(|m| m.name.as_str() == mname.as_str())
+                    .map(|m| m.local)
+                    .unwrap_or(false),
+            })
+            .collect();
+        groups_create.lock().unwrap().push(GroupChat {
+            id: group_uid("g"),
+            name: name.clone(),
+            prompt,
+            members,
+            messages: Vec::new(),
+        });
+        let gi = groups_create.lock().unwrap().len() - 1;
+        save_groups(&groups_create.lock().unwrap());
+        let g = groups_create.lock().unwrap()[gi].clone();
+        active_group_create.set(gi as i32);
+        ui.set_group_mode(true);
+        ui.set_active_group_index(gi as i32);
+        load_group_into_ui(&ui, &g);
+        refresh_sidebar(
+            &ui,
+            &projects_create.lock().unwrap(),
+            &sessions_create.lock().unwrap(),
+            active_create.get(),
+            &groups_create.lock().unwrap(),
+            gi as i32,
+            true,
+        );
+        ui.set_group_wizard_open(false);
+        ui.set_group_wizard_name("".into());
+        ui.set_group_wizard_prompt("".into());
+        ui.set_group_wizard_error("".into());
+    });
+
+    let ui_weak = ui.as_weak();
+    let groups_delg = groups.clone();
+    let active_group_delg = active_group.clone();
+    let stop_delg = group_stop.clone();
+    let projects_delg = projects.clone();
+    let sessions_delg = sessions.clone();
+    let active_delg = active.clone();
+    ui.on_delete_group(move |index| {
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        {
+            let mut gs = groups_delg.lock().unwrap();
+            if index >= gs.len() {
+                return;
+            }
+            gs.remove(index);
+            save_groups(&gs);
+        }
+        stop_delg.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ui = ui_weak.upgrade().unwrap();
+        if active_group_delg.get() == index as i32 || active_group_delg.get() >= groups_delg.lock().unwrap().len() as i32 {
+            active_group_delg.set(-1);
+            ui.set_group_mode(false);
+            ui.set_active_group_index(-1);
+        } else if active_group_delg.get() > index as i32 {
+            let new_index = active_group_delg.get() - 1;
+            active_group_delg.set(new_index);
+            ui.set_active_group_index(new_index);
+        }
+        ui.set_group_generating(false);
+        refresh_sidebar(
+            &ui,
+            &projects_delg.lock().unwrap(),
+            &sessions_delg.lock().unwrap(),
+            active_delg.get(),
+            &groups_delg.lock().unwrap(),
+            active_group_delg.get(),
+            ui.get_group_mode(),
+        );
+    });
+
+    let ui_weak = ui.as_weak();
+    let groups_gsend = groups.clone();
+    let active_group_gsend = active_group.clone();
+    let models_gsend = models.clone();
+    let stop_gsend = group_stop.clone();
+    ui.on_send_group_message(move |text| {
+        let ui = ui_weak.upgrade().unwrap();
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let gi = active_group_gsend.get();
+        if gi < 0 {
+            return;
+        }
+        let gi = gi as usize;
+        let (members, mention_disp) = {
+            let mut gs = groups_gsend.lock().unwrap();
+            if gi >= gs.len() {
+                return;
+            }
+            let g = &mut gs[gi];
+            let parsed = parse_mentions(&text, &g.members);
+            let disp = if parsed.all {
+                "@all".to_string()
+            } else {
+                parsed
+                    .names
+                    .iter()
+                    .map(|n| format!("@{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            g.messages.push(GroupMsgData {
+                author: "user".to_string(),
+                name: String::new(),
+                text: text.clone(),
+                ts: now_secs(),
+                err: false,
+                mentions: disp.clone(),
+            });
+            (g.members.clone(), disp)
+        };
+        save_groups(&groups_gsend.lock().unwrap());
+        group_push_msg(
+            &ui_weak,
+            GroupMsg {
+                name: trs("Вы", "You").into(),
+                letter: first_letter(&trs("Вы", "You")).into(),
+                color: -1,
+                text: text.clone().into(),
+                is_user: true,
+                err: false,
+                mentions: mention_disp.clone().into(),
+            },
+        );
+        let cfgs: std::collections::HashMap<String, ModelCfg> = models_gsend
+            .iter()
+            .map(|m| {
+                (
+                    m.name.to_string(),
+                    ModelCfg {
+                        name: m.name.to_string(),
+                        url: m.url.to_string(),
+                        key: m.key.to_string(),
+                    },
+                )
+            })
+            .collect();
+        if !members.is_empty() {
+            ui.set_group_generating(true);
+            stop_gsend.store(false, std::sync::atomic::Ordering::Relaxed);
+            let groups_mgr = groups_gsend.clone();
+            let stop_mgr = stop_gsend.clone();
+            let ui_weak_mgr = ui_weak.clone();
+            thread::spawn(move || {
+                group_manager_run(groups_mgr, gi, cfgs, stop_mgr, ui_weak_mgr);
+            });
+        }
+    });
+
+    let stop_gstop = group_stop.clone();
+    let ui_weak = ui.as_weak();
+    ui.on_stop_group_discussion(move || {
+        stop_gstop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_group_generating(false);
+        }
+    });
+
     ui.run()
 }
 
@@ -2131,5 +3157,197 @@ mod tests {
         let lines = highlight_code("let s = \"ok\";", "rust");
         assert_eq!(lines[0].text, "let s = \"ok\";");
         assert_eq!(lines[0].kind, 0);
+    }
+
+    fn test_members() -> Vec<GroupMember> {
+        vec![
+            GroupMember {
+                id: "m1".into(),
+                name: "Gemini".into(),
+                model: "gemini".into(),
+                prompt: String::new(),
+                color: 0,
+                local: false,
+            },
+            GroupMember {
+                id: "m2".into(),
+                name: "Локал".into(),
+                model: "llama3".into(),
+                prompt: String::new(),
+                color: 1,
+                local: true,
+            },
+        ]
+    }
+
+    #[test]
+    fn parse_mentions_exact_prefix_and_all() {
+        let members = test_members();
+        let m = parse_mentions("Привет @Gemini, что скажешь?", &members);
+        assert_eq!(m.indices, vec![0]);
+        assert!(!m.all);
+
+        let m = parse_mentions("@gem, ответь", &members);
+        assert_eq!(m.indices, vec![0]);
+
+        let m = parse_mentions("@all собираемся", &members);
+        assert!(m.all);
+        assert!(m.indices.is_empty());
+
+        let m = parse_mentions("без упоминаний", &members);
+        assert!(!m.all);
+        assert!(m.indices.is_empty());
+
+        let m = parse_mentions("@Gemini @Локал @Gemini", &members);
+        assert_eq!(m.indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn silence_mark_detection() {
+        assert!(is_silence("<NO_RESPONSE>"));
+        assert!(is_silence("  <NO_RESPONSE>\n"));
+        assert!(is_silence("`<NO_RESPONSE>`"));
+        assert!(!is_silence("<no_response_extra>"));
+        assert!(!is_silence("Обычный ответ"));
+    }
+
+    #[test]
+    fn groups_json_roundtrip() {
+        let groups = vec![GroupChat {
+            id: "g1".into(),
+            name: "Команда".into(),
+            prompt: "Обсуждаем код".into(),
+            members: test_members(),
+            messages: vec![
+                GroupMsgData {
+                    author: "user".into(),
+                    name: String::new(),
+                    text: "Вопрос?".into(),
+                    ts: 42,
+                    err: false,
+                    mentions: "@all".into(),
+                },
+                GroupMsgData {
+                    author: "m1".into(),
+                    name: "Gemini".into(),
+                    text: "Ответ".into(),
+                    ts: 43,
+                    err: false,
+                    mentions: String::new(),
+                },
+            ],
+        }];
+        let doc = build_groups_doc(&groups);
+        let parsed = parse_groups_doc(&doc);
+        assert_eq!(parsed.len(), 1);
+        let g = &parsed[0];
+        assert_eq!(g.name, "Команда");
+        assert_eq!(g.prompt, "Обсуждаем код");
+        assert_eq!(g.members.len(), 2);
+        assert!(g.members[1].local);
+        assert_eq!(g.members[1].color, 1);
+        assert_eq!(g.messages.len(), 2);
+        assert_eq!(g.messages[0].mentions, "@all");
+        assert_eq!(g.messages[1].author, "m1");
+    }
+
+    #[test]
+    fn trailing_model_messages_counts_streak() {
+        let msgs = vec![
+            GroupMsgData {
+                author: "user".into(),
+                name: String::new(),
+                text: "в".into(),
+                ts: 0,
+                err: false,
+                mentions: String::new(),
+            },
+            GroupMsgData {
+                author: "m1".into(),
+                name: "A".into(),
+                text: "1".into(),
+                ts: 1,
+                err: false,
+                mentions: String::new(),
+            },
+            GroupMsgData {
+                author: "m2".into(),
+                name: "B".into(),
+                text: "2".into(),
+                ts: 2,
+                err: false,
+                mentions: String::new(),
+            },
+        ];
+        assert_eq!(trailing_model_messages(&msgs), 2);
+        let mut with_err = msgs.clone();
+        with_err.push(GroupMsgData {
+            author: "m1".into(),
+            name: "A".into(),
+            text: "ошибка".into(),
+            ts: 3,
+            err: true,
+            mentions: String::new(),
+        });
+        assert_eq!(trailing_model_messages(&with_err), 0);
+    }
+
+    #[test]
+    fn group_request_messages_labels_authors() {
+        let msgs = vec![
+            GroupMsgData {
+                author: "user".into(),
+                name: String::new(),
+                text: "вопрос".into(),
+                ts: 0,
+                err: false,
+                mentions: String::new(),
+            },
+            GroupMsgData {
+                author: "m1".into(),
+                name: "Gemini".into(),
+                text: "ответ Gemini".into(),
+                ts: 1,
+                err: false,
+                mentions: String::new(),
+            },
+            GroupMsgData {
+                author: "m2".into(),
+                name: "Локал".into(),
+                text: "ошибка".into(),
+                ts: 2,
+                err: true,
+                mentions: String::new(),
+            },
+        ];
+        let req = group_request_messages(&msgs, "m2");
+        assert_eq!(req.len(), 2);
+        assert_eq!(req[0], ("user".to_string(), "вопрос".to_string()));
+        assert_eq!(req[1], ("user".to_string(), "Gemini: ответ Gemini".to_string()));
+    }
+
+    #[test]
+    fn group_system_prompt_contains_context() {
+        let g = GroupChat {
+            id: "g1".into(),
+            name: "Команда".into(),
+            prompt: "Правила".into(),
+            members: test_members(),
+            messages: Vec::new(),
+        };
+        let member = &g.members[0];
+        let sys = build_group_system_prompt(&g, member, "@Локал", true, 3);
+        assert!(sys.contains("Gemini"));
+        assert!(sys.contains("это ты"));
+        assert!(sys.contains("обязан ответить"));
+        assert!(sys.contains("@Локал"));
+        assert!(sys.contains("Правила"));
+        assert!(sys.contains("сообщений моделей"));
+        assert!(sys.contains(GROUP_SILENCE_MARK));
+    }
+
+    #[test]
+    fn group_limit_constant_ready_for_tuning() {
+        assert_eq!(GROUP_MAX_AUTO, 10);
     }
 }
