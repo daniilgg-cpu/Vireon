@@ -1,0 +1,8 @@
+Package: vireon
+Version: 1.0.0
+Section: utils
+Priority: optional
+Architecture: amd64
+Maintainer: daniilgg-cpu <daniilgg130@gmail.com>
+Depends: libfontconfig1, libxkbcommon0, libgl1, libegl1, libxcb1, libx11-6
+Description: Vireon — универсальная AI-среда (локальные и облачные модели)
