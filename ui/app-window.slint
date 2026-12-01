@@ -1298,27 +1298,27 @@ component WelcomeView inherits Rectangle {
 
                         // Логотип со свечением
         Rectangle {
-            height: 190px;
+            height: 500px;
 
             Rectangle {
-                x: (parent.width - 320px) / 2;
-                width: 320px;
-                height: 190px;
+                x: (parent.width - 640px) / 2;
+                width: 640px;
+                height: 500px;
 
                 Rectangle {
-                    x: (parent.width - 296px) / 2;
-                    y: (parent.height - 176px) / 2;
-                    width: 296px;
-                    height: 176px;
-                    border-radius: 88px;
+                    x: (parent.width - 600px) / 2;
+                    y: (parent.height - 460px) / 2;
+                    width: 600px;
+                    height: 460px;
+                    border-radius: 230px;
                     background: @radial-gradient(circle, Theme.glow-ring 0%, Theme.glow-ring-0 70%);
                 }
                 Image {
                     source: root.theme-id >= 2 ? @image-url("images/sakura-logo.png") : @image-url("images/jemchug-logo.png");
-                    x: (parent.width - 140px) / 2;
-                    y: (parent.height - 140px) / 2;
-                    width: 140px;
-                    height: 140px;
+                    x: (parent.width - 420px) / 2;
+                    y: (parent.height - 420px) / 2;
+                    width: 420px;
+                    height: 420px;
                     image-fit: contain;
                 }
             }
