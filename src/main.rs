@@ -409,6 +409,37 @@ fn downloads_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
+fn ask_dir_path() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--directory",
+            "--title=Выбор папки проекта",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+            return None;
+        }
+    }
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getexistingdirectory", std::env::var("HOME").unwrap_or_default().as_str()])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    None
+}
+
 fn ask_save_path(fname: &str) -> Option<PathBuf> {
     let suggested = downloads_dir().join(fname);
     if let Ok(out) = Command::new("zenity")
@@ -466,10 +497,452 @@ fn ask_save_path(fname: &str) -> Option<PathBuf> {
     Some(target)
 }
 
+const ASSISTANT_MARK: &str = "__assistant__";
+const ASSISTANT_TITLE: &str = "Ассистент";
+const ASSISTANT_PROMPT: &str = include_str!("../prompts/assistant.md");
+
+const GROUP_SILENCE_MARK: &str = "<NO_RESPONSE>";
+const GROUP_MAX_AUTO: usize = 10;
+const GROUP_PROMPT: &str = include_str!("../prompts/group.md");
+
+#[derive(Clone)]
+struct GroupMember {
+    id: String,
+    name: String,
+    model: String,
+    prompt: String,
+    color: usize,
+    local: bool,
+}
+
+#[derive(Clone, Default)]
+struct GroupMsgData {
+    author: String,
+    name: String,
+    text: String,
+    ts: u64,
+    err: bool,
+    mentions: String,
+    private_to: String,
+    offer: bool,
+    likes: i32,
+    dislikes: i32,
+}
+
+#[derive(Clone)]
+struct GroupChat {
+    id: String,
+    name: String,
+    prompt: String,
+    members: Vec<GroupMember>,
+    messages: Vec<GroupMsgData>,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn group_uid(prefix: &str) -> String {
+    let n = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{prefix}{n:x}")
+}
+
+fn friendly_model_name(model: &str) -> String {
+    let s = model.rsplit('/').next().unwrap_or(model);
+    let s = s.strip_suffix("-latest").or_else(|| s.strip_suffix(":latest")).unwrap_or(s);
+    let mut out = String::new();
+    for part in s
+        .split(|c: char| c == '-' || c == '_' || c == '.' || c == ':')
+        .filter(|p| !p.is_empty())
+    {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut cs = part.chars();
+        if let Some(f) = cs.next() {
+            out.extend(f.to_uppercase());
+            out.push_str(cs.as_str());
+        }
+    }
+    if out.trim().is_empty() {
+        model.to_string()
+    } else {
+        out
+    }
+}
+
+enum GroupCommand {
+    Normal,
+    Private {
+        target: String,
+        body: String,
+    },
+    Offer {
+        body: String,
+    },
+}
+
+fn parse_group_command(raw: &str) -> GroupCommand {
+    let t = raw.trim();
+    let lower = t.to_lowercase();
+    if lower == "/private" || lower.starts_with("/private ") {
+        let rest = t["/private".len()..].trim();
+        let mut target = String::new();
+        let mut body_parts: Vec<&str> = Vec::new();
+        let mut found = false;
+        for token in rest.split_whitespace() {
+            if !found && token.starts_with('@') && token.len() > 1 {
+                let cleaned = token[1..]
+                    .trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'));
+                if !cleaned.is_empty() {
+                    target = cleaned.to_string();
+                    found = true;
+                    continue;
+                }
+            }
+            body_parts.push(token);
+        }
+        let body = if found {
+            body_parts.join(" ")
+        } else {
+            rest.to_string()
+        };
+        return GroupCommand::Private { target, body };
+    }
+    if lower == "/offer" || lower.starts_with("/offer ") {
+        let rest = t["/offer".len()..].trim();
+        return GroupCommand::Offer {
+            body: rest.to_string(),
+        };
+    }
+    GroupCommand::Normal
+}
+
+fn parse_vote(answer: &str) -> Option<bool> {
+    let t = answer.trim().trim_matches('`').trim_matches('"').trim();
+    let first = t.chars().next()?;
+    match first {
+        '+' => Some(true),
+        '-' => Some(false),
+        _ => {
+            let l = t.to_lowercase();
+            if l.starts_with("дизлайк") || l.starts_with("dislike") || l.starts_with('👎') {
+                Some(false)
+            } else if l.starts_with("лайк") || l.starts_with("like") || l.starts_with('👍') {
+                Some(true)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn is_silence(text: &str) -> bool {
+    let t = text
+        .trim()
+        .trim_matches('`')
+        .trim()
+        .trim_matches('"')
+        .trim();
+    t == GROUP_SILENCE_MARK
+}
+
+struct Mentions {
+    indices: Vec<usize>,
+    all: bool,
+    names: Vec<String>,
+}
+
+fn parse_mentions(text: &str, members: &[GroupMember]) -> Mentions {
+    let lower: Vec<(usize, String)> = members
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (i, m.name.to_lowercase()))
+        .collect();
+    let mut all = false;
+    let mut indices: Vec<usize> = Vec::new();
+    for token in text.split_whitespace() {
+        let Some(rest) = token.strip_prefix('@') else {
+            continue;
+        };
+        let cleaned = rest.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-'));
+        if cleaned.is_empty() {
+            continue;
+        }
+        let rl = cleaned.to_lowercase();
+        if rl == "all" {
+            all = true;
+            continue;
+        }
+        let mut best: Option<usize> = None;
+        for (i, name) in &lower {
+            if *name == rl {
+                best = Some(*i);
+                break;
+            }
+            if best.is_none() && rl.len() >= 3 && name.starts_with(&rl) {
+                best = Some(*i);
+            }
+        }
+        if let Some(i) = best {
+            if !indices.contains(&i) {
+                indices.push(i);
+            }
+        }
+    }
+    indices.sort_unstable();
+    let names = indices.iter().map(|&i| members[i].name.clone()).collect();
+    Mentions {
+        indices,
+        all,
+        names,
+    }
+}
+
+fn mentions_display(text: &str, members: &[GroupMember]) -> String {
+    let m = parse_mentions(text, members);
+    if m.all {
+        "@all".to_string()
+    } else {
+        m.names
+            .iter()
+            .map(|n| format!("@{n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn trailing_model_messages(msgs: &[GroupMsgData]) -> usize {
+    msgs.iter()
+        .rev()
+        .take_while(|m| m.author != "user" && !m.err)
+        .count()
+}
+
+fn group_request_messages(
+    msgs: &[GroupMsgData],
+    self_id: &str,
+    self_name: &str,
+) -> Vec<(String, String)> {
+    msgs.iter()
+        .filter(|m| !m.err && !m.text.trim().is_empty())
+        .filter(|m| m.private_to.is_empty() || m.private_to == self_name)
+        .map(|m| {
+            let text = if m.offer {
+                format!("Предложение: {}", m.text)
+            } else {
+                m.text.clone()
+            };
+            if m.author == "user" {
+                ("user".to_string(), text)
+            } else if m.author == self_id {
+                ("assistant".to_string(), text)
+            } else {
+                ("user".to_string(), format!("{}: {}", m.name, text))
+            }
+        })
+        .collect()
+}
+
+fn build_group_vote_prompt(g: &GroupChat, member: &GroupMember) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !member.prompt.trim().is_empty() {
+        parts.push(member.prompt.trim().to_string());
+    }
+    parts.push(format!(
+        "Ты участник группового чата «{}». Твоё имя в группе: {}.",
+        g.name, member.name
+    ));
+    if !g.prompt.trim().is_empty() {
+        parts.push(format!("Общая тема группы: {}", g.prompt.trim()));
+    }
+    parts.push(
+        "Пользователь предложил идею командой /offer. Оцени её: ответь ровно одним символом '+' (согласен с предложением) или '-' (не согласен или предложение нужно обсудить). Никакого другого текста в ответе быть не должно.".to_string(),
+    );
+    parts.join("\n\n")
+}
+
+fn build_group_system_prompt(
+    g: &GroupChat,
+    member: &GroupMember,
+    mention_disp: &str,
+    required: bool,
+    since_user: usize,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !member.prompt.trim().is_empty() {
+        parts.push(member.prompt.trim().to_string());
+    }
+    parts.push(GROUP_PROMPT.to_string());
+    let mut participants = String::from("Участники группы:\n");
+    for m in &g.members {
+        let mark = if m.id == member.id { " — это ты" } else { "" };
+        participants.push_str(&format!("- {} (модель: {}){}\n", m.name, m.model, mark));
+    }
+    parts.push(participants);
+    parts.push(format!("Твоё имя в группе: {}.", member.name));
+    parts.push(format!("Название группы: «{}».", g.name));
+    if !g.prompt.trim().is_empty() {
+        parts.push(format!(
+            "Системный промпт группы (общие правила команды): {}",
+            g.prompt.trim()
+        ));
+    }
+    if mention_disp.is_empty() {
+        parts.push("Последнее сообщение пользователя не содержит упоминаний.".to_string());
+    } else {
+        parts.push(format!(
+            "Последнее сообщение пользователя содержит упоминания: {mention_disp}."
+        ));
+    }
+    if required {
+        parts.push(
+            "Ты обязан ответить на последнее сообщение — молчание в этом случае запрещено."
+                .to_string(),
+        );
+    } else {
+        parts.push(format!(
+            "Ты можешь ответить или промолчать: для молчания верни в точности только {GROUP_SILENCE_MARK}."
+        ));
+    }
+    if since_user > 0 {
+        parts.push(format!(
+            "В текущем обсуждении уже {} сообщений моделей без пользователя (лимит {}).",
+            since_user, GROUP_MAX_AUTO
+        ));
+    }
+    parts.join("\n\n")
+}
+
+fn groups_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".local/share/vireon");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("groups.json"))
+}
+
+fn build_groups_doc(groups: &[GroupChat]) -> serde_json::Value {
+    serde_json::json!({
+        "groups": groups
+            .iter()
+            .map(|g| serde_json::json!({
+                "id": g.id,
+                "name": g.name,
+                "prompt": g.prompt,
+                "members": g.members.iter().map(|m| serde_json::json!({
+                    "id": m.id,
+                    "name": m.name,
+                    "model": m.model,
+                    "prompt": m.prompt,
+                    "color": m.color,
+                    "local": m.local,
+                })).collect::<Vec<serde_json::Value>>(),
+                "messages": g.messages.iter().map(|m| serde_json::json!({
+                    "author": m.author,
+                    "name": m.name,
+                    "text": m.text,
+                    "ts": m.ts,
+                    "err": m.err,
+                    "mentions": m.mentions,
+                    "private_to": m.private_to,
+                    "offer": m.offer,
+                    "likes": m.likes,
+                    "dislikes": m.dislikes,
+                })).collect::<Vec<serde_json::Value>>(),
+            }))
+            .collect::<Vec<serde_json::Value>>()
+    })
+}
+
+fn parse_groups_doc(doc: &serde_json::Value) -> Vec<GroupChat> {
+    let empty: Vec<serde_json::Value> = Vec::new();
+    let mut out = Vec::new();
+    for g in doc.get("groups").and_then(|g| g.as_array()).unwrap_or(&empty) {
+        let name = g.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let mut members = Vec::new();
+        for m in g.get("members").and_then(|m| m.as_array()).unwrap_or(&empty) {
+            let mname = m.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if mname.is_empty() {
+                continue;
+            }
+            members.push(GroupMember {
+                id: m.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                name: mname,
+                model: m.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                prompt: m.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                color: m.get("color").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+                local: m.get("local").and_then(|v| v.as_bool()).unwrap_or(false),
+            });
+        }
+        let mut messages = Vec::new();
+        for m in g.get("messages").and_then(|m| m.as_array()).unwrap_or(&empty) {
+            messages.push(GroupMsgData {
+                author: m.get("author").and_then(|v| v.as_str()).unwrap_or("user").to_string(),
+                name: m.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                text: m.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                ts: m.get("ts").and_then(|v| v.as_u64()).unwrap_or(0),
+                err: m.get("err").and_then(|v| v.as_bool()).unwrap_or(false),
+                mentions: m.get("mentions").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                private_to: m.get("private_to").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                offer: m.get("offer").and_then(|v| v.as_bool()).unwrap_or(false),
+                likes: m.get("likes").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                dislikes: m.get("dislikes").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+            });
+        }
+        out.push(GroupChat {
+            id: g.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            name,
+            prompt: g.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            members,
+            messages,
+        });
+    }
+    out
+}
+
+fn save_groups(groups: &[GroupChat]) {
+    let Some(path) = groups_file() else {
+        return;
+    };
+    let _ = std::fs::write(&path, build_groups_doc(groups).to_string());
+}
+
+fn load_groups() -> Vec<GroupChat> {
+    let Some(path) = groups_file() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    parse_groups_doc(&doc)
+}
+
 #[derive(Clone)]
 struct ChatSession {
     title: String,
     messages: Vec<(String, String)>,
+    project: String,
+}
+
+#[derive(Clone)]
+struct Project {
+    name: String,
+    description: String,
+    instructions: String,
+    folder: String,
+    expanded: bool,
 }
 
 fn sessions_file() -> Option<PathBuf> {
@@ -479,7 +952,7 @@ fn sessions_file() -> Option<PathBuf> {
     Some(dir.join("sessions.json"))
 }
 
-fn save_sessions(sessions: &[ChatSession], active: usize) {
+fn save_sessions(sessions: &[ChatSession], projects: &[Project], active: usize) {
     let Some(path) = sessions_file() else {
         return;
     };
@@ -488,6 +961,7 @@ fn save_sessions(sessions: &[ChatSession], active: usize) {
         .map(|s| {
             serde_json::json!({
                 "title": s.title,
+                "project": s.project,
                 "messages": s
                     .messages
                     .iter()
@@ -496,26 +970,43 @@ fn save_sessions(sessions: &[ChatSession], active: usize) {
             })
         })
         .collect();
-    let doc = serde_json::json!({ "active": active, "chats": chats });
+    let projs: Vec<serde_json::Value> = projects
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "name": p.name,
+                "description": p.description,
+                "instructions": p.instructions,
+                "folder": p.folder,
+                "expanded": p.expanded,
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({ "active": active, "projects": projs, "chats": chats });
     let _ = std::fs::write(&path, doc.to_string());
 }
 
-fn load_sessions() -> (Vec<ChatSession>, usize) {
+fn load_sessions() -> (Vec<ChatSession>, Vec<Project>, usize) {
     let empty: Vec<serde_json::Value> = Vec::new();
     let Some(path) = sessions_file() else {
-        return (Vec::new(), 0);
+        return (Vec::new(), Vec::new(), 0);
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
-        return (Vec::new(), 0);
+        return (Vec::new(), Vec::new(), 0);
     };
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return (Vec::new(), 0);
+        return (Vec::new(), Vec::new(), 0);
     };
     let mut out = Vec::new();
     for chat in doc.get("chats").and_then(|c| c.as_array()).unwrap_or(&empty) {
         let title = chat
             .get("title")
             .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string();
+        let project = chat
+            .get("project")
+            .and_then(|p| p.as_str())
             .unwrap_or("")
             .to_string();
         let mut messages = Vec::new();
@@ -535,10 +1026,24 @@ fn load_sessions() -> (Vec<ChatSession>, usize) {
                 pair[1].as_str().unwrap_or("").to_string(),
             ));
         }
-        out.push(ChatSession { title, messages });
+        out.push(ChatSession { title, messages, project });
+    }
+    let mut projects = Vec::new();
+    for pr in doc.get("projects").and_then(|p| p.as_array()).unwrap_or(&empty) {
+        let name = pr.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        projects.push(Project {
+            name,
+            description: pr.get("description").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            instructions: pr.get("instructions").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            folder: pr.get("folder").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            expanded: pr.get("expanded").and_then(|v| v.as_bool()).unwrap_or(false),
+        });
     }
     let active = doc.get("active").and_then(|a| a.as_u64()).unwrap_or(0) as usize;
-    (out, active)
+    (out, projects, active)
 }
 
 fn chat_title_from(text: &str) -> String {
@@ -568,9 +1073,6 @@ fn load_chat_into_ui(ui: &AppWindow, s: &ChatSession) {
             } else {
                 parse_markdown(content)
             },
-            agent_log: ModelRc::from(Rc::new(VecModel::from(Vec::<AgentLogLine>::new()))),
-            agent_status: "".into(),
-            agent_running: false,
         })
         .collect();
     let model = ui.get_chat_history();
@@ -579,15 +1081,662 @@ fn load_chat_into_ui(ui: &AppWindow, s: &ChatSession) {
     }
 }
 
-fn refresh_chat_list(ui: &AppWindow, sessions: &[ChatSession], active: usize) {
-    let rows: Vec<ChatSessionInfo> = sessions
+fn is_local_url(url: &str) -> bool {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(stripped) = authority.strip_prefix('[') {
+        stripped.split(']').next().unwrap_or(stripped)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    let host = host.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    if host == "::1" || !host.contains(['.', ':']) {
+        return true;
+    }
+    if host.contains(':') {
+        return host.starts_with("fe80") || host.starts_with("fc") || host.starts_with("fd");
+    }
+    let octets: Vec<Option<u8>> = host.split('.').map(|p| p.parse().ok()).collect();
+    if octets.len() == 4 && octets.iter().all(|o| o.is_some()) {
+        let o: Vec<u8> = octets.into_iter().flatten().collect();
+        return o[0] == 127
+            || o[0] == 10
+            || (o[0] == 192 && o[1] == 168)
+            || (o[0] == 172 && (16..=31).contains(&o[1]));
+    }
+    host.ends_with(".local") || host.ends_with(".lan")
+}
+
+fn refresh_sidebar(
+    ui: &AppWindow,
+    projects: &[Project],
+    sessions: &[ChatSession],
+    active_chat: usize,
+    groups: &[GroupChat],
+    active_group: i32,
+    group_mode: bool,
+) {
+    let mut items: Vec<SidebarItem> = Vec::new();
+    // Системный чат «Ассистент» — вне плоского списка, над разделом «Проекты»
+    let mut assistant_index: i32 = -1;
+    let mut assistant_active = false;
+    for (si, s) in sessions.iter().enumerate() {
+        if s.project == ASSISTANT_MARK {
+            assistant_index = si as i32;
+            assistant_active = si == active_chat;
+            break;
+        }
+    }
+    ui.set_assistant_index(assistant_index);
+    ui.set_assistant_active(assistant_active);
+    for (pi, p) in projects.iter().enumerate() {
+        let proj_active = sessions
+            .get(active_chat)
+            .map(|s| s.project == p.name)
+            .unwrap_or(false);
+        items.push(SidebarItem {
+            kind: 0,
+            title: p.name.clone().into(),
+            index: pi as i32,
+            active: proj_active.into(),
+        });
+        if p.expanded {
+            for (si, s) in sessions.iter().enumerate() {
+                if s.project == p.name {
+                    items.push(SidebarItem {
+                        kind: 1,
+                        title: s.title.clone().into(),
+                        index: si as i32,
+                        active: (si == active_chat).into(),
+                    });
+                }
+            }
+        }
+    }
+    // Заголовок раздела обычных чатов
+    items.push(SidebarItem {
+        kind: 3,
+        title: "Чаты".into(),
+        index: -1,
+        active: false.into(),
+    });
+    for (si, s) in sessions.iter().enumerate() {
+        if s.project.is_empty() {
+            items.push(SidebarItem {
+                kind: 2,
+                title: s.title.clone().into(),
+                index: si as i32,
+                active: (si == active_chat).into(),
+            });
+        }
+    }
+    // Секция групповых чатов
+    items.push(SidebarItem {
+        kind: 6,
+        title: "Группы".into(),
+        index: -1,
+        active: false.into(),
+    });
+    for (gi, g) in groups.iter().enumerate() {
+        items.push(SidebarItem {
+            kind: 7,
+            title: g.name.clone().into(),
+            index: gi as i32,
+            active: (group_mode && gi as i32 == active_group).into(),
+        });
+    }
+    ui.set_sidebar_items(ModelRc::from(Rc::new(VecModel::from(items))));
+    ui.set_active_chat(active_chat as i32);
+}
+
+fn first_letter(name: &str) -> String {
+    name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".to_string())
+}
+
+fn load_group_into_ui(ui: &AppWindow, g: &GroupChat) {
+    ui.set_group_name(g.name.clone().into());
+    let msgs: Vec<GroupMsg> = g
+        .messages
         .iter()
-        .map(|s| ChatSessionInfo {
-            title: s.title.clone().into(),
+        .map(|m| GroupMsg {
+            name: if m.author == "user" {
+                trs("Вы", "You").into()
+            } else {
+                m.name.clone().into()
+            },
+            letter: if m.author == "user" {
+                first_letter(&trs("Вы", "You"))
+            } else {
+                first_letter(&m.name)
+            }.into(),
+            color: if m.author == "user" { -1 } else {
+                g.members
+                    .iter()
+                    .find(|mem| mem.id == m.author)
+                    .map(|mem| mem.color as i32)
+                    .unwrap_or(0)
+            },
+            text: m.text.clone().into(),
+            blocks: parse_markdown(&m.text),
+            is_user: m.author == "user",
+            err: m.err,
+            mentions: m.mentions.clone().into(),
+            private_to: m.private_to.clone().into(),
+            is_offer: m.offer,
+            likes: m.likes,
+            dislikes: m.dislikes,
         })
         .collect();
-    ui.set_chat_list(ModelRc::from(Rc::new(VecModel::from(rows))));
-    ui.set_active_chat(active as i32);
+    let model = ui.get_group_history();
+    if let Some(vm) = model.as_any().downcast_ref::<VecModel<GroupMsg>>() {
+        vm.set_vec(msgs);
+    }
+    let members: Vec<GroupMemberInfo> = g
+        .members
+        .iter()
+        .map(|m| GroupMemberInfo {
+            id: m.id.clone().into(),
+            name: m.name.clone().into(),
+            letter: first_letter(&m.name).into(),
+            model: m.model.clone().into(),
+            local: m.local,
+            color: m.color as i32,
+            status: 0,
+        })
+        .collect();
+    ui.set_group_members(ModelRc::from(Rc::new(VecModel::from(members))));
+    ui.set_group_content_y(0.0);
+}
+
+fn group_set_status(ui_weak: &slint::Weak<AppWindow>, member_id: &str, status: i32) {
+    let ui_weak = ui_weak.clone();
+    let member_id = member_id.to_string();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            let model = ui.get_group_members();
+            if let Some(vm) = model.as_any().downcast_ref::<VecModel<GroupMemberInfo>>() {
+                for i in 0..vm.row_count() {
+                    if let Some(mut row) = vm.row_data(i) {
+                        if row.id == member_id {
+                            row.status = status;
+                            vm.set_row_data(i, row);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+struct GroupMsgUi {
+    name: String,
+    letter: String,
+    color: i32,
+    text: String,
+    is_user: bool,
+    err: bool,
+    mentions: String,
+    private_to: String,
+    is_offer: bool,
+    likes: i32,
+    dislikes: i32,
+}
+
+fn group_push_msg(ui_weak: &slint::Weak<AppWindow>, msg: GroupMsgUi) {
+    let ui_weak = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            let item = GroupMsg {
+                name: msg.name.into(),
+                letter: msg.letter.into(),
+                color: msg.color,
+                text: msg.text.clone().into(),
+                blocks: parse_markdown(&msg.text),
+                is_user: msg.is_user,
+                err: msg.err,
+                mentions: msg.mentions.into(),
+                private_to: msg.private_to.into(),
+                is_offer: msg.is_offer,
+                likes: msg.likes,
+                dislikes: msg.dislikes,
+            };
+            let model = ui.get_group_history();
+            if let Some(vm) = model.as_any().downcast_ref::<VecModel<GroupMsg>>() {
+                vm.push(item);
+            }
+            let ui_weak_s = ui.as_weak();
+            slint::Timer::single_shot(Duration::from_millis(50), move || {
+                if let Some(ui) = ui_weak_s.upgrade() {
+                    if ui.get_opt_auto_scroll() {
+                        let view = ui.get_group_view_height();
+                        let content = ui.get_group_content_height();
+                        ui.set_group_content_y((view - content).min(0.0));
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn append_group_message(
+    groups: &Arc<Mutex<Vec<GroupChat>>>,
+    gi: usize,
+    msg: GroupMsgData,
+) {
+    let mut gs = groups.lock().unwrap();
+    if let Some(g) = gs.get_mut(gi) {
+        g.messages.push(msg);
+    }
+    save_groups(&gs);
+}
+
+fn group_run_round(
+    groups: &Arc<Mutex<Vec<GroupChat>>>,
+    gi: usize,
+    members: &[GroupMember],
+    order: &[usize],
+    cfgs: &std::collections::HashMap<String, ModelCfg>,
+    stop: &std::sync::atomic::AtomicBool,
+    ui_weak: &slint::Weak<AppWindow>,
+    mention_disp: &str,
+    is_required: &dyn Fn(usize) -> bool,
+) -> usize {
+    let mut replies = 0usize;
+    for &mi in order {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let member = &members[mi];
+        let Some(cfg) = cfgs.get(&member.model) else {
+            let err_text = trs(
+                "Модель не подключена — добавьте её в настройках",
+                "Model is not connected — add it in Settings",
+            );
+            append_group_message(
+                groups,
+                gi,
+                GroupMsgData {
+                    author: member.id.clone(),
+                    name: member.name.clone(),
+                    text: err_text.clone(),
+                    ts: now_secs(),
+                    err: true,
+                    ..Default::default()
+                },
+            );
+            group_push_msg(
+                ui_weak,
+                GroupMsgUi {
+                    name: member.name.clone(),
+                    letter: first_letter(&member.name),
+                    color: member.color as i32,
+                    text: err_text,
+                    is_user: false,
+                    err: true,
+                    mentions: "".into(),
+                    private_to: "".into(),
+                    is_offer: false,
+                    likes: 0,
+                    dislikes: 0,
+                },
+            );
+            group_set_status(ui_weak, &member.id, 4);
+            continue;
+        };
+        group_set_status(ui_weak, &member.id, 1);
+        let (history_snapshot, sys_prompt) = {
+            let gs = groups.lock().unwrap();
+            let Some(g) = gs.get(gi) else {
+                return replies;
+            };
+            let hist = group_request_messages(&g.messages, &member.id, &member.name);
+            let sys = build_group_system_prompt(
+                g,
+                member,
+                mention_disp,
+                is_required(mi),
+                trailing_model_messages(&g.messages),
+            );
+            (hist, sys)
+        };
+        group_set_status(ui_weak, &member.id, 2);
+        let result = request_chat(cfg, &with_system_prompt(&history_snapshot, Some(&sys_prompt)));
+        match result {
+            Ok(answer) => {
+                let answer_clean = answer.trim().to_string();
+                if answer_clean.is_empty() || is_silence(&answer_clean) {
+                    group_set_status(ui_weak, &member.id, 0);
+                    continue;
+                }
+                let mentions_in = mentions_display(&answer_clean, members);
+                append_group_message(
+                    groups,
+                    gi,
+                    GroupMsgData {
+                        author: member.id.clone(),
+                        name: member.name.clone(),
+                        text: answer_clean.clone(),
+                        ts: now_secs(),
+                        err: false,
+                        mentions: mentions_in.clone(),
+                        ..Default::default()
+                    },
+                );
+                group_push_msg(
+                    ui_weak,
+                    GroupMsgUi {
+                        name: member.name.clone(),
+                        letter: first_letter(&member.name),
+                        color: member.color as i32,
+                        text: answer_clean,
+                        is_user: false,
+                        err: false,
+                        mentions: mentions_in,
+                        private_to: "".into(),
+                        is_offer: false,
+                        likes: 0,
+                        dislikes: 0,
+                    },
+                );
+                group_set_status(ui_weak, &member.id, 0);
+                replies += 1;
+            }
+            Err(e) => {
+                let err_text = trf("Ошибка: {}", "Error: {}", &[&e]);
+                append_group_message(
+                    groups,
+                    gi,
+                    GroupMsgData {
+                        author: member.id.clone(),
+                        name: member.name.clone(),
+                        text: err_text.clone(),
+                        ts: now_secs(),
+                        err: true,
+                        ..Default::default()
+                    },
+                );
+                group_push_msg(
+                    ui_weak,
+                    GroupMsgUi {
+                        name: member.name.clone(),
+                        letter: first_letter(&member.name),
+                        color: member.color as i32,
+                        text: err_text,
+                        is_user: false,
+                        err: true,
+                        mentions: "".into(),
+                        private_to: "".into(),
+                        is_offer: false,
+                        likes: 0,
+                        dislikes: 0,
+                    },
+                );
+                group_set_status(ui_weak, &member.id, 4);
+            }
+        }
+    }
+    replies
+}
+
+fn group_run_offer_votes(
+    groups: &Arc<Mutex<Vec<GroupChat>>>,
+    gi: usize,
+    members: &[GroupMember],
+    cfgs: &std::collections::HashMap<String, ModelCfg>,
+    stop: &std::sync::atomic::AtomicBool,
+    ui_weak: &slint::Weak<AppWindow>,
+) {
+    let mut likes = 0i32;
+    let mut dislikes = 0i32;
+    for member in members {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let Some(cfg) = cfgs.get(&member.model) else {
+            group_set_status(ui_weak, &member.id, 4);
+            continue;
+        };
+        group_set_status(ui_weak, &member.id, 1);
+        let (hist, sys) = {
+            let gs = groups.lock().unwrap();
+            let Some(g) = gs.get(gi) else {
+                return;
+            };
+            let hist = group_request_messages(&g.messages, &member.id, &member.name);
+            let sys = build_group_vote_prompt(g, member);
+            (hist, sys)
+        };
+        group_set_status(ui_weak, &member.id, 2);
+        if let Ok(answer) = request_chat(cfg, &with_system_prompt(&hist, Some(&sys))) {
+            match parse_vote(&answer) {
+                Some(true) => likes += 1,
+                Some(false) => dislikes += 1,
+                None => {}
+            }
+        }
+        group_set_status(ui_weak, &member.id, 0);
+    }
+    {
+        let mut gs = groups.lock().unwrap();
+        if let Some(g) = gs.get_mut(gi) {
+            for m in g.messages.iter_mut().rev() {
+                if m.offer {
+                    m.likes = likes;
+                    m.dislikes = dislikes;
+                    break;
+                }
+            }
+        }
+        save_groups(&gs);
+    }
+    group_update_last_offer(ui_weak, likes, dislikes);
+}
+
+fn group_update_last_offer(ui_weak: &slint::Weak<AppWindow>, likes: i32, dislikes: i32) {
+    let ui_weak = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui_weak.upgrade() {
+            let model = ui.get_group_history();
+            if let Some(vm) = model.as_any().downcast_ref::<VecModel<GroupMsg>>() {
+                for i in (0..vm.row_count()).rev() {
+                    if let Some(mut row) = vm.row_data(i) {
+                        if row.is_offer {
+                            row.likes = likes;
+                            row.dislikes = dislikes;
+                            vm.set_row_data(i, row);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn group_manager_run(
+    groups: Arc<Mutex<Vec<GroupChat>>>,
+    gi: usize,
+    cfgs: std::collections::HashMap<String, ModelCfg>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    ui_weak: slint::Weak<AppWindow>,
+) {
+    let members = {
+        let gs = groups.lock().unwrap();
+        match gs.get(gi) {
+            Some(g) => g.members.clone(),
+            None => return,
+        }
+    };
+    if members.is_empty() {
+        return;
+    }
+    let order_all: Vec<usize> = (0..members.len()).collect();
+
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let last_user = {
+            let gs = groups.lock().unwrap();
+            gs.get(gi).and_then(|g| {
+                g.messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.author == "user" && !m.err)
+                    .cloned()
+            })
+        };
+        let Some(last_user) = last_user else {
+            break;
+        };
+
+        if last_user.offer {
+            group_run_offer_votes(&groups, gi, &members, &cfgs, &stop, &ui_weak);
+        } else if !last_user.private_to.is_empty() {
+            if let Some(mi) = members
+                .iter()
+                .position(|m| m.name == last_user.private_to)
+            {
+                group_run_round(
+                    &groups,
+                    gi,
+                    &members,
+                    &[mi],
+                    &cfgs,
+                    &stop,
+                    &ui_weak,
+                    &last_user.mentions,
+                    &|_| true,
+                );
+            }
+        } else {
+            let (mention_indices, all_flag) = {
+                let parsed = parse_mentions(&last_user.text, &members);
+                (parsed.indices, parsed.all)
+            };
+            let is_required = |mi: usize| all_flag || mention_indices.contains(&mi);
+            let mut order: Vec<usize> = Vec::new();
+            if all_flag {
+                order.extend(0..members.len());
+            } else {
+                order.extend(mention_indices.iter().copied());
+                for i in 0..members.len() {
+                    if !order.contains(&i) {
+                        order.push(i);
+                    }
+                }
+            }
+            group_run_round(
+                &groups,
+                gi,
+                &members,
+                &order,
+                &cfgs,
+                &stop,
+                &ui_weak,
+                &last_user.mentions,
+                &is_required,
+            );
+
+            loop {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let since_user = {
+                    let gs = groups.lock().unwrap();
+                    match gs.get(gi) {
+                        Some(g) => trailing_model_messages(&g.messages),
+                        None => break,
+                    }
+                };
+                if since_user >= GROUP_MAX_AUTO {
+                    break;
+                }
+                let (disp, is_plain) = {
+                    let gs = groups.lock().unwrap();
+                    match gs.get(gi) {
+                        Some(g) => match g
+                            .messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.author == "user" && !m.err)
+                        {
+                            Some(m) if m.private_to.is_empty() && !m.offer => {
+                                (m.mentions.clone(), true)
+                            }
+                            _ => (String::new(), false),
+                        },
+                        None => (String::new(), false),
+                    }
+                };
+                if !is_plain {
+                    break;
+                }
+                let replies = group_run_round(
+                    &groups,
+                    gi,
+                    &members,
+                    &order_all,
+                    &cfgs,
+                    &stop,
+                    &ui_weak,
+                    &disp,
+                    &|_| false,
+                );
+                if replies == 0 {
+                    break;
+                }
+            }
+        }
+
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let last_is_user = {
+            let gs = groups.lock().unwrap();
+            gs.get(gi)
+                .and_then(|g| {
+                    g.messages
+                        .iter()
+                        .rev()
+                        .find(|m| !m.err)
+                        .map(|m| m.author == "user")
+                })
+                .unwrap_or(false)
+        };
+        if !last_is_user {
+            break;
+        }
+    }
+
+    for m in &members {
+        group_set_status(&ui_weak, &m.id, 0);
+    }
+    let ui_weak2 = ui_weak.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ui) = ui_weak2.upgrade() {
+            ui.set_group_generating(false);
+        }
+    });
+}
+
+fn merge_system_prompts(parts: &[Option<String>]) -> Option<String> {
+    let joined: Vec<String> = parts
+        .iter()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined.join("\n\n"))
+    }
 }
 
 fn scroll_chat_to_bottom(ui: &AppWindow) {
@@ -596,14 +1745,6 @@ fn scroll_chat_to_bottom(ui: &AppWindow) {
     ui.set_chat_content_y((view - content).min(0.0));
 }
 
-// ---------- AI-агент ----------
-
-const AGENT_MAX_ATTEMPTS: usize = 3;
-const AGENT_RUN_TIMEOUT_SECS: u64 = 120;
-const AGENT_GUI_STOP_SECS: u64 = 3;
-const AGENT_OUTPUT_TAIL: usize = 4000;
-
-static AGENT_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static LANG_EN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -644,6 +1785,7 @@ struct AppSettings {
     lang_en: bool,
     auto_scroll: bool,
     open_last_chat: bool,
+    assistant_model: String,
     sys_default: PromptEntry,
     model_prompts: std::collections::BTreeMap<String, PromptEntry>,
     models: Vec<StoredModel>,
@@ -656,6 +1798,7 @@ impl Default for AppSettings {
             lang_en: false,
             auto_scroll: true,
             open_last_chat: true,
+            assistant_model: String::new(),
             sys_default: PromptEntry {
                 enabled: false,
                 text: String::new(),
@@ -683,6 +1826,7 @@ fn save_settings(s: &AppSettings) {
         "lang_en": s.lang_en,
         "auto_scroll": s.auto_scroll,
         "open_last_chat": s.open_last_chat,
+        "assistant_model": s.assistant_model,
         "sys_default": prompts(&s.sys_default),
         "model_prompts": s
             .model_prompts
@@ -777,6 +1921,11 @@ fn load_settings() -> AppSettings {
             .get("open_last_chat")
             .and_then(|t| t.as_bool())
             .unwrap_or(true),
+        assistant_model: doc
+            .get("assistant_model")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string(),
         sys_default: load_prompt(doc.get("sys_default")),
         model_prompts: prompts,
         models,
@@ -1071,661 +2220,6 @@ fn empty_code_lines() -> ModelRc<CodeLine> {
     ModelRc::from(Rc::new(VecModel::from(Vec::<CodeLine>::new())))
 }
 
-fn agent_error_status(e: &str) -> String {
-    let mut line = e.lines().next().unwrap_or("Ошибка").to_string();
-    if line.chars().count() > 80 {
-        line = line.chars().take(80).collect::<String>() + "…";
-    }
-    format!("{}{line}", trs("Ошибка · ", "Error · "))
-}
-
-struct AgentPlan {
-    files: Vec<(String, String)>,
-    install: Vec<String>,
-}
-
-const AGENT_CHAT_SUFFIX: &str = r#"
-
-При ответе соблюдай формат:
-1. Для КАЖДОГО создаваемого файла — отдельный код-блок, где после языка указано имя файла с расширением, например:
-
-```python main.py
-<полный код файла>
-```
-
-2. В самом конце ответа — отдельный код-блок с командами установки библиотек и зависимостей, язык блока — install:
-
-```install
-pip install requests
-```
-
-Если зависимостей нет — явно укажи это: оставь блок install пустым или напиши в нём строку "зависимостей нет".
-Разрешены только команды установки пакетов (pip install). Никаких других системных команд."#;
-
-fn is_display_error(out: &str) -> bool {
-    let low = out.to_lowercase();
-    [
-        "no display",
-        "cannot open display",
-        "couldn't connect to display",
-        "could not connect to display",
-        "no display name",
-        "display environment variable",
-        "tclerror",
-        "qt.qpa.plugin",
-        "cannot open display",
-        "xcb",
-        "egl platform",
-    ]
-    .iter()
-    .any(|p| low.contains(p))
-}
-
-fn looks_like_code_task(text: &str) -> bool {
-    let t = text.to_lowercase();
-    const KEYS: &[&str] = &[
-        "напиши", "написать", "созда", "сдела", "реализу", "разработа", "сгенери",
-        "программ", "скрипт", "код", "приложени", "сайт", "игру", "бота", "функци",
-        "алгоритм", "калькулятор", "write", "create", "make", "build", "implement",
-        "develop", "program", "script", "code", "function", "app", "game", "bot",
-        "website", "generate",
-    ];
-    KEYS.iter().any(|k| t.contains(k))
-}
-
-fn agent_fix_prompt(
-    task: &str,
-    files: &[(String, String)],
-    output: &str,
-    attempt: usize,
-) -> String {
-    let files_txt = files
-        .iter()
-        .map(|(name, code)| format!("--- {name} ---\n{code}"))
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    let out_tail: String = output.chars().rev().take(AGENT_OUTPUT_TAIL).collect::<String>().chars().rev().collect();
-    format!(
-        r#"Программа завершается с ошибкой. Проанализируй проблему и верни ИСПРАВЛЕННЫЕ ПОЛНЫЕ версии всех файлов в том же формате (код-блоки с именами файлов и блок install, если зависимости изменились). Попытка исправления: {attempt}.
-
-Задача: {task}
-
-Текущие файлы:
-{files_txt}
-
-Вывод программы (stdout и stderr):
-{out_tail}"#
-    )
-}
-
-fn parse_agent_response(md: &str) -> AgentPlan {
-    let mut install: Vec<String> = Vec::new();
-    let mut raw: Vec<(String, Option<String>, String)> = Vec::new();
-    let mut trailing: Option<String> = None;
-    for (i, seg) in md.split("```").enumerate() {
-        if i % 2 == 1 {
-            let mut lines = seg.splitn(2, '\n');
-            let info = lines.next().unwrap_or("").trim().to_string();
-            let code = lines.next().unwrap_or("").trim_end().to_string();
-            let (lang, mut filename) = fence_parts(&info);
-            if filename.is_none() {
-                filename = trailing.take();
-            } else {
-                trailing = None;
-            }
-            raw.push((lang.to_ascii_lowercase(), filename, code));
-        } else {
-            trailing = if seg.trim().is_empty() {
-                trailing
-            } else {
-                trailing_filename(seg)
-            };
-            for line in seg.lines() {
-                agent_collect_install_line(line, &mut install);
-            }
-        }
-    }
-    let code_blocks: Vec<(String, Option<String>, String)> = raw
-        .into_iter()
-        .filter(|(lang, _, code)| {
-            let is_install_lang =
-                matches!(lang.as_str(), "install" | "deps" | "dependencies");
-            let is_shell = matches!(lang.as_str(), "bash" | "sh" | "shell" | "zsh");
-            if is_install_lang {
-                for line in code.lines() {
-                    agent_collect_install_line(line, &mut install);
-                }
-                return false;
-            }
-            if is_shell {
-                for line in code.lines() {
-                    agent_collect_install_line(line, &mut install);
-                }
-                return false;
-            }
-            !code.trim().is_empty()
-        })
-        .collect();
-    let mut files: Vec<(String, String)> = Vec::new();
-    let total = code_blocks.len();
-    for (idx, (lang, filename, code)) in code_blocks.into_iter().enumerate() {
-        let mut name = filename
-            .or_else(|| if total == 1 { Some(default_filename(&lang)) } else { None })
-            .unwrap_or_else(|| format!("file{}.{}", idx + 1, agent_ext_of(&lang)));
-        name = sanitize_filename(&name);
-        if name.is_empty() {
-            name = format!("file{}.txt", idx + 1);
-        }
-        while files.iter().any(|(n, _)| *n == name) {
-            name = agent_unique_name(&name);
-        }
-        files.push((name, code));
-    }
-    install.dedup();
-    AgentPlan { files, install }
-}
-
-fn agent_ext_of(lang: &str) -> String {
-    let f = default_filename(lang);
-    f.trim_start_matches("code.").to_string()
-}
-
-fn agent_unique_name(name: &str) -> String {
-    match name.rfind('.') {
-        Some(dot) if dot > 0 => format!("{}-2{}", &name[..dot], &name[dot..]),
-        _ => format!("{name}-2"),
-    }
-}
-
-fn agent_collect_install_line(line: &str, out: &mut Vec<String>) {
-    let t = line.trim();
-    if t.starts_with("pip install")
-        || t.starts_with("pip3 install")
-        || (t.starts_with("python") && t.contains(" -m pip install"))
-    {
-        out.push(t.to_string());
-    }
-}
-
-fn install_command_args(cmd: &str) -> Option<Vec<String>> {
-    let c = cmd.trim();
-    if c.is_empty() || c.starts_with('#') {
-        return None;
-    }
-    if c.chars().any(|ch| ";|&><`$\\".contains(ch)) {
-        return None;
-    }
-    let toks: Vec<String> = c.split_whitespace().map(str::to_string).collect();
-    match toks[0].as_str() {
-        "pip" | "pip3" => {
-            if toks.len() > 2 && toks[1] == "install" {
-                Some(toks)
-            } else {
-                None
-            }
-        }
-        t if t.starts_with("python") => {
-            if toks.len() > 4 && toks[1] == "-m" && toks[2] == "pip" && toks[3] == "install" {
-                Some(toks)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn agent_tasks_root() -> PathBuf {
-    let root = sessions_file()
-        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-        .map(|p| p.join("agent"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/vireon-agent"));
-    let _ = std::fs::create_dir_all(&root);
-    root
-}
-
-fn agent_task_dir() -> Result<PathBuf, String> {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let dir = agent_tasks_root().join(format!("task-{secs}"));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать рабочую папку: {e}"))?;
-    Ok(dir)
-}
-
-fn agent_entry_file(files: &[(String, String)]) -> Option<String> {
-    let py: Vec<&String> = files
-        .iter()
-        .map(|(n, _)| n)
-        .filter(|n| n.ends_with(".py"))
-        .collect();
-    if py.is_empty() {
-        return None;
-    }
-    for pref in ["main.py", "app.py", "run.py"] {
-        if py.iter().any(|n| n.as_str() == pref) {
-            return Some(pref.to_string());
-        }
-    }
-    Some(py[0].clone())
-}
-
-#[derive(Clone)]
-struct AgentUi {
-    ui: slint::Weak<AppWindow>,
-    row: usize,
-    active_chat: usize,
-}
-
-impl AgentUi {
-    fn with_msg(&self, f: impl FnOnce(&mut ChatMsg) + Send + 'static) {
-        let ui = self.ui.clone();
-        let row = self.row;
-        let active_chat = self.active_chat;
-        let _ = slint::invoke_from_event_loop(move || {
-            let Some(ui) = ui.upgrade() else { return };
-            if ui.get_active_chat() as usize != active_chat {
-                return;
-            }
-            let model = ui.get_chat_history();
-            let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() else {
-                return;
-            };
-            if row >= vm.row_count() {
-                return;
-            }
-            let mut msg = vm.row_data(row).unwrap();
-            f(&mut msg);
-            vm.set_row_data(row, msg);
-        });
-    }
-
-    fn log(&self, kind: i32, text: &str) {
-        let text = text.to_string();
-        self.with_msg(move |msg| {
-            let model = msg.agent_log.clone();
-            if let Some(vm) = model.as_any().downcast_ref::<VecModel<AgentLogLine>>() {
-                vm.push(AgentLogLine {
-                    kind,
-                    text: text.into(),
-                });
-            }
-        });
-    }
-
-    fn status(&self, status: &str, running: bool) {
-        let status = status.to_string();
-        self.with_msg(move |msg| {
-            msg.agent_status = status.into();
-            msg.agent_running = running;
-        });
-    }
-}
-
-fn agent_create_venv(dir: &std::path::Path, ui: &AgentUi) -> Result<(), String> {
-    let venv = dir.join(".venv");
-    if venv.exists() {
-        return Ok(());
-    }
-    ui.log(2, "$ python3 -m venv .venv");
-    let out = Command::new("python3")
-        .args(["-m", "venv", ".venv"])
-        .current_dir(dir)
-        .output()
-        .map_err(|e| format!("{}: {e}", trs("Не удалось запустить python3 (нужен Python 3)", "Failed to run python3 (Python 3 required)")))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{}: {}",
-            trs("Не удалось создать окружение .venv", "Failed to create the .venv environment"),
-            String::from_utf8_lossy(&out.stderr).chars().take(500).collect::<String>()
-        ));
-    }
-    Ok(())
-}
-
-fn agent_install(
-    dir: &std::path::Path,
-    cmd: &str,
-    ui: &AgentUi,
-) -> Result<(), String> {
-    let Some(toks) = install_command_args(cmd) else {
-        ui.log(
-            4,
-            &format!(
-                "{}: {cmd}",
-                trs("Команда заблокирована (разрешён только pip install в .venv)", "Command blocked (only pip install into .venv is allowed)")
-            ),
-        );
-        return Ok(());
-    };
-    let (program, args) = match toks[0].as_str() {
-        "pip" | "pip3" => (dir.join(".venv/bin/pip"), toks[1..].to_vec()),
-        _ => (dir.join(".venv/bin/python"), toks[1..].to_vec()),
-    };
-    if !program.exists() {
-        return Err(format!(
-        "{}: {}",
-        trs("Не найден интерпретатор", "Interpreter not found"),
-        program.display()
-    ));
-    }
-    ui.log(2, &format!("$ {} ({})", toks.join(" "), trs("в .venv", "in .venv")));
-    let out = Command::new(&program)
-        .args(&args)
-        .current_dir(dir)
-        .output()
-        .map_err(|e| format!("{}: {e}", trs("Не удалось выполнить установку", "Failed to run installation")))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    for line in stdout.lines().last().into_iter() {
-        if !line.trim().is_empty() {
-            ui.log(3, line);
-        }
-    }
-    if !out.status.success() {
-        let tail: String = stderr.chars().rev().take(300).collect::<String>().chars().rev().collect();
-        ui.log(4, &format!("{}: {tail}", trs("Установка завершилась с ошибкой", "Installation failed")));
-    }
-    Ok(())
-}
-
-fn agent_run(
-    dir: &std::path::Path,
-    entry: &str,
-    cancel: &std::sync::atomic::AtomicBool,
-    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
-    ui: &AgentUi,
-) -> Result<(i32, String), String> {
-    use std::io::Read;
-    use std::sync::atomic::Ordering;
-    let program = dir.join(".venv/bin/python");
-    if !program.exists() {
-        return Err(trs("Виртуальное окружение .venv не найдено", "The .venv virtual environment was not found").into());
-    }
-    ui.log(2, &format!("$ .venv/bin/python {entry}"));
-    let out = Arc::new(Mutex::new(String::new()));
-    let err_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut child = Command::new(&program)
-        .arg(entry)
-        .current_dir(dir)
-        .env("PYTHONUNBUFFERED", "1")
-        .env("DISPLAY", "")
-        .env("WAYLAND_DISPLAY", "")
-        .env("SDL_VIDEODRIVER", "dummy")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{}: {e}", trs("Не удалось запустить программу", "Failed to start the program")))?;
-    let stdout: Box<dyn Read + Send> = Box::new(child.stdout.take().unwrap());
-    let stderr: Box<dyn Read + Send> = Box::new(child.stderr.take().unwrap());
-    for (reader, kind) in [(stdout, 3), (stderr, 4)] {
-        let ui_p = ui.clone();
-        let out_p = out.clone();
-        let err_p = err_seen.clone();
-        thread::spawn(move || {
-            let mut buf = String::new();
-            let mut reader = reader;
-            loop {
-                buf.clear();
-                let mut byte = [0u8; 1];
-                match reader.read(&mut byte) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if byte[0] == b'\n' {
-                            let line = buf.clone();
-                            if kind == 4 {
-                                err_p.store(true, Ordering::SeqCst);
-                            }
-                            out_p.lock().unwrap().push_str(&line);
-                            out_p.lock().unwrap().push('\n');
-                            ui_p.log(kind, line.trim_end());
-                            buf.clear();
-                        } else {
-                            buf.push(byte[0] as char);
-                        }
-                    }
-                }
-            }
-            if !buf.trim().is_empty() {
-                if kind == 4 {
-                    err_p.store(true, Ordering::SeqCst);
-                }
-                out_p.lock().unwrap().push_str(&buf);
-                ui_p.log(kind, buf.trim_end());
-            }
-        });
-    }
-    *child_slot.lock().unwrap() = Some(child);
-    let start = std::time::Instant::now();
-    let mut cancelled = false;
-    let mut auto_stopped = false;
-    let status = loop {
-        if cancel.load(Ordering::SeqCst) {
-            cancelled = true;
-            break None;
-        }
-        let st = child_slot
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .try_wait()
-            .map_err(|e| format!("{}: {e}", trs("Ошибка ожидания процесса", "Error waiting for the process")))?;
-        if let Some(st) = st {
-            break Some(st);
-        }
-        if start.elapsed() > Duration::from_secs(AGENT_GUI_STOP_SECS) && !err_seen.load(Ordering::SeqCst) {
-            auto_stopped = true;
-            break None;
-        }
-        if start.elapsed() > Duration::from_secs(AGENT_RUN_TIMEOUT_SECS) {
-            ui.log(
-                4,
-                &trf(
-                    "Превышен лимит времени ({}) с — процесс остановлен",
-                    "Time limit exceeded ({}) s — process stopped",
-                    &[&AGENT_RUN_TIMEOUT_SECS.to_string()],
-                ),
-            );
-            break None;
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
-    if let Some(child) = child_slot.lock().unwrap().as_mut() {
-        let _ = child.kill();
-    }
-    if let Some(mut child) = child_slot.lock().unwrap().take() {
-        let _ = child.wait();
-    }
-    *child_slot.lock().unwrap() = None;
-    if cancelled {
-        out.lock().unwrap().push_str(&format!("\n{}\n", trs("выполнение остановлено пользователем", "execution stopped by the user")));
-        return Ok((-1, out.lock().unwrap().clone()));
-    }
-    if auto_stopped {
-        ui.log(
-            6,
-            &trf(
-                "Программа работает без ошибок — тестовый запуск остановлен через {} с",
-                "Program runs without errors — test run stopped after {} s",
-                &[&AGENT_GUI_STOP_SECS.to_string()],
-            ),
-        );
-        return Ok((0, out.lock().unwrap().clone()));
-    }
-    let code = status.and_then(|s| s.code()).unwrap_or(-1);
-    if code == -1 {
-        out.lock().unwrap().push_str(&format!("\n{}\n", trs("превышен лимит времени выполнения", "execution time limit exceeded")));
-    }
-    let text = out.lock().unwrap().clone();
-    if code != 0 && is_display_error(&text) {
-        ui.log(
-            1,
-            &trs(
-                "Окно приложения подавлено (нет доступа к дисплею) — код считается рабочим",
-                "Application window suppressed (no display access) — code treated as working",
-            ),
-        );
-        return Ok((0, text));
-    }
-    Ok((code, text))
-}
-
-fn agent_task_new(
-    ui: &AgentUi,
-    cancel: &std::sync::atomic::AtomicBool,
-    child_slot: &Arc<Mutex<Option<std::process::Child>>>,
-    cfg: &ModelCfg,
-    sys_prompt: Option<&str>,
-    task: &str,
-    first_answer: &str,
-) -> Result<(), String> {
-    use std::sync::atomic::Ordering;
-    let dir = agent_task_dir()?;
-    ui.log(0, &trf("Рабочая папка: {}", "Working folder: {}", &[&dir.display().to_string()]));
-    let mut history: Vec<(String, String)> = vec![
-        ("user".into(), task.to_string()),
-        ("assistant".into(), first_answer.to_string()),
-    ];
-    let mut answer = first_answer.to_string();
-    let mut plan = parse_agent_response(first_answer);
-    let mut attempt: usize = 0;
-    let mut commands: usize = 0;
-    let mut venv_ready = false;
-    loop {
-        ui.status(&trs("Выполняю…", "Running…"), true);
-        if plan.files.is_empty() {
-            if attempt >= AGENT_MAX_ATTEMPTS {
-                ui.status(&trs("Ошибка · модель не вернула файлов", "Error · model returned no files"), false);
-                return Err(trs("Модель не вернула файлов — лимит попыток исчерпан", "Model returned no files — attempt limit exhausted").into());
-            }
-            ui.log(4, &trs("Модель не вернула файлов, запрашиваю исправление", "Model returned no files, requesting a fix"));
-            history = vec![
-                ("user".into(), task.to_string()),
-                ("assistant".into(), answer.clone()),
-                (
-                    "user".into(),
-                    agent_fix_prompt(task, &[], &trs("В ответе не было код-блоков с именами файлов.", "The response contained no code blocks with file names."), attempt + 1),
-                ),
-            ];
-            ui.status(
-                &trf("Исправление · попытка {}/{}", "Fixing · attempt {}/{}", &[&(attempt + 1).to_string(), &AGENT_MAX_ATTEMPTS.to_string()]),
-                true,
-            );
-            answer = request_chat(cfg, &with_system_prompt(&history, sys_prompt))?;
-            if cancel.load(Ordering::SeqCst) {
-                ui.status(&trs("Остановлено", "Stopped"), false);
-                return Ok(());
-            }
-            plan = parse_agent_response(&answer);
-            attempt += 1;
-            continue;
-        }
-        for (name, code) in &plan.files {
-            let path = dir.join(name);
-            std::fs::write(&path, code)
-                .map_err(|e| format!("{} {}: {e}", trs("Не удалось записать", "Failed to write"), path.display()))?;
-            ui.log(5, &trf("Файл: {} ({} байт)", "File: {} ({} bytes)", &[name, &code.len().to_string()]));
-        }
-        if !venv_ready {
-            commands += 1;
-            agent_create_venv(&dir, ui)?;
-            venv_ready = true;
-        }
-        if plan.install.is_empty() {
-            ui.log(1, &trs("Зависимости не требуются", "No dependencies required"));
-        }
-        for cmd in &plan.install {
-            commands += 1;
-            agent_install(&dir, cmd, ui)?;
-            if cancel.load(Ordering::SeqCst) {
-                ui.status(&trs("Остановлено", "Stopped"), false);
-                return Ok(());
-            }
-        }
-        let Some(entry) = agent_entry_file(&plan.files) else {
-            if attempt >= AGENT_MAX_ATTEMPTS {
-                ui.status(&trs("Ошибка · нет файла для запуска", "Error · no file to run"), false);
-                return Err(trs("В ответе нет Python-файла для запуска — лимит попыток исчерпан", "No Python file to run in the response — attempt limit exhausted").into());
-            }
-            ui.log(4, &trs("В ответе нет Python-файла для запуска, запрашиваю исправление", "No Python file to run in the response, requesting a fix"));
-            history = vec![
-                ("user".into(), task.to_string()),
-                ("assistant".into(), answer.clone()),
-                (
-                    "user".into(),
-                    agent_fix_prompt(
-                        task,
-                        &plan.files,
-                        &trs("Нет исполняемого Python-файла (нужен main.py).", "No executable Python file (main.py required)."),
-                        attempt + 1,
-                    ),
-                ),
-            ];
-            ui.status(
-                &trf("Исправление · попытка {}/{}", "Fixing · attempt {}/{}", &[&(attempt + 1).to_string(), &AGENT_MAX_ATTEMPTS.to_string()]),
-                true,
-            );
-            answer = request_chat(cfg, &with_system_prompt(&history, sys_prompt))?;
-            if cancel.load(Ordering::SeqCst) {
-                ui.status(&trs("Остановлено", "Stopped"), false);
-                return Ok(());
-            }
-            plan = parse_agent_response(&answer);
-            attempt += 1;
-            continue;
-        };
-        commands += 1;
-        let (code, output) = agent_run(&dir, &entry, cancel, child_slot, ui)?;
-        if cancel.load(Ordering::SeqCst) {
-            ui.status(&trs("Остановлено", "Stopped"), false);
-            return Ok(());
-        }
-        if code == 0 {
-            ui.log(6, &trs("Программа успешно завершилась (код 0)", "Program finished successfully (code 0)"));
-            ui.status(&format!("Ran {commands} commands"), false);
-            return Ok(());
-        }
-        if code < 0 {
-            ui.status(&trs("Ошибка · превышен лимит времени выполнения", "Error · execution time limit exceeded"), false);
-            return Err(format!(
-                "{}\n{output}",
-                trs("Программа не завершилась штатно (таймаут или сбой). Вывод:", "Program did not exit normally (timeout or crash). Output:")
-            ));
-        }
-        ui.log(4, &trf("Программа завершилась с кодом {}", "Program exited with code {}", &[&code.to_string()]));
-        if attempt >= AGENT_MAX_ATTEMPTS {
-            ui.status(&trf("Ошибка · код {}", "Error · code {}", &[&code.to_string()]), false);
-            return Err(trf(
-                "Программа завершилась с кодом {code} — лимит попыток ({max}) исчерпан",
-                "Program exited with code {code} — attempt limit ({max}) exhausted",
-                &[&code.to_string(), &AGENT_MAX_ATTEMPTS.to_string()],
-            ));
-        }
-        ui.log(0, &trf("Отправляю ошибку модели (попытка {}/{})…", "Sending the error to the model (attempt {}/{})…", &[&(attempt + 1).to_string(), &AGENT_MAX_ATTEMPTS.to_string()]));
-        history = vec![
-            ("user".into(), task.to_string()),
-            ("assistant".into(), answer.clone()),
-            (
-                "user".into(),
-                agent_fix_prompt(task, &plan.files, &output, attempt + 1),
-            ),
-        ];
-        ui.status(
-                &trf("Исправление · попытка {}/{}", "Fixing · attempt {}/{}", &[&(attempt + 1).to_string(), &AGENT_MAX_ATTEMPTS.to_string()]),
-                true,
-            );
-        answer = request_chat(cfg, &with_system_prompt(&history, sys_prompt))?;
-        if cancel.load(Ordering::SeqCst) {
-            ui.status(&trs("Остановлено", "Stopped"), false);
-            return Ok(());
-        }
-        plan = parse_agent_response(&answer);
-        attempt += 1;
-    }
-}
-
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
 
@@ -1734,22 +2228,45 @@ fn main() -> Result<(), slint::PlatformError> {
     let chat = Rc::new(VecModel::<ChatMsg>::default());
     ui.set_chat_history(ModelRc::from(chat.clone()));
 
-    let (loaded_sessions, loaded_active) = load_sessions();
+    let loaded_groups = load_groups();
+    let groups = Arc::new(Mutex::new(loaded_groups));
+    let active_group = Rc::new(std::cell::Cell::new(-1i32));
+    let group_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let group_chat_model = Rc::new(VecModel::<GroupMsg>::default());
+    ui.set_group_history(ModelRc::from(group_chat_model.clone()));
+    let group_members_model = Rc::new(VecModel::<GroupMemberInfo>::default());
+    ui.set_group_members(ModelRc::from(group_members_model.clone()));
+    let group_check_model = Rc::new(VecModel::<GroupCheckModel>::default());
+    ui.set_group_check_models(ModelRc::from(group_check_model.clone()));
+
+    let (loaded_sessions, loaded_projects, loaded_active) = load_sessions();
     let sessions = Arc::new(Mutex::new(if loaded_sessions.is_empty() {
         vec![ChatSession {
             title: String::new(),
             messages: Vec::new(),
+            project: String::new(),
         }]
     } else {
         loaded_sessions
     }));
+    {
+        let mut st = sessions.lock().unwrap();
+        if !st.iter().any(|s| s.project == ASSISTANT_MARK) {
+            st.push(ChatSession {
+                title: ASSISTANT_TITLE.to_string(),
+                messages: Vec::new(),
+                project: ASSISTANT_MARK.to_string(),
+            });
+        }
+    }
+    let projects = Arc::new(Mutex::new(loaded_projects));
     let active = Rc::new(std::cell::Cell::new(
         loaded_active.min(sessions.lock().unwrap().len() - 1),
     ));
     {
         let cur = sessions.lock().unwrap()[active.get()].clone();
         load_chat_into_ui(&ui, &cur);
-        refresh_chat_list(&ui, &sessions.lock().unwrap(), active.get());
+        refresh_sidebar(&ui, &projects.lock().unwrap(), &sessions.lock().unwrap(), active.get(), &groups.lock().unwrap(), -1, false);
     }
 
     let app_settings = Arc::new(Mutex::new(load_settings()));
@@ -1771,6 +2288,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 url: m.url.clone().into(),
                 key: m.key.clone().into(),
                 manual: m.manual,
+                local: is_local_url(&m.url),
                 prompt_set: s
                     .model_prompts
                     .get(&m.name)
@@ -1781,27 +2299,42 @@ fn main() -> Result<(), slint::PlatformError> {
         if let Some(first) = models.iter().next() {
             ui.set_selected_model(first.name.clone());
         }
+        if s.assistant_model.is_empty() {
+            if let Some(first) = models.iter().next() {
+                ui.set_assistant_model(first.name.clone());
+            }
+        } else {
+            ui.set_assistant_model(s.assistant_model.clone().into());
+        }
     }
     if !ui.get_opt_open_last() {
         sessions.lock().unwrap().push(ChatSession {
             title: String::new(),
             messages: Vec::new(),
+            project: String::new(),
         });
         let idx = sessions.lock().unwrap().len() - 1;
         active.set(idx);
         load_chat_into_ui(&ui, &sessions.lock().unwrap()[idx].clone());
-        refresh_chat_list(&ui, &sessions.lock().unwrap(), idx);
-        save_sessions(&sessions.lock().unwrap(), idx);
+        refresh_sidebar(&ui, &projects.lock().unwrap(), &sessions.lock().unwrap(), idx, &groups.lock().unwrap(), -1, false);
+        save_sessions(&sessions.lock().unwrap(), &projects.lock().unwrap(), idx);
     }
 
     let ui_weak = ui.as_weak();
     let sessions_new = sessions.clone();
+    let projects_new = projects.clone();
     let active_new = active.clone();
+    let groups_new = groups.clone();
+    let active_group_new = active_group.clone();
     ui.on_new_chat(move || {
         let ui = ui_weak.upgrade().unwrap();
+        active_group_new.set(-1);
+        ui.set_group_mode(false);
+        ui.set_active_group_index(-1);
         sessions_new.lock().unwrap().push(ChatSession {
             title: String::new(),
             messages: Vec::new(),
+            project: String::new(),
         });
         let idx = sessions_new.lock().unwrap().len() - 1;
         active_new.set(idx);
@@ -1810,30 +2343,317 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_chat_content_y(0.0);
         let cur = sessions_new.lock().unwrap()[idx].clone();
         load_chat_into_ui(&ui, &cur);
-        refresh_chat_list(&ui, &sessions_new.lock().unwrap(), idx);
-        save_sessions(&sessions_new.lock().unwrap(), idx);
+        refresh_sidebar(&ui, &projects_new.lock().unwrap(), &sessions_new.lock().unwrap(), idx, &groups_new.lock().unwrap(), -1, false);
+        save_sessions(&sessions_new.lock().unwrap(), &projects_new.lock().unwrap(), idx);
     });
 
     let ui_weak = ui.as_weak();
     let sessions_sel = sessions.clone();
+    let projects_sel = projects.clone();
     let active_sel = active.clone();
-    ui.on_select_chat(move |index| {
+    let groups_sel = groups.clone();
+    let active_group_sel = active_group.clone();
+    let groups_click = groups.clone();
+    let active_group_click = active_group.clone();
+    let models_click = models.clone();
+    ui.on_sidebar_click(move |kind, index| {
+        if kind == 6 {
+            let ui = ui_weak.upgrade().unwrap();
+            let rows: Vec<GroupCheckModel> = models_click
+                .iter()
+                .map(|m| GroupCheckModel {
+                    name: m.name.clone(),
+                    nick: friendly_model_name(&m.name).into(),
+                    local: m.local,
+                    checked: false,
+                })
+                .collect();
+            ui.set_group_check_models(ModelRc::from(Rc::new(VecModel::from(rows))));
+            ui.set_group_wizard_name("".into());
+            ui.set_group_wizard_prompt("".into());
+            ui.set_group_wizard_error("".into());
+            ui.set_group_wizard_open(true);
+            return;
+        }
+        if kind == 7 {
+            if index < 0 {
+                return;
+            }
+            let index = index as usize;
+            let g = {
+                let gs = groups_click.lock().unwrap();
+                gs.get(index).cloned()
+            };
+            let Some(g) = g else { return };
+            let ui = ui_weak.upgrade().unwrap();
+            active_group_click.set(index as i32);
+            ui.set_group_mode(true);
+            ui.set_active_group_index(index as i32);
+            load_group_into_ui(&ui, &g);
+            refresh_sidebar(
+                &ui,
+                &projects_sel.lock().unwrap(),
+                &sessions_sel.lock().unwrap(),
+                active_sel.get(),
+                &groups_click.lock().unwrap(),
+                index as i32,
+                true,
+            );
+            return;
+        }
         if index < 0 {
             return;
         }
         let index = index as usize;
+        if kind == 0 {
+            {
+                let mut st = projects_sel.lock().unwrap();
+                if let Some(p) = st.get_mut(index) {
+                    p.expanded = !p.expanded;
+                }
+            }
+            let ui = ui_weak.upgrade().unwrap();
+            refresh_sidebar(
+                &ui,
+                &projects_sel.lock().unwrap(),
+                &sessions_sel.lock().unwrap(),
+                active_sel.get(),
+                &groups_sel.lock().unwrap(),
+                active_group_sel.get(),
+                ui.get_group_mode(),
+            );
+            save_sessions(
+                &sessions_sel.lock().unwrap(),
+                &projects_sel.lock().unwrap(),
+                active_sel.get(),
+            );
+            return;
+        }
+        if kind != 1 && kind != 2 && kind != 5 {
+            return;
+        }
         if index >= sessions_sel.lock().unwrap().len() {
             return;
         }
         let ui = ui_weak.upgrade().unwrap();
+        active_group_sel.set(-1);
+        ui.set_group_mode(false);
+        ui.set_active_group_index(-1);
         active_sel.set(index);
         ui.set_generating(false);
         ui.set_status("".into());
         ui.set_chat_content_y(0.0);
         let cur = sessions_sel.lock().unwrap()[index].clone();
         load_chat_into_ui(&ui, &cur);
-        refresh_chat_list(&ui, &sessions_sel.lock().unwrap(), index);
-        save_sessions(&sessions_sel.lock().unwrap(), index);
+        refresh_sidebar(
+            &ui,
+            &projects_sel.lock().unwrap(),
+            &sessions_sel.lock().unwrap(),
+            index,
+            &groups_sel.lock().unwrap(),
+            -1,
+            false,
+        );
+        save_sessions(
+            &sessions_sel.lock().unwrap(),
+            &projects_sel.lock().unwrap(),
+            index,
+        );
+    });
+
+    let sessions_del = sessions.clone();
+    let projects_del = projects.clone();
+    let active_del = active.clone();
+    let groups_del = groups.clone();
+    let active_group_del = active_group.clone();
+    let ui_weak_del = ui.as_weak();
+    ui.on_delete_chat(move |kind, index| {
+        if (kind != 1 && kind != 2) || index < 0 {
+            return;
+        }
+        let index = index as usize;
+        let mut st = sessions_del.lock().unwrap();
+        if index >= st.len() {
+            return;
+        }
+        st.remove(index);
+        let new_active = if st.is_empty() {
+            st.push(ChatSession {
+                title: String::new(),
+                messages: Vec::new(),
+                project: String::new(),
+            });
+            0
+        } else if index == active_del.get() {
+            index.min(st.len() - 1)
+        } else if active_del.get() > index {
+            active_del.get() - 1
+        } else {
+            active_del.get()
+        };
+        drop(st);
+        active_del.set(new_active);
+        let ui = ui_weak_del.upgrade().unwrap();
+        active_group_del.set(-1);
+        ui.set_group_mode(false);
+        ui.set_active_group_index(-1);
+        ui.set_generating(false);
+        ui.set_status("".into());
+        ui.set_chat_content_y(0.0);
+        let cur = sessions_del.lock().unwrap()[new_active].clone();
+        load_chat_into_ui(&ui, &cur);
+        refresh_sidebar(
+            &ui,
+            &projects_del.lock().unwrap(),
+            &sessions_del.lock().unwrap(),
+            new_active,
+            &groups_del.lock().unwrap(),
+            -1,
+            false,
+        );
+        save_sessions(
+            &sessions_del.lock().unwrap(),
+            &projects_del.lock().unwrap(),
+            new_active,
+        );
+    });
+
+    let ui_weak = ui.as_weak();
+    let sessions_pchat = sessions.clone();
+    let projects_pchat = projects.clone();
+    let active_pchat = active.clone();
+    let groups_pchat = groups.clone();
+    let active_group_pchat = active_group.clone();
+    ui.on_new_project_chat(move |project_index| {
+        if project_index < 0 {
+            return;
+        }
+        let project_index = project_index as usize;
+        let pname = {
+            let st = projects_pchat.lock().unwrap();
+            match st.get(project_index) {
+                Some(p) => p.name.clone(),
+                None => return,
+            }
+        };
+        {
+            let mut st = projects_pchat.lock().unwrap();
+            if let Some(p) = st.get_mut(project_index) {
+                p.expanded = true;
+            }
+        }
+        let ui = ui_weak.upgrade().unwrap();
+        sessions_pchat.lock().unwrap().push(ChatSession {
+            title: String::new(),
+            messages: Vec::new(),
+            project: pname.clone(),
+        });
+        let idx = sessions_pchat.lock().unwrap().len() - 1;
+        active_pchat.set(idx);
+        active_group_pchat.set(-1);
+        ui.set_group_mode(false);
+        ui.set_active_group_index(-1);
+        ui.set_generating(false);
+        ui.set_status("".into());
+        ui.set_chat_content_y(0.0);
+        load_chat_into_ui(
+            &ui,
+            &ChatSession { title: String::new(), messages: Vec::new(), project: pname.clone() },
+        );
+        refresh_sidebar(
+            &ui,
+            &projects_pchat.lock().unwrap(),
+            &sessions_pchat.lock().unwrap(),
+            idx,
+            &groups_pchat.lock().unwrap(),
+            -1,
+            false,
+        );
+        save_sessions(
+            &sessions_pchat.lock().unwrap(),
+            &projects_pchat.lock().unwrap(),
+            idx,
+        );
+    });
+
+    let ui_weak = ui.as_weak();
+    let projects_wiz = projects.clone();
+    let sessions_wiz = sessions.clone();
+    let active_wiz = active.clone();
+    let groups_wiz = groups.clone();
+    let active_group_wiz = active_group.clone();
+    ui.on_pick_project_folder(move || ask_dir_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+        .into());
+    ui.on_wizard_advance(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let step = ui.get_wizard_step();
+        let name = ui.get_wizard_name().trim().to_string();
+        if step == 0 {
+            if name.is_empty() {
+                ui.set_wizard_error(trs("Укажите название проекта", "Specify the project name").into());
+                return;
+            }
+            if projects_wiz.lock().unwrap().iter().any(|p| p.name == name) {
+                ui.set_wizard_error(
+                    trs("Проект с таким названием уже существует", "A project with this name already exists").into(),
+                );
+                return;
+            }
+            ui.set_wizard_error("".into());
+            ui.set_wizard_step(1);
+            return;
+        }
+        if step == 1 {
+            ui.set_wizard_error("".into());
+            ui.set_wizard_step(2);
+            return;
+        }
+        let folder = ui.get_wizard_folder().trim().to_string();
+        if !folder.is_empty() && !std::path::Path::new(&folder).is_dir() {
+            ui.set_wizard_error(
+                trs("Папка недоступна — проверьте путь", "Folder is unavailable — check the path").into(),
+            );
+            return;
+        }
+        let description = ui.get_wizard_description().to_string();
+        let instructions = ui.get_wizard_instructions().to_string();
+        projects_wiz.lock().unwrap().push(Project {
+            name: name.clone(),
+            description,
+            instructions,
+            folder,
+            expanded: true,
+        });
+        let pidx = projects_wiz.lock().unwrap().len() - 1;
+        let pname = projects_wiz.lock().unwrap()[pidx].name.clone();
+        sessions_wiz.lock().unwrap().push(ChatSession {
+            title: String::new(),
+            messages: Vec::new(),
+            project: pname.clone(),
+        });
+        let idx = sessions_wiz.lock().unwrap().len() - 1;
+        active_wiz.set(idx);
+        active_group_wiz.set(-1);
+        ui.set_group_mode(false);
+        ui.set_active_group_index(-1);
+        ui.set_generating(false);
+        ui.set_status("".into());
+        ui.set_chat_content_y(0.0);
+        load_chat_into_ui(
+            &ui,
+            &ChatSession { title: String::new(), messages: Vec::new(), project: pname },
+        );
+        refresh_sidebar(&ui, &projects_wiz.lock().unwrap(), &sessions_wiz.lock().unwrap(), idx, &groups_wiz.lock().unwrap(), -1, false);
+        save_sessions(&sessions_wiz.lock().unwrap(), &projects_wiz.lock().unwrap(), idx);
+        ui.set_wizard_open(false);
+        ui.set_wizard_step(0);
+        ui.set_wizard_name("".into());
+        ui.set_wizard_description("".into());
+        ui.set_wizard_instructions("".into());
+        ui.set_wizard_folder("".into());
+        ui.set_wizard_error("".into());
     });
 
     let ui_weak = ui.as_weak();
@@ -1855,9 +2675,10 @@ fn main() -> Result<(), slint::PlatformError> {
         models_add.push(ModelInfo {
             name: name.clone().into(),
             power,
-            url: url.into(),
+            url: url.clone().into(),
             key: key.trim().to_string().into(),
             manual: true,
+            local: is_local_url(&url),
             prompt_set: false,
         });
         ui.set_selected_model(name.into());
@@ -1997,6 +2818,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                     url: url_c.clone().into(),
                                     key: key_c.clone().into(),
                                     manual: false,
+                                    local: is_local_url(&url_c),
                                     prompt_set: settings_models
                                         .lock()
                                         .unwrap()
@@ -2037,17 +2859,15 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
 
-    let agent_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let agent_child = Arc::new(Mutex::new(None::<std::process::Child>));
-    let cancel_send = agent_cancel.clone();
-    let child_send = agent_child.clone();
-
     let ui_weak = ui.as_weak();
     let models_send = models.clone();
     let chat_send = chat.clone();
     let sessions_send = sessions.clone();
+    let projects_send = projects.clone();
     let active_send = active.clone();
     let settings_send = app_settings.clone();
+    let groups_send = groups.clone();
+    let active_group_send = active_group.clone();
     ui.on_send_message(move |text| {
         let ui = ui_weak.upgrade().unwrap();
         let text = text.trim().to_string();
@@ -2071,6 +2891,25 @@ fn main() -> Result<(), slint::PlatformError> {
         if send_idx >= sessions_send.lock().unwrap().len() {
             return;
         }
+        let is_assistant = sessions_send.lock().unwrap()[send_idx].project == ASSISTANT_MARK;
+        let cfg = if is_assistant {
+            let am = settings_send.lock().unwrap().assistant_model.clone();
+            if am.is_empty() {
+                cfg
+            } else {
+                models_send
+                    .iter()
+                    .find(|m| m.name.as_str() == am)
+                    .map(|m| ModelCfg {
+                        name: m.name.to_string(),
+                        url: m.url.to_string(),
+                        key: m.key.to_string(),
+                    })
+                    .unwrap_or(cfg)
+            }
+        } else {
+            cfg
+        };
         {
             let mut store = sessions_send.lock().unwrap();
             if store[send_idx].title.is_empty() {
@@ -2087,22 +2926,33 @@ fn main() -> Result<(), slint::PlatformError> {
                 filename: "".into(),
                 code_lines: empty_code_lines(),
             }]))),
-            agent_log: ModelRc::from(Rc::new(VecModel::from(Vec::<AgentLogLine>::new()))),
-            agent_status: "".into(),
-            agent_running: false,
         });
-        refresh_chat_list(&ui, &sessions_send.lock().unwrap(), send_idx);
-        save_sessions(&sessions_send.lock().unwrap(), send_idx);
+        refresh_sidebar(&ui, &projects_send.lock().unwrap(), &sessions_send.lock().unwrap(), send_idx, &groups_send.lock().unwrap(), active_group_send.get(), ui.get_group_mode());
+        save_sessions(&sessions_send.lock().unwrap(), &projects_send.lock().unwrap(), send_idx);
         ui.set_generating(true);
         ui.set_status(trf("Отправка запроса к {}...", "Sending request to {}...", &[&cfg.name]).into());
-        let is_code_task = looks_like_code_task(&text);
-        let mut snapshot = sessions_send.lock().unwrap()[send_idx].messages.clone();
-        if let Some(last) = snapshot.last_mut() {
-            if last.0 == "user" && is_code_task {
-                last.1 = format!("{}\n\n{}", last.1, AGENT_CHAT_SUFFIX);
-            }
-        }
-        let sys_prompt = system_prompt_for(&settings_send.lock().unwrap(), &cfg.name);
+        let snapshot = sessions_send.lock().unwrap()[send_idx].messages.clone();
+        let proj_instr = if is_assistant {
+            String::new()
+        } else {
+            let store = sessions_send.lock().unwrap();
+            let pname = store[send_idx].project.clone();
+            projects_send
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|p| p.name == pname)
+                .map(|p| p.instructions.clone())
+                .unwrap_or_default()
+        };
+        let sys_prompt = if is_assistant {
+            Some(ASSISTANT_PROMPT.to_string())
+        } else {
+            merge_system_prompts(&[
+                Some(proj_instr),
+                system_prompt_for(&settings_send.lock().unwrap(), &cfg.name),
+            ])
+        };
         let msgs = with_system_prompt(&snapshot, sys_prompt.as_deref());
         let ui_weak2 = ui_weak.clone();
         {
@@ -2116,8 +2966,8 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         }
         let sessions_answer = sessions_send.clone();
-        let cancel_run = cancel_send.clone();
-        let child_run = child_send.clone();
+        let projects_answer = projects_send.clone();
+        let groups_answer = groups_send.clone();
         thread::spawn(move || {
             let result = request_chat(&cfg, &msgs);
             let _ = slint::invoke_from_event_loop(move || {
@@ -2134,56 +2984,26 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                             }
                             let active_now = ui.get_active_chat() as usize;
-                            let mut agent_row: Option<usize> = None;
                             if active_now == send_idx {
                                 let model = ui.get_chat_history();
                                 if let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() {
-                                    let row = vm.row_count();
                                     vm.push(ChatMsg {
                                         role: "assistant".into(),
                                         blocks: parse_markdown(&answer),
-                                        agent_log: ModelRc::from(Rc::new(VecModel::from(
-                                            Vec::<AgentLogLine>::new(),
-                                        ))),
-                                        agent_status: "".into(),
-                                        agent_running: false,
                                     });
-                                    agent_row = Some(row);
                                 }
                             }
-                            refresh_chat_list(&ui, &sessions_answer.lock().unwrap(), active_now);
-                            save_sessions(&sessions_answer.lock().unwrap(), active_now);
+                            refresh_sidebar(
+                                &ui,
+                                &projects_answer.lock().unwrap(),
+                                &sessions_answer.lock().unwrap(),
+                                active_now,
+                                &groups_answer.lock().unwrap(),
+                                ui.get_active_group_index(),
+                                ui.get_group_mode(),
+                            );
+                            save_sessions(&sessions_answer.lock().unwrap(), &projects_answer.lock().unwrap(), active_now);
                             ui.set_status("".into());
-                            if let Some(row) = agent_row {
-                                let plan = parse_agent_response(&answer);
-                                if is_code_task
-                                    && !plan.files.is_empty()
-                                    && !AGENT_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst)
-                                {
-                                    let aui = AgentUi {
-                                        ui: ui_weak2.clone(),
-                                        row,
-                                        active_chat: send_idx,
-                                    };
-                                    aui.status(&trs("Выполняю…", "Running…"), true);
-                                    let cancel = cancel_run.clone();
-                                    let child = child_run.clone();
-                                    let cfg_a = cfg.clone();
-                                    let task_text = format!("{text}\n\n{AGENT_CHAT_SUFFIX}");
-                                    let answer_a = answer.clone();
-                                    let sys_agent = sys_prompt.clone();
-                                    thread::spawn(move || {
-                                        if let Err(e) = agent_task_new(
-                                            &aui, &cancel, &child, &cfg_a, sys_agent.as_deref(),
-                                            &task_text, &answer_a,
-                                        ) {
-                                            aui.log(4, &e);
-                                            aui.status(&agent_error_status(&e), false);
-                                        }
-                                        AGENT_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
-                                    });
-                                }
-                            }
                         }
                         Err(e) => {
                             ui.set_status(trf("Ошибка: {}", "Error: {}", &[&e]).into());
@@ -2200,15 +3020,6 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             });
         });
-    });
-
-    let cancel_agent = agent_cancel.clone();
-    let child_agent = agent_child.clone();
-    ui.on_agent_stop(move || {
-        cancel_agent.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(child) = child_agent.lock().unwrap().as_mut() {
-            let _ = child.kill();
-        }
     });
 
     let ui_weak = ui.as_weak();
@@ -2241,6 +3052,13 @@ fn main() -> Result<(), slint::PlatformError> {
         let mut s = settings_opts.lock().unwrap();
         s.auto_scroll = ui.get_opt_auto_scroll();
         s.open_last_chat = ui.get_opt_open_last();
+        save_settings(&s);
+    });
+
+    let settings_asst = app_settings.clone();
+    ui.on_assistant_model_changed(move |name| {
+        let mut s = settings_asst.lock().unwrap();
+        s.assistant_model = name.to_string();
         save_settings(&s);
     });
 
@@ -2300,11 +3118,421 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
+    let ui_weak = ui.as_weak();
+    let models_gwiz = models.clone();
+    ui.on_open_group_wizard(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let rows: Vec<GroupCheckModel> = models_gwiz
+            .iter()
+            .map(|m| GroupCheckModel {
+                name: m.name.clone(),
+                nick: friendly_model_name(&m.name).into(),
+                local: m.local,
+                checked: false,
+            })
+            .collect();
+        ui.set_group_check_models(ModelRc::from(Rc::new(VecModel::from(rows))));
+        ui.set_group_wizard_name("".into());
+        ui.set_group_wizard_prompt("".into());
+        ui.set_group_wizard_error("".into());
+        ui.set_group_wizard_open(true);
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_group_toggle_model(move |index| {
+        let ui = ui_weak.upgrade().unwrap();
+        let model_rc = ui.get_group_check_models();
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<GroupCheckModel>>()
+        else {
+            return;
+        };
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        if index >= vec_model.row_count() {
+            return;
+        }
+        let mut row = vec_model.row_data(index).unwrap();
+        row.checked = !row.checked;
+        vec_model.set_row_data(index, row);
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_group_nick_changed(move |index, nick| {
+        let ui = ui_weak.upgrade().unwrap();
+        let model_rc = ui.get_group_check_models();
+        let Some(vec_model) = model_rc.as_any().downcast_ref::<VecModel<GroupCheckModel>>()
+        else {
+            return;
+        };
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        if index >= vec_model.row_count() {
+            return;
+        }
+        let mut row = vec_model.row_data(index).unwrap();
+        row.nick = nick.into();
+        vec_model.set_row_data(index, row);
+    });
+
+    let ui_weak = ui.as_weak();
+    let groups_create = groups.clone();
+    let active_group_create = active_group.clone();
+    let models_create = models.clone();
+    let settings_create = app_settings.clone();
+    let projects_create = projects.clone();
+    let sessions_create = sessions.clone();
+    let active_create = active.clone();
+    ui.on_create_group(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let name = ui.get_group_wizard_name().trim().to_string();
+        if name.is_empty() {
+            ui.set_group_wizard_error(
+                trs("Укажите название группы", "Specify the group name").into(),
+            );
+            return;
+        }
+        let checked: Vec<(String, String)> = ui
+            .get_group_check_models()
+            .iter()
+            .filter(|c| c.checked)
+            .map(|c| {
+                let nick = c.nick.trim().to_string();
+                let nick = if nick.is_empty() {
+                    friendly_model_name(&c.name)
+                } else {
+                    nick
+                };
+                (c.name.to_string(), nick)
+            })
+            .collect();
+        if checked.is_empty() {
+            ui.set_group_wizard_error(
+                trs("Выберите хотя бы одну модель", "Select at least one model").into(),
+            );
+            return;
+        }
+        let mut seen_nicks = std::collections::HashSet::new();
+        if checked
+            .iter()
+            .any(|(_, n)| !seen_nicks.insert(n.to_lowercase()))
+        {
+            ui.set_group_wizard_error(
+                trs(
+                    "Имена участников должны различаться",
+                    "Member names must be unique",
+                )
+                .into(),
+            );
+            return;
+        }
+        {
+            let gs = groups_create.lock().unwrap();
+            if gs.iter().any(|g| g.name == name) {
+                ui.set_group_wizard_error(
+                    trs(
+                        "Группа с таким названием уже существует",
+                        "A group with this name already exists",
+                    )
+                    .into(),
+                );
+                return;
+            }
+        }
+        let prompt = ui.get_group_wizard_prompt().to_string();
+        let members: Vec<GroupMember> = checked
+            .iter()
+            .enumerate()
+            .map(|(i, (mname, nick))| GroupMember {
+                id: group_uid("m"),
+                name: nick.clone(),
+                model: mname.clone(),
+                prompt: system_prompt_for(&settings_create.lock().unwrap(), mname)
+                    .unwrap_or_default(),
+                color: i % 8,
+                local: models_create
+                    .iter()
+                    .find(|m| m.name.as_str() == mname.as_str())
+                    .map(|m| m.local)
+                    .unwrap_or(false),
+            })
+            .collect();
+        groups_create.lock().unwrap().push(GroupChat {
+            id: group_uid("g"),
+            name: name.clone(),
+            prompt,
+            members,
+            messages: Vec::new(),
+        });
+        let gi = groups_create.lock().unwrap().len() - 1;
+        save_groups(&groups_create.lock().unwrap());
+        let g = groups_create.lock().unwrap()[gi].clone();
+        active_group_create.set(gi as i32);
+        ui.set_group_mode(true);
+        ui.set_active_group_index(gi as i32);
+        load_group_into_ui(&ui, &g);
+        refresh_sidebar(
+            &ui,
+            &projects_create.lock().unwrap(),
+            &sessions_create.lock().unwrap(),
+            active_create.get(),
+            &groups_create.lock().unwrap(),
+            gi as i32,
+            true,
+        );
+        ui.set_group_wizard_open(false);
+        ui.set_group_wizard_name("".into());
+        ui.set_group_wizard_prompt("".into());
+        ui.set_group_wizard_error("".into());
+    });
+
+    let ui_weak = ui.as_weak();
+    let groups_delg = groups.clone();
+    let active_group_delg = active_group.clone();
+    let stop_delg = group_stop.clone();
+    let projects_delg = projects.clone();
+    let sessions_delg = sessions.clone();
+    let active_delg = active.clone();
+    ui.on_delete_group(move |index| {
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        {
+            let mut gs = groups_delg.lock().unwrap();
+            if index >= gs.len() {
+                return;
+            }
+            gs.remove(index);
+            save_groups(&gs);
+        }
+        stop_delg.store(true, std::sync::atomic::Ordering::Relaxed);
+        let ui = ui_weak.upgrade().unwrap();
+        if active_group_delg.get() == index as i32 || active_group_delg.get() >= groups_delg.lock().unwrap().len() as i32 {
+            active_group_delg.set(-1);
+            ui.set_group_mode(false);
+            ui.set_active_group_index(-1);
+        } else if active_group_delg.get() > index as i32 {
+            let new_index = active_group_delg.get() - 1;
+            active_group_delg.set(new_index);
+            ui.set_active_group_index(new_index);
+        }
+        ui.set_group_generating(false);
+        refresh_sidebar(
+            &ui,
+            &projects_delg.lock().unwrap(),
+            &sessions_delg.lock().unwrap(),
+            active_delg.get(),
+            &groups_delg.lock().unwrap(),
+            active_group_delg.get(),
+            ui.get_group_mode(),
+        );
+    });
+
+    let ui_weak = ui.as_weak();
+    let groups_gsend = groups.clone();
+    let active_group_gsend = active_group.clone();
+    let models_gsend = models.clone();
+    let stop_gsend = group_stop.clone();
+    ui.on_send_group_message(move |text| {
+        let ui = ui_weak.upgrade().unwrap();
+        let raw = text.trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let gi = active_group_gsend.get();
+        if gi < 0 {
+            return;
+        }
+        let gi = gi as usize;
+        let was_generating = ui.get_group_generating();
+        let (members, mention_disp, msg) = {
+            let mut gs = groups_gsend.lock().unwrap();
+            if gi >= gs.len() {
+                return;
+            }
+            let g = &mut gs[gi];
+            let usage = |ru: &str, en: &str| GroupMsgData {
+                author: "user".to_string(),
+                text: trs(ru, en),
+                ts: now_secs(),
+                err: true,
+                ..Default::default()
+            };
+            let (private_to, offer, body, disp, usage_msg) = match parse_group_command(&raw) {
+                GroupCommand::Private { target, body } => {
+                    if target.is_empty() || body.is_empty() {
+                        (
+                            String::new(),
+                            false,
+                            String::new(),
+                            String::new(),
+                            usage(
+                                "Использование: /private @Имя вопрос — вопрос увидит только указанный участник",
+                                "Usage: /private @Name question — only the named member will see it",
+                            ),
+                        )
+                    } else {
+                        match g
+                            .members
+                            .iter()
+                            .find(|m| {
+                                m.name.to_lowercase() == target.to_lowercase()
+                                    || (target.len() >= 3
+                                        && m.name.to_lowercase().starts_with(&target.to_lowercase()))
+                            }) {
+                            Some(tm) => (
+                                tm.name.clone(),
+                                false,
+                                body,
+                                format!("@{}", tm.name),
+                                GroupMsgData::default(),
+                            ),
+                            None => (
+                                String::new(),
+                                false,
+                                String::new(),
+                                String::new(),
+                                GroupMsgData {
+                                    author: "user".to_string(),
+                                    text: format!(
+                                        "{} @{target}",
+                                        trs("Участник не найден:", "Member not found:")
+                                    ),
+                                    ts: now_secs(),
+                                    err: true,
+                                    ..Default::default()
+                                },
+                            ),
+                        }
+                    }
+                }
+                GroupCommand::Offer { body } => {
+                    if body.is_empty() {
+                        (
+                            String::new(),
+                            false,
+                            String::new(),
+                            String::new(),
+                            usage(
+                                "Использование: /offer текст — предложение, которое участники оценят 👍/👎",
+                                "Usage: /offer text — a proposal members will vote 👍/👎 on",
+                            ),
+                        )
+                    } else {
+                        (
+                            String::new(),
+                            true,
+                            body,
+                            String::new(),
+                            GroupMsgData::default(),
+                        )
+                    }
+                }
+                GroupCommand::Normal => {
+                    let parsed = parse_mentions(&raw, &g.members);
+                    let disp = if parsed.all {
+                        "@all".to_string()
+                    } else {
+                        parsed
+                            .names
+                            .iter()
+                            .map(|n| format!("@{n}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    };
+                    (
+                        String::new(),
+                        false,
+                        raw.clone(),
+                        disp,
+                        GroupMsgData::default(),
+                    )
+                }
+            };
+            if !usage_msg.text.is_empty() {
+                g.messages.push(usage_msg.clone());
+                (g.members.clone(), String::new(), usage_msg)
+            } else {
+                let msg = GroupMsgData {
+                    author: "user".to_string(),
+                    text: body,
+                    ts: now_secs(),
+                    mentions: disp.clone(),
+                    private_to,
+                    offer,
+                    ..Default::default()
+                };
+                g.messages.push(msg.clone());
+                (g.members.clone(), disp, msg)
+            }
+        };
+        save_groups(&groups_gsend.lock().unwrap());
+        group_push_msg(
+            &ui_weak,
+            GroupMsgUi {
+                name: trs("Вы", "You"),
+                letter: first_letter(&trs("Вы", "You")),
+                color: -1,
+                text: msg.text.clone(),
+                is_user: true,
+                err: msg.err,
+                mentions: mention_disp.clone(),
+                private_to: msg.private_to.clone(),
+                is_offer: msg.offer,
+                likes: msg.likes,
+                dislikes: msg.dislikes,
+            },
+        );
+        if msg.err {
+            return;
+        }
+        let cfgs: std::collections::HashMap<String, ModelCfg> = models_gsend
+            .iter()
+            .map(|m| {
+                (
+                    m.name.to_string(),
+                    ModelCfg {
+                        name: m.name.to_string(),
+                        url: m.url.to_string(),
+                        key: m.key.to_string(),
+                    },
+                )
+            })
+            .collect();
+        if members.is_empty() {
+            return;
+        }
+        if was_generating {
+            return;
+        }
+        ui.set_group_generating(true);
+        stop_gsend.store(false, std::sync::atomic::Ordering::Relaxed);
+        let groups_mgr = groups_gsend.clone();
+        let stop_mgr = stop_gsend.clone();
+        let ui_weak_mgr = ui_weak.clone();
+        thread::spawn(move || {
+            group_manager_run(groups_mgr, gi, cfgs, stop_mgr, ui_weak_mgr);
+        });
+    });
+
+    let stop_gstop = group_stop.clone();
+    let ui_weak = ui.as_weak();
+    ui.on_stop_group_discussion(move || {
+        stop_gstop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(ui) = ui_weak.upgrade() {
+            ui.set_group_generating(false);
+        }
+    });
+
     ui.run()
 }
 
 #[cfg(test)]
-mod agent_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -2329,14 +3557,6 @@ mod agent_tests {
         assert_eq!(vm.row_data(0).unwrap().filename, "code.py");
     }
 
-    #[test]
-    fn display_error_detection() {
-        assert!(is_display_error("_tkinter.TclError: no display name and no $DISPLAY environment variable"));
-        assert!(is_display_error("qt.qpa.plugin: could not connect to display"));
-        assert!(is_display_error("cannot open display"));
-        assert!(!is_display_error("Traceback (most recent call last):\nZeroDivisionError: division by zero"));
-        assert!(!is_display_error(""));
-    }
 
     #[test]
     fn settings_models_roundtrip() {
@@ -2383,14 +3603,14 @@ mod agent_tests {
     }
 
     #[test]
-    fn code_task_detection() {
-        assert!(looks_like_code_task("Напиши калькулятор на Python"));
-        assert!(looks_like_code_task("Создай файл index.html"));
-        assert!(looks_like_code_task("Сделай бота для телеграма"));
-        assert!(looks_like_code_task("write a snake game"));
-        assert!(!looks_like_code_task("Кто ты?"));
-        assert!(!looks_like_code_task("Привет, как дела?"));
-        assert!(!looks_like_code_task("Что ты умеешь?"));
+    fn is_local_url_detects_local_hosts() {
+        assert!(is_local_url("http://localhost:11434/v1"));
+        assert!(is_local_url("http://127.0.0.1:8080"));
+        assert!(is_local_url("http://192.168.1.5:1234"));
+        assert!(is_local_url("http://10.0.0.2"));
+        assert!(is_local_url("http://ollama"));
+        assert!(!is_local_url("https://api.openai.com/v1"));
+        assert!(!is_local_url("https://openrouter.ai/api/v1"));
     }
 
     #[test]
@@ -2407,66 +3627,266 @@ mod agent_tests {
         assert_eq!(lines[0].kind, 0);
     }
 
-    #[test]
-    fn parse_files_and_install() {
-        let md = "Решение ниже.\n\n```python main.py\nprint('hi')\n```\n\n```install\npip install requests\npip install rich\n```\n";
-        let plan = parse_agent_response(md);
-        assert_eq!(plan.files.len(), 1);
-        assert_eq!(plan.files[0].0, "main.py");
-        assert_eq!(plan.files[0].1, "print('hi')");
-        assert_eq!(plan.install, vec!["pip install requests", "pip install rich"]);
+    fn test_members() -> Vec<GroupMember> {
+        vec![
+            GroupMember {
+                id: "m1".into(),
+                name: "Gemini".into(),
+                model: "gemini".into(),
+                prompt: String::new(),
+                color: 0,
+                local: false,
+            },
+            GroupMember {
+                id: "m2".into(),
+                name: "Локал".into(),
+                model: "llama3".into(),
+                prompt: String::new(),
+                color: 1,
+                local: true,
+            },
+        ]
     }
 
     #[test]
-    fn parse_empty_install_means_no_deps() {
-        let md = "```python main.py\nprint(1)\n```\n\n```install\n# зависимостей нет\n```\n";
-        let plan = parse_agent_response(md);
-        assert_eq!(plan.files.len(), 1);
-        assert!(plan.install.is_empty());
+    fn parse_mentions_exact_prefix_and_all() {
+        let members = test_members();
+        let m = parse_mentions("Привет @Gemini, что скажешь?", &members);
+        assert_eq!(m.indices, vec![0]);
+        assert!(!m.all);
+
+        let m = parse_mentions("@gem, ответь", &members);
+        assert_eq!(m.indices, vec![0]);
+
+        let m = parse_mentions("@all собираемся", &members);
+        assert!(m.all);
+        assert!(m.indices.is_empty());
+
+        let m = parse_mentions("без упоминаний", &members);
+        assert!(!m.all);
+        assert!(m.indices.is_empty());
+
+        let m = parse_mentions("@Gemini @Локал @Gemini", &members);
+        assert_eq!(m.indices, vec![0, 1]);
     }
 
     #[test]
-    fn parse_without_filename_uses_default() {
-        let md = "```python\nprint(1)\n```\n";
-        let plan = parse_agent_response(md);
-        assert_eq!(plan.files[0].0, "code.py");
+    fn silence_mark_detection() {
+        assert!(is_silence("<NO_RESPONSE>"));
+        assert!(is_silence("  <NO_RESPONSE>\n"));
+        assert!(is_silence("`<NO_RESPONSE>`"));
+        assert!(!is_silence("<no_response_extra>"));
+        assert!(!is_silence("Обычный ответ"));
     }
 
     #[test]
-    fn parse_dedupes_duplicate_names() {
-        let md = "```python main.py\nprint(1)\n```\n```python main.py\nprint(2)\n```\n";
-        let plan = parse_agent_response(md);
-        assert_eq!(plan.files.len(), 2);
-        assert_eq!(plan.files[0].0, "main.py");
-        assert_eq!(plan.files[1].0, "main-2.py");
+    fn groups_json_roundtrip() {
+        let groups = vec![GroupChat {
+            id: "g1".into(),
+            name: "Команда".into(),
+            prompt: "Обсуждаем код".into(),
+            members: test_members(),
+            messages: vec![
+                GroupMsgData {
+                    author: "user".into(),
+                    name: String::new(),
+                    text: "Вопрос?".into(),
+                    ts: 42,
+                    err: false,
+                    mentions: "@all".into(),
+                    ..Default::default()
+                },
+                GroupMsgData {
+                    author: "m1".into(),
+                    name: "Gemini".into(),
+                    text: "Ответ".into(),
+                    ts: 43,
+                    err: false,
+                    mentions: String::new(),
+                    ..Default::default()
+                },
+            ],
+        }];
+        let doc = build_groups_doc(&groups);
+        let parsed = parse_groups_doc(&doc);
+        assert_eq!(parsed.len(), 1);
+        let g = &parsed[0];
+        assert_eq!(g.name, "Команда");
+        assert_eq!(g.prompt, "Обсуждаем код");
+        assert_eq!(g.members.len(), 2);
+        assert!(g.members[1].local);
+        assert_eq!(g.members[1].color, 1);
+        assert_eq!(g.messages.len(), 2);
+        assert_eq!(g.messages[0].mentions, "@all");
+        assert_eq!(g.messages[1].author, "m1");
     }
 
     #[test]
-    fn install_args_allowlist() {
-        assert!(install_command_args("pip install requests").is_some());
-        assert!(install_command_args("pip3 install numpy==1.2").is_some());
-        assert!(install_command_args("python3 -m pip install pandas").is_some());
-        assert!(install_command_args("rm -rf /").is_none());
-        assert!(install_command_args("pip").is_none());
-        assert!(install_command_args("pip uninstall requests").is_none());
-        assert!(install_command_args("pip install a; b").is_none());
-        assert!(install_command_args("pip install $(x)").is_none());
-        assert!(install_command_args("# comment").is_none());
-    }
-
-    #[test]
-    fn entry_file_prefers_main() {
-        let files = vec![
-            ("utils.py".to_string(), "".to_string()),
-            ("main.py".to_string(), "".to_string()),
+    fn trailing_model_messages_counts_streak() {
+        let msgs = vec![
+            GroupMsgData {
+                author: "user".into(),
+                name: String::new(),
+                text: "в".into(),
+                ts: 0,
+                err: false,
+                mentions: String::new(),
+                ..Default::default()
+            },
+            GroupMsgData {
+                author: "m1".into(),
+                name: "A".into(),
+                text: "1".into(),
+                ts: 1,
+                err: false,
+                mentions: String::new(),
+                ..Default::default()
+            },
+            GroupMsgData {
+                author: "m2".into(),
+                name: "B".into(),
+                text: "2".into(),
+                ts: 2,
+                err: false,
+                mentions: String::new(),
+                ..Default::default()
+            },
         ];
-        assert_eq!(agent_entry_file(&files).as_deref(), Some("main.py"));
-        assert!(agent_entry_file(&[("main.rs".to_string(), "".to_string())]).is_none());
+        assert_eq!(trailing_model_messages(&msgs), 2);
+        let mut with_err = msgs.clone();
+        with_err.push(GroupMsgData {
+            author: "m1".into(),
+            name: "A".into(),
+            text: "ошибка".into(),
+            ts: 3,
+            err: true,
+            mentions: String::new(),
+            ..Default::default()
+        });
+        assert_eq!(trailing_model_messages(&with_err), 0);
     }
 
     #[test]
-    fn unique_names() {
-        assert_eq!(agent_unique_name("main.py"), "main-2.py");
-        assert_eq!(agent_unique_name("Makefile"), "Makefile-2");
+    fn group_request_messages_labels_authors() {
+        let msgs = vec![
+            GroupMsgData {
+                author: "user".into(),
+                name: String::new(),
+                text: "вопрос".into(),
+                ts: 0,
+                err: false,
+                mentions: String::new(),
+                ..Default::default()
+            },
+            GroupMsgData {
+                author: "m1".into(),
+                name: "Gemini".into(),
+                text: "ответ Gemini".into(),
+                ts: 1,
+                err: false,
+                mentions: String::new(),
+                ..Default::default()
+            },
+            GroupMsgData {
+                author: "m2".into(),
+                name: "Локал".into(),
+                text: "ошибка".into(),
+                ts: 2,
+                err: true,
+                mentions: String::new(),
+                ..Default::default()
+            },
+        ];
+        let req = group_request_messages(&msgs, "m2", "Локал");
+        assert_eq!(req.len(), 2);
+        assert_eq!(req[0], ("user".to_string(), "вопрос".to_string()));
+        assert_eq!(req[1], ("user".to_string(), "Gemini: ответ Gemini".to_string()));
+    }
+
+    #[test]
+    fn group_system_prompt_contains_context() {
+        let g = GroupChat {
+            id: "g1".into(),
+            name: "Команда".into(),
+            prompt: "Правила".into(),
+            members: test_members(),
+            messages: Vec::new(),
+        };
+        let member = &g.members[0];
+        let sys = build_group_system_prompt(&g, member, "@Локал", true, 3);
+        assert!(sys.contains("Gemini"));
+        assert!(sys.contains("это ты"));
+        assert!(sys.contains("обязан ответить"));
+        assert!(sys.contains("@Локал"));
+        assert!(sys.contains("Правила"));
+        assert!(sys.contains("сообщений моделей"));
+        assert!(sys.contains(GROUP_SILENCE_MARK));
+    }
+
+    #[test]
+    fn group_limit_constant_ready_for_tuning() {
+        assert_eq!(GROUP_MAX_AUTO, 10);
+    }
+
+    #[test]
+    fn friendly_model_name_cleans_ids() {
+        assert_eq!(friendly_model_name("models/gemini-flash-lite-latest"), "Gemini Flash Lite");
+        assert_eq!(friendly_model_name("gpt-4o-mini"), "Gpt 4o Mini");
+        assert_eq!(friendly_model_name("llama3.1"), "Llama3 1");
+    }
+
+    #[test]
+    fn parse_group_command_detects_private_and_offer() {
+        match parse_group_command("/private @Гем как дела?") {
+            GroupCommand::Private { target, body } => {
+                assert_eq!(target, "Гем");
+                assert_eq!(body, "как дела?");
+            }
+            _ => panic!("expected private"),
+        }
+        match parse_group_command("/offer Добавить тёмную тему") {
+            GroupCommand::Offer { body } => assert_eq!(body, "Добавить тёмную тему"),
+            _ => panic!("expected offer"),
+        }
+        match parse_group_command("привет всем") {
+            GroupCommand::Normal => {}
+            _ => panic!("expected normal"),
+        }
+    }
+
+    #[test]
+    fn parse_vote_accepts_plus_minus_and_words() {
+        assert_eq!(parse_vote("+"), Some(true));
+        assert_eq!(parse_vote("-"), Some(false));
+        assert_eq!(parse_vote("`+`"), Some(true));
+        assert_eq!(parse_vote("Лайк"), Some(true));
+        assert_eq!(parse_vote("dislike"), Some(false));
+        assert_eq!(parse_vote("Согласен, но обсудим"), None);
+    }
+
+    #[test]
+    fn group_request_messages_hides_private_from_others() {
+        let msgs = vec![
+            GroupMsgData {
+                author: "user".into(),
+                text: "личный вопрос".into(),
+                ts: 0,
+                mentions: "@Gemini".into(),
+                private_to: "Gemini".into(),
+                ..Default::default()
+            },
+            GroupMsgData {
+                author: "user".into(),
+                text: "общий вопрос".into(),
+                ts: 1,
+                offer: true,
+                ..Default::default()
+            },
+        ];
+        let for_target = group_request_messages(&msgs, "m1", "Gemini");
+        assert_eq!(for_target.len(), 2);
+        let for_other = group_request_messages(&msgs, "m2", "Локал");
+        assert_eq!(for_other.len(), 1);
+        assert!(for_other[0].1.contains("Предложение"));
     }
 }
