@@ -2651,13 +2651,13 @@ export component AppWindow inherits Window {
                             spacing: 2px;
 
                             for it[i] in root.sidebar-items: Rectangle {
-                                height: it.kind == 0 || it.kind == 3 || it.kind == 4 ? 26px : 30px;
+                                height: it.kind == 0 || it.kind == 3 ? 26px : 30px;
                                 border-radius: 8px;
                                 border-width: 1px;
-                                border-color: it.active && it.kind != 0 && it.kind != 3 && it.kind != 4
+                                border-color: it.active && it.kind != 0 && it.kind != 3
                                     ? Theme.user-border
                                     : (side-touch.has-hover ? Theme.hover-bg : transparent);
-                                background: it.active && it.kind != 0 && it.kind != 3 && it.kind != 4
+                                background: it.active && it.kind != 0 && it.kind != 3
                                     ? Theme.row-active
                                     : (side-touch.has-hover ? Theme.row-hover : transparent);
                                 animate background { duration: 140ms; }
@@ -2694,13 +2694,12 @@ export component AppWindow inherits Window {
                                     width: parent.width - (it.kind == 0 ? 40px : (it.kind == 1 ? 34px : 20px));
                                     height: parent.height;
                                     vertical-alignment: center;
-                                    text: it.kind == 4 ? L10n.tr("Ассистент")
-                                        : it.kind == 3 ? L10n.tr("Чаты")
+                                    text: it.kind == 3 ? L10n.tr("Чаты")
                                         : (it.title == "" ? L10n.tr("Новый чат") : it.title);
                                     font-size: 11px;
-                                    font-weight: it.kind == 0 || it.kind == 3 || it.kind == 4 ? 700 : 400;
+                                    font-weight: it.kind == 0 || it.kind == 3 ? 700 : 400;
                                     overflow: elide;
-                                    color: it.active && it.kind != 0 && it.kind != 3 && it.kind != 4 ? Theme.text : Theme.text-dim;
+                                    color: it.active && it.kind != 0 && it.kind != 3 ? Theme.text : Theme.text-dim;
                                 }
 
                                 // «+» у проекта — новый чат внутри проекта

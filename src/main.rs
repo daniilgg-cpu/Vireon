@@ -690,13 +690,7 @@ fn refresh_sidebar(
     active_chat: usize,
 ) {
     let mut items: Vec<SidebarItem> = Vec::new();
-    // Системный раздел «Ассистент» — всегда перед проектами
-    items.push(SidebarItem {
-        kind: 4,
-        title: ASSISTANT_TITLE.into(),
-        index: -1,
-        active: false.into(),
-    });
+    // Системный чат «Ассистент» — один, всегда первым в списке
     for (si, s) in sessions.iter().enumerate() {
         if s.project == ASSISTANT_MARK {
             items.push(SidebarItem {
