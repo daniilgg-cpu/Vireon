@@ -1,6 +1,7 @@
 slint::include_modules!();
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
@@ -48,25 +49,43 @@ fn normalize_models_endpoint(url: &str) -> String {
     }
 }
 
-fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_read(Duration::from_secs(120))
-        .timeout_write(Duration::from_secs(30))
-        .build();
-    let url = normalize_endpoint(&cfg.url);
-    let mut req = agent.post(&url);
-    if !cfg.key.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {}", cfg.key));
-    }
-    let body = serde_json::json!({
+static GEN_TEMPERATURE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static GEN_HASHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn gen_temperature() -> f32 {
+    f32::from_bits(GEN_TEMPERATURE.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+fn set_gen_options(temperature: f32, hashing: bool) {
+    GEN_TEMPERATURE.store(
+        temperature.to_bits(),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    GEN_HASHING.store(hashing, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn chat_request_body(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    stream: bool,
+) -> serde_json::Value {
+    let t = gen_temperature();
+    let mut body = serde_json::json!({
         "model": cfg.name,
         "messages": messages
             .iter()
             .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
             .collect::<Vec<_>>(),
-        "stream": false
+        "stream": stream
     });
-    let resp = req.send_json(body).map_err(|e| match e {
+    if t > 0.0 {
+        body["temperature"] = serde_json::json!(t);
+    }
+    body
+}
+
+fn request_error(e: ureq::Error) -> String {
+    match e {
         ureq::Error::Status(code, r) => format!(
             "HTTP {code}: {}",
             r.into_string()
@@ -76,12 +95,113 @@ fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String,
                 .collect::<String>()
         ),
         ureq::Error::Transport(t) => format!("Сеть: {t}"),
-    })?;
+    }
+}
+
+fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String, String> {
+    let hashing = GEN_HASHING.load(std::sync::atomic::Ordering::SeqCst);
+    let key = if hashing {
+        Some(cache_key(cfg, messages, gen_temperature()))
+    } else {
+        None
+    };
+    if let Some(k) = &key {
+        if let Some(hit) = cache_lookup(k) {
+            return Ok(hit);
+        }
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(30))
+        .build();
+    let mut req = agent.post(&normalize_endpoint(&cfg.url));
+    if !cfg.key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", cfg.key));
+    }
+    let resp = req
+        .send_json(chat_request_body(cfg, messages, false))
+        .map_err(request_error)?;
     let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
-    v["choices"][0]["message"]["content"]
+    let answer = v["choices"][0]["message"]["content"]
         .as_str()
         .map(|s| s.to_string())
-        .ok_or_else(|| "Неожиданный формат ответа".to_string())
+        .ok_or_else(|| "Неожиданный формат ответа".to_string())?;
+    if let Some(k) = &key {
+        cache_store(k, &answer);
+    }
+    Ok(answer)
+}
+
+fn request_chat_stream(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    acc: &std::sync::Mutex<String>,
+    send_idx: usize,
+    ui_weak: &slint::Weak<AppWindow>,
+    rendered: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<String, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(30))
+        .build();
+    let mut req = agent.post(&normalize_endpoint(&cfg.url));
+    if !cfg.key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", cfg.key));
+    }
+    let resp = req
+        .send_json(chat_request_body(cfg, messages, true))
+        .map_err(request_error)?;
+    let reader = std::io::BufReader::new(resp.into_reader());
+    for line in reader.lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        let line = line.trim();
+        if !line.starts_with("data:") {
+            continue;
+        }
+        let data = line[5..].trim();
+        if data == "[DONE]" {
+            break;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+            continue;
+        };
+        let Some(chunk) = v["choices"][0]["delta"]["content"].as_str() else {
+            continue;
+        };
+        let full = {
+            let mut a = acc.lock().unwrap();
+            a.push_str(chunk);
+            a.clone()
+        };
+        let ui_w = ui_weak.clone();
+        let rendered = rendered.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = ui_w.upgrade() else { return };
+                if ui.get_active_chat() as usize != send_idx {
+                    return;
+                }
+                let model = ui.get_chat_history();
+                let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() else {
+                    return;
+                };
+                let msg = ChatMsg {
+                    role: "assistant".into(),
+                    blocks: parse_markdown(&full),
+                };
+                if rendered.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(last) = vm.row_count().checked_sub(1) {
+                        vm.set_row_data(last, msg);
+                    }
+                } else {
+                    vm.push(msg);
+                }
+            });
+    }
+    let answer = acc.lock().unwrap().clone();
+    if answer.trim().is_empty() {
+        return Err("Пустой ответ модели".to_string());
+    }
+    Ok(answer)
 }
 
 fn fetch_models(base: &str, key: &str) -> Result<Vec<String>, String> {
@@ -1133,7 +1253,12 @@ fn refresh_sidebar(
     }
     ui.set_assistant_index(assistant_index);
     ui.set_assistant_active(assistant_active);
+    let feat_projects = ui.get_feat_projects();
+    let feat_groups = ui.get_feat_groups();
     for (pi, p) in projects.iter().enumerate() {
+        if !feat_projects {
+            break;
+        }
         let proj_active = sessions
             .get(active_chat)
             .map(|s| s.project == p.name)
@@ -1175,22 +1300,70 @@ fn refresh_sidebar(
         }
     }
     // Секция групповых чатов
-    items.push(SidebarItem {
+    if feat_groups {
+        items.push(SidebarItem {
         kind: 6,
         title: "Группы".into(),
         index: -1,
         active: false.into(),
     });
-    for (gi, g) in groups.iter().enumerate() {
-        items.push(SidebarItem {
-            kind: 7,
-            title: g.name.clone().into(),
-            index: gi as i32,
-            active: (group_mode && gi as i32 == active_group).into(),
-        });
+        for (gi, g) in groups.iter().enumerate() {
+            items.push(SidebarItem {
+                kind: 7,
+                title: g.name.clone().into(),
+                index: gi as i32,
+                active: (group_mode && gi as i32 == active_group).into(),
+            });
+        }
     }
     ui.set_sidebar_items(ModelRc::from(Rc::new(VecModel::from(items))));
     ui.set_active_chat(active_chat as i32);
+}
+
+fn enforce_features(
+    ui: &AppWindow,
+    sessions: &Arc<Mutex<Vec<ChatSession>>>,
+    active: &std::cell::Cell<usize>,
+) {
+    let feat_projects = ui.get_feat_projects();
+    let feat_assistant = ui.get_feat_assistant();
+    let idx = active.get();
+    let blocked = {
+        let st = sessions.lock().unwrap();
+        match st.get(idx) {
+            Some(s) => {
+                (s.project == ASSISTANT_MARK && !feat_assistant)
+                    || (!s.project.is_empty()
+                        && s.project != ASSISTANT_MARK
+                        && !feat_projects)
+            }
+            None => false,
+        }
+    };
+    if !blocked {
+        return;
+    }
+    let target = {
+        let mut st = sessions.lock().unwrap();
+        let mut found = None;
+        for (i, s) in st.iter().enumerate() {
+            if s.project.is_empty() {
+                found = Some(i);
+                break;
+            }
+        }
+        found.unwrap_or_else(|| {
+            st.push(ChatSession {
+                title: String::new(),
+                messages: Vec::new(),
+                project: String::new(),
+            });
+            st.len() - 1
+        })
+    };
+    active.set(target);
+    let cur = sessions.lock().unwrap()[target].clone();
+    load_chat_into_ui(ui, &cur);
 }
 
 fn first_letter(name: &str) -> String {
@@ -1785,6 +1958,12 @@ struct AppSettings {
     lang_en: bool,
     auto_scroll: bool,
     open_last_chat: bool,
+    feat_projects: bool,
+    feat_groups: bool,
+    feat_assistant: bool,
+    gen_temperature: f32,
+    gen_streaming: bool,
+    gen_hashing: bool,
     assistant_model: String,
     sys_default: PromptEntry,
     model_prompts: std::collections::BTreeMap<String, PromptEntry>,
@@ -1798,6 +1977,12 @@ impl Default for AppSettings {
             lang_en: false,
             auto_scroll: true,
             open_last_chat: true,
+            feat_projects: true,
+            feat_groups: true,
+            feat_assistant: true,
+            gen_temperature: 0.7,
+            gen_streaming: false,
+            gen_hashing: false,
             assistant_model: String::new(),
             sys_default: PromptEntry {
                 enabled: false,
@@ -1816,6 +2001,62 @@ fn settings_file() -> Option<PathBuf> {
     Some(dir.join("settings.json"))
 }
 
+fn cache_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".local/share/vireon");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("response_cache.json"))
+}
+
+fn cache_key(cfg: &ModelCfg, messages: &[(String, String)], temperature: f32) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    feed(cfg.name.as_bytes());
+    feed(&temperature.to_bits().to_le_bytes());
+    for (role, content) in messages {
+        feed(role.as_bytes());
+        feed(b"\x1f");
+        feed(content.as_bytes());
+        feed(b"\x1e");
+    }
+    format!("{h:016x}")
+}
+
+fn cache_lookup(key: &str) -> Option<String> {
+    let path = cache_file()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let doc = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+    doc.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+}
+
+fn cache_store(key: &str, answer: &str) {
+    let Some(path) = cache_file() else {
+        return;
+    };
+    let mut doc = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&t).ok())
+        .unwrap_or_default();
+    while doc.len() >= 100 {
+        let Some(first) = doc.keys().next().cloned() else {
+            break;
+        };
+        doc.remove(&first);
+    }
+    doc.insert(
+        key.to_string(),
+        serde_json::Value::String(answer.to_string()),
+    );
+    let _ = std::fs::write(&path, serde_json::Value::Object(doc).to_string());
+}
+
 fn save_settings(s: &AppSettings) {
     let Some(path) = settings_file() else {
         return;
@@ -1826,6 +2067,12 @@ fn save_settings(s: &AppSettings) {
         "lang_en": s.lang_en,
         "auto_scroll": s.auto_scroll,
         "open_last_chat": s.open_last_chat,
+        "feat_projects": s.feat_projects,
+        "feat_groups": s.feat_groups,
+        "feat_assistant": s.feat_assistant,
+        "gen_temperature": s.gen_temperature,
+        "gen_streaming": s.gen_streaming,
+        "gen_hashing": s.gen_hashing,
         "assistant_model": s.assistant_model,
         "sys_default": prompts(&s.sys_default),
         "model_prompts": s
@@ -1931,6 +2178,31 @@ fn load_settings() -> AppSettings {
             .get("open_last_chat")
             .and_then(|t| t.as_bool())
             .unwrap_or(true),
+        feat_projects: doc
+            .get("feat_projects")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(true),
+        feat_groups: doc
+            .get("feat_groups")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(true),
+        feat_assistant: doc
+            .get("feat_assistant")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(true),
+        gen_temperature: doc
+            .get("gen_temperature")
+            .and_then(|t| t.as_f64())
+            .map(|v| (v as f32).clamp(0.0, 2.0))
+            .unwrap_or(0.7),
+        gen_streaming: doc
+            .get("gen_streaming")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(false),
+        gen_hashing: doc
+            .get("gen_hashing")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(false),
         assistant_model: doc
             .get("assistant_model")
             .and_then(|t| t.as_str())
@@ -2495,6 +2767,13 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_lang_en(s.lang_en);
         ui.set_opt_auto_scroll(s.auto_scroll);
         ui.set_opt_open_last(s.open_last_chat);
+        ui.set_feat_projects(s.feat_projects);
+        ui.set_feat_groups(s.feat_groups);
+        ui.set_feat_assistant(s.feat_assistant);
+        ui.set_gen_temperature_text(format!("{}", s.gen_temperature).into());
+        ui.set_gen_streaming(s.gen_streaming);
+        ui.set_gen_hashing(s.gen_hashing);
+        set_gen_options(s.gen_temperature, s.gen_hashing);
         ui.set_sys_prompt_default(s.sys_default.text.clone().into());
         ui.set_sys_prompt_default_on(s.sys_default.enabled);
         for m in &s.models {
@@ -2535,6 +2814,16 @@ fn main() -> Result<(), slint::PlatformError> {
         refresh_sidebar(&ui, &projects.lock().unwrap(), &sessions.lock().unwrap(), idx, &groups.lock().unwrap(), -1, false);
         save_sessions(&sessions.lock().unwrap(), &projects.lock().unwrap(), idx);
     }
+    enforce_features(&ui, &sessions, &active);
+    refresh_sidebar(
+        &ui,
+        &projects.lock().unwrap(),
+        &sessions.lock().unwrap(),
+        active.get(),
+        &groups.lock().unwrap(),
+        ui.get_active_group_index(),
+        ui.get_group_mode(),
+    );
 
     let ui_weak = ui.as_weak();
     let sessions_new = sessions.clone();
@@ -3184,8 +3473,26 @@ fn main() -> Result<(), slint::PlatformError> {
         let sessions_answer = sessions_send.clone();
         let projects_answer = projects_send.clone();
         let groups_answer = groups_send.clone();
+        let use_streaming = settings_send.lock().unwrap().gen_streaming;
+        let stream_rendered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         thread::spawn(move || {
-            let result = request_chat(&cfg, &msgs);
+            let result = if use_streaming {
+                let acc = Arc::new(std::sync::Mutex::new(String::new()));
+                match request_chat_stream(&cfg, &msgs, &acc, send_idx, &ui_weak2, &stream_rendered)
+                {
+                    Ok(answer) => Ok(answer),
+                    Err(e) => {
+                        let partial = acc.lock().unwrap().clone();
+                        if partial.trim().is_empty() {
+                            Err(e)
+                        } else {
+                            Ok(partial)
+                        }
+                    }
+                }
+            } else {
+                request_chat(&cfg, &msgs)
+            };
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak2.upgrade() {
                     ui.set_generating(false);
@@ -3200,7 +3507,9 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                             }
                             let active_now = ui.get_active_chat() as usize;
-                            if active_now == send_idx {
+                            let already_streamed =
+                                use_streaming && stream_rendered.load(std::sync::atomic::Ordering::SeqCst);
+                            if active_now == send_idx && !already_streamed {
                                 let model = ui.get_chat_history();
                                 if let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() {
                                     vm.push(ChatMsg {
@@ -3268,6 +3577,56 @@ fn main() -> Result<(), slint::PlatformError> {
         let mut s = settings_opts.lock().unwrap();
         s.auto_scroll = ui.get_opt_auto_scroll();
         s.open_last_chat = ui.get_opt_open_last();
+        save_settings(&s);
+    });
+
+    let ui_weak = ui.as_weak();
+    let settings_feat = app_settings.clone();
+    let sessions_feat = sessions.clone();
+    let projects_feat = projects.clone();
+    let active_feat = active.clone();
+    let groups_feat = groups.clone();
+    let active_group_feat = active_group.clone();
+    ui.on_features_changed(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        {
+            let mut s = settings_feat.lock().unwrap();
+            s.feat_projects = ui.get_feat_projects();
+            s.feat_groups = ui.get_feat_groups();
+            s.feat_assistant = ui.get_feat_assistant();
+            save_settings(&s);
+        }
+        if !ui.get_feat_groups() && ui.get_group_mode() {
+            active_group_feat.set(-1);
+            ui.set_group_mode(false);
+            ui.set_active_group_index(-1);
+        }
+        enforce_features(&ui, &sessions_feat, &active_feat);
+        refresh_sidebar(
+            &ui,
+            &projects_feat.lock().unwrap(),
+            &sessions_feat.lock().unwrap(),
+            active_feat.get(),
+            &groups_feat.lock().unwrap(),
+            ui.get_active_group_index(),
+            ui.get_group_mode(),
+        );
+    });
+
+    let ui_weak = ui.as_weak();
+    let settings_chatgen = app_settings.clone();
+    ui.on_chatgen_changed(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let text = ui.get_gen_temperature_text().trim().replace(',', ".");
+        let mut s = settings_chatgen.lock().unwrap();
+        if let Ok(v) = text.parse::<f32>() {
+            let v = v.clamp(0.0, 2.0);
+            s.gen_temperature = v;
+            ui.set_gen_temperature_text(format!("{v}").into());
+        }
+        s.gen_streaming = ui.get_gen_streaming();
+        s.gen_hashing = ui.get_gen_hashing();
+        set_gen_options(s.gen_temperature, s.gen_hashing);
         save_settings(&s);
     });
 
@@ -3750,6 +4109,41 @@ fn main() -> Result<(), slint::PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_request_body_includes_temperature() {
+        set_gen_options(0.5, false);
+        let cfg = ModelCfg {
+            name: "m".into(),
+            url: "http://x".into(),
+            key: String::new(),
+        };
+        let body = chat_request_body(&cfg, &[("user".to_string(), "hi".to_string())], false);
+        assert_eq!(body["temperature"], 0.5);
+        assert_eq!(body["stream"], false);
+        set_gen_options(0.0, false);
+        let body = chat_request_body(&cfg, &[("user".to_string(), "hi".to_string())], false);
+        assert!(body.get("temperature").is_none());
+        set_gen_options(0.7, false);
+    }
+
+    #[test]
+    fn cache_key_is_stable_and_sensitive() {
+        let cfg = ModelCfg {
+            name: "m".into(),
+            url: "u".into(),
+            key: String::new(),
+        };
+        let msgs = vec![("user".to_string(), "hello".to_string())];
+        assert_eq!(cache_key(&cfg, &msgs, 0.7), cache_key(&cfg, &msgs, 0.7));
+        assert_ne!(cache_key(&cfg, &msgs, 0.7), cache_key(&cfg, &msgs, 0.8));
+        let other = ModelCfg {
+            name: "m2".into(),
+            url: "u".into(),
+            key: String::new(),
+        };
+        assert_ne!(cache_key(&cfg, &msgs, 0.7), cache_key(&other, &msgs, 0.7));
+    }
 
     #[test]
     fn parse_markdown_keeps_text_around_code() {

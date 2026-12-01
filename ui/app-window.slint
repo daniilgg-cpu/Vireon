@@ -152,6 +152,17 @@ export global L10n {
         if (s == "Русский") { return "Russian"; }
         if (s == "Автопрокрутка к новым сообщениям") { return "Auto-scroll to new messages"; }
         if (s == "Открывать последний чат при запуске") { return "Open last chat on startup"; }
+        if (s == "Функции") { return "Features"; }
+        if (s == "Чат и генерация") { return "Chat & generation"; }
+        if (s == "Групповые чаты") { return "Group chats"; }
+        if (s == "Температура") { return "Temperature"; }
+        if (s == "Потоковая печать") { return "Streaming output"; }
+        if (s == "Хеширование") { return "Response hashing"; }
+        if (s == "Отключённые разделы скрываются из левого меню") { return "Disabled sections are hidden from the left menu"; }
+        if (s == "Включение и отключение разделов приложения") { return "Enable or disable app sections"; }
+        if (s == "Параметры генерации ответов") { return "Response generation parameters"; }
+        if (s == "Степень случайности ответов (0.0 – 2.0)") { return "Randomness of responses (0.0 – 2.0)"; }
+        if (s == "Потоковая печать выводит ответ по мере генерации; хеширование кэширует ответы для одинаковых запросов") { return "Streaming prints the answer as it is generated; hashing caches responses for identical requests"; }
         if (s == "Общий промпт по умолчанию") { return "Default system prompt"; }
         if (s == "Свой промпт для модели") { return "Model-specific prompt"; }
         if (s == "Сохранить") { return "Save"; }
@@ -1633,6 +1644,12 @@ component SettingsView inherits Rectangle {
     in-out property <bool> lang-en;
     in-out property <bool> opt-auto-scroll;
     in-out property <bool> opt-open-last;
+    in-out property <bool> feat-projects;
+    in-out property <bool> feat-groups;
+    in-out property <bool> feat-assistant;
+    in-out property <string> gen-temperature-text;
+    in-out property <bool> gen-streaming;
+    in-out property <bool> gen-hashing;
     in-out property <string> sys-prompt-default;
     in-out property <bool> sys-prompt-default-on;
     in-out property <string> prompt-model-name;
@@ -1647,6 +1664,8 @@ component SettingsView inherits Rectangle {
     callback theme-changed(int /* theme id */);
     callback lang-changed(bool /* english */);
     callback opts-changed;
+    callback features-changed;
+    callback chatgen-changed;
     callback save-default-prompt(string /* text */, bool /* enabled */);
     callback select-prompt-model(string /* name */);
     callback save-model-prompt(string /* name */, string /* text */, bool /* enabled */);
@@ -1679,8 +1698,10 @@ component SettingsView inherits Rectangle {
             text: root.page == "theme" ? L10n.tr("Тема оформления")
                 : root.page == "lang" ? L10n.tr("Язык интерфейса")
                 : root.page == "behavior" ? L10n.tr("Поведение приложения")
+                : root.page == "features" ? L10n.tr("Функции")
                 : root.page == "prompt" ? L10n.tr("Системный промпт")
                 : root.page == "assistant" ? L10n.tr("Ассистент")
+                : root.page == "chatgen" ? L10n.tr("Чат и генерация")
                 : L10n.tr("Модели");
             font-size: 22px;
             font-weight: 800;
@@ -1693,8 +1714,10 @@ component SettingsView inherits Rectangle {
             text: root.page == "theme" ? L10n.tr("Восемь тем оформления — тёмные и светлые палитры")
                 : root.page == "lang" ? L10n.tr("Русский или English")
                 : root.page == "behavior" ? L10n.tr("Как приложение ведёт себя при работе")
+                : root.page == "features" ? L10n.tr("Включение и отключение разделов приложения")
                 : root.page == "prompt" ? L10n.tr("Системные инструкции для моделей")
                 : root.page == "assistant" ? L10n.tr("Настройки системного помощника")
+                : root.page == "chatgen" ? L10n.tr("Параметры генерации ответов")
                 : L10n.tr("Подключение AI-моделей (OpenAI-совместимый API)");
             font-size: 12.5px;
             color: Theme.text-dim;
@@ -1907,6 +1930,210 @@ component SettingsView inherits Rectangle {
                         checked <=> root.opt-open-last;
                         toggled => { root.opts-changed(); }
                     }
+                }
+            }
+        }
+
+        // ===== Страница «Функции» =====
+        if root.page == "features": Rectangle {
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.stroke-soft;
+            background: Theme.card;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.45);
+            drop-shadow-offset-y: 4px;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                Text {
+                    text: L10n.tr("Функции");
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.copper-light;
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Проекты");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ToggleSwitch {
+                        y: (parent.height - self.height) / 2;
+                        checked <=> root.feat-projects;
+                        toggled => { root.features-changed(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Групповые чаты");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ToggleSwitch {
+                        y: (parent.height - self.height) / 2;
+                        checked <=> root.feat-groups;
+                        toggled => { root.features-changed(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Ассистент");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ToggleSwitch {
+                        y: (parent.height - self.height) / 2;
+                        checked <=> root.feat-assistant;
+                        toggled => { root.features-changed(); }
+                    }
+                }
+
+                Text {
+                    text: L10n.tr("Отключённые разделы скрываются из левого меню");
+                    font-size: 11.5px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+            }
+        }
+
+        // ===== Страница «Чат и генерация» =====
+        if root.page == "chatgen": Rectangle {
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.stroke-soft;
+            background: Theme.card;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.45);
+            drop-shadow-offset-y: 4px;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                Text {
+                    text: L10n.tr("Чат и генерация");
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.copper-light;
+                }
+
+                HorizontalLayout {
+                    height: 34px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Температура");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    Rectangle {
+                        width: 90px;
+                        height: 34px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: temp-input.has-focus ? Theme.copper : Theme.stroke-soft;
+                        background: Theme.row-bg;
+                        animate border-color { duration: 120ms; }
+
+                        temp-input := TextInput {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            font-size: 12.5px;
+                            color: Theme.text;
+                            single-line: true;
+                            text <=> root.gen-temperature-text;
+                            edited => { root.chatgen-changed(); }
+                            accepted => { root.chatgen-changed(); }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Потоковая печать");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ToggleSwitch {
+                        y: (parent.height - self.height) / 2;
+                        checked <=> root.gen-streaming;
+                        toggled => { root.chatgen-changed(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Хеширование");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ToggleSwitch {
+                        y: (parent.height - self.height) / 2;
+                        checked <=> root.gen-hashing;
+                        toggled => { root.chatgen-changed(); }
+                    }
+                }
+
+                Text {
+                    text: L10n.tr("Степень случайности ответов (0.0 – 2.0)");
+                    font-size: 11.5px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+
+                Text {
+                    text: L10n.tr("Потоковая печать выводит ответ по мере генерации; хеширование кэширует ответы для одинаковых запросов");
+                    font-size: 11.5px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
                 }
             }
         }
@@ -3057,6 +3284,12 @@ export component AppWindow inherits Window {
     in-out property <bool> lang-en: false;
     in-out property <bool> opt-auto-scroll: true;
     in-out property <bool> opt-open-last: true;
+    in-out property <bool> feat-projects: true;
+    in-out property <bool> feat-groups: true;
+    in-out property <bool> feat-assistant: true;
+    in-out property <string> gen-temperature-text: "0.7";
+    in-out property <bool> gen-streaming: false;
+    in-out property <bool> gen-hashing: false;
     in-out property <string> sys-prompt-default: "";
     in-out property <bool> sys-prompt-default-on: false;
     in-out property <string> prompt-model-name: "";
@@ -3100,6 +3333,8 @@ export component AppWindow inherits Window {
     callback theme-changed(int /* theme id */);
     callback lang-changed(bool /* english */);
     callback opts-changed;
+    callback features-changed;
+    callback chatgen-changed;
     callback save-default-prompt(string /* text */, bool /* enabled */);
     callback select-prompt-model(string /* name */);
     callback save-model-prompt(string /* name */, string /* text */, bool /* enabled */);
@@ -3186,7 +3421,7 @@ export component AppWindow inherits Window {
                 Rectangle { height: 12px; }
 
                 // Системный чат «Ассистент» — над разделом «Проекты»
-                Rectangle {
+                if root.feat-assistant: Rectangle {
                     height: 30px;
                     border-radius: 8px;
                     border-width: 1px;
@@ -3218,7 +3453,7 @@ export component AppWindow inherits Window {
                 Rectangle { height: 4px; }
 
                 // Раздел «Проекты»
-                Rectangle {
+                if root.feat-projects: Rectangle {
                     height: 26px;
                     border-radius: 8px;
                     background: proj-head-touch.has-hover ? Theme.row-hover : transparent;
@@ -3555,6 +3790,12 @@ export component AppWindow inherits Window {
                         active: root.settings-page == "behavior";
                         open => { root.settings-page = "behavior"; }
                     }
+                    NavItem {
+                        vertical-stretch: 0;
+                        label: L10n.tr("Функции");
+                        active: root.settings-page == "features";
+                        open => { root.settings-page = "features"; }
+                    }
 
                     Rectangle { vertical-stretch: 0; height: 16px; }
 
@@ -3569,6 +3810,12 @@ export component AppWindow inherits Window {
 
                     Rectangle { vertical-stretch: 0; height: 6px; }
 
+                    NavItem {
+                        vertical-stretch: 0;
+                        label: L10n.tr("Чат и генерация");
+                        active: root.settings-page == "chatgen";
+                        open => { root.settings-page = "chatgen"; }
+                    }
                     NavItem {
                         vertical-stretch: 0;
                         label: L10n.tr("Подключённые");
@@ -3674,6 +3921,12 @@ export component AppWindow inherits Window {
                 lang-en <=> root.lang-en;
                 opt-auto-scroll <=> root.opt-auto-scroll;
                 opt-open-last <=> root.opt-open-last;
+                feat-projects <=> root.feat-projects;
+                feat-groups <=> root.feat-groups;
+                feat-assistant <=> root.feat-assistant;
+                gen-temperature-text <=> root.gen-temperature-text;
+                gen-streaming <=> root.gen-streaming;
+                gen-hashing <=> root.gen-hashing;
                 sys-prompt-default <=> root.sys-prompt-default;
                 sys-prompt-default-on <=> root.sys-prompt-default-on;
                 prompt-model-name <=> root.prompt-model-name;
@@ -3688,6 +3941,8 @@ export component AppWindow inherits Window {
                 theme-changed(id) => { root.theme-changed(id); }
                 lang-changed(en) => { root.lang-changed(en); }
                 opts-changed => { root.opts-changed(); }
+                features-changed => { root.features-changed(); }
+                chatgen-changed => { root.chatgen-changed(); }
                 save-default-prompt(text, enabled) => { root.save-default-prompt(text, enabled); }
                 select-prompt-model(name) => { root.select-prompt-model(name); }
                 save-model-prompt(name, text, enabled) => { root.save-model-prompt(name, text, enabled); }

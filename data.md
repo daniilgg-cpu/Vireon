@@ -37,8 +37,8 @@ Vireon — десктопное приложение, объединяющее �
 
 ## 3. Структура файлов
 
-Весь Rust — в `src/main.rs` (~4110 строк), вся разметка — в
-`ui/app-window.slint` (~4190 строк). Полная построчная карта — в `map.md`.
+Весь Rust — в `src/main.rs` (~4500 строк), вся разметка — в
+`ui/app-window.slint` (~4450 строк). Полная построчная карта — в `map.md`.
 Системные промпты — в `prompts/` (`assistant.md`, `group.md`), вкомпилированные
 через `include_str!`.
 
@@ -75,9 +75,9 @@ Vireon — десктопное приложение, объединяющее �
 см. в `export global Theme` (`ui/app-window.slint:47–101`).
 
 **Восемь тем.** Тёмная кофейная (id 0) — значения по умолчанию в .slint. Остальные
-применяются из Rust функцией `apply_theme(ui, theme_id: i32)` (src/main.rs:2284):
+применяются из Rust функцией `apply_theme(ui, theme_id: i32)` (src/main.rs:2556):
 она выбирает `Palette` (структура со всеми токенами) и перезаписывает `Theme`
-через `apply_palette`. Палитры (src/main.rs:2100–2282): 0 Кофейная тёмная,
+через `apply_palette`. Палитры (src/main.rs:2296–2682): 0 Кофейная тёмная,
 1 Кофейная светлая, 2 Океан (тёмная, синяя), 3 Изумруд (тёмная, зелёная),
 4 Аметист (тёмная, фиолетовая), 5 Обсидиан (тёмная, графит + голубой акцент),
 6 Жемчуг (светлая, серо-голубая), 7 Сакура (светлая, розовая). Выбранная тема
@@ -99,10 +99,12 @@ AppWindow
 │   ├── Логотип Vireon (VMark)
 │   ├── Вкладки: «Чат» (активна), «Многопоточность» (disabled, бейдж «Скоро»)
 │   ├── Чат «Ассистент» (системный, один, НАД разделом «Проекты» — вне
-│   │     плоского списка; клик = sidebar-click(5, assistant-index),
+│   │     плоского списка; скрывается при feat-assistant == false;
+│   │     клик = sidebar-click(5, assistant-index),
 │   │     активность/индекс — свойства assistant-active/assistant-index,
 │   │     кнопки удаления нет)
-│   ├── Раздел «Проекты» («+» по ховеру — открывает мастер создания проекта)
+│   ├── Раздел «Проекты» («+» по ховеру — открывает мастер создания проекта;
+│     скрывается при feat-projects == false, чаты проектов вместе с ним)
 │   ├── Плоский список сайдбара (Flickable, модель sidebar-items):
 │   │     kind 0 — проект (иконка папки, клик = свернуть/развернуть,
 │   │           «+» по ховеру = новый чат внутри проекта);
@@ -117,8 +119,9 @@ AppWindow
 │
 │   ЕСЛИ settings-open, весь блок выше заменяется меню настроек:
 │   ├── «‹ К чатам» (возврат)
-│   ├── «Общее»: Тема оформления / Язык интерфейса / Поведение приложения
-│   └── «Модели»: Подключённые / Системный промпт / Ассистент
+│   ├── «Общее»: Тема оформления / Язык интерфейса / Поведение приложения /
+│     Функции
+│   └── «Модели»: Чат и генерация / Подключённые / Системный промпт / Ассистент
 │   (элементы NavItem задают root.settings-page)
 └── Центральная область
     ├── GroupView    (visible: group-mode && !settings-open)
@@ -150,6 +153,13 @@ AppWindow
         ├── lang    — «Язык интерфейса»: RadioOption Русский/English
         ├── behavior— «Поведение приложения»: ToggleSwitch (автопрокрутка,
         │             открывать последний чат)
+        ├── features— «Функции»: 3 ToggleSwitch (Проекты / Групповые чаты /
+        │             Ассистент); отключённые разделы скрываются из левого меню,
+        │             активный чат отключённого раздела автоматически переключается
+        │             на обычный чат (enforce_features)
+        ├── chatgen — «Чат и генерация»: Температура (TextInput 0.0–2.0,
+        │             clamped, нормализация запятой), Потоковая печать (SSE-стриминг
+        │             в обычном чате), Хеширование (кэш ответов response_cache.json)
         ├── prompt  — «Системный промпт»: карточка общего промпта
         │             (ToggleSwitch вкл/выкл + большое многострочное поле +
         │             «Сохранить» + вспышка «Сохранено ✓») и карточка
@@ -184,10 +194,13 @@ AppWindow
   `group-check-models: [GroupCheckModel]` — все на `Rc<VecModel>` + downcast.
   Настройки: `open-settings` / `back-to-chats` (переключение сайдбара),
   `theme-changed(int)`, `lang-changed(bool)`, `opts-changed(bool,bool)`,
+  `features-changed`, `chatgen-changed`,
   `save-default-prompt(string,bool)`, `select-prompt-model(string)`,
   `save-model-prompt(string,string,bool)`, `assistant-model-changed(string)`;
   свойства `settings-open`,
   `settings-page`, `theme-id`, `lang-en`, `opt-auto-scroll`, `opt-open-last`,
+  `feat-projects/feat-groups/feat-assistant` (видимость разделов),
+  `gen-temperature-text`, `gen-streaming`, `gen-hashing`,
   `sys-prompt-default(-on)`, `prompt-model-name/text/on`, `assistant-model` — двусторонние `<=>`
   привязки между AppWindow и SettingsView (global `<=>` в этой версии Slint
   не работает — только колбэки).
@@ -273,7 +286,7 @@ AppWindow
   ]
 }
 ```
-Структуры `GroupChat` / `GroupMember` / `GroupMsgData` (src/main.rs:504–549).
+Структуры `GroupChat` / `GroupMember` / `GroupMsgData` (src/main.rs:629–659).
 Сохраняется после каждого изменения групп и после каждого сообщения
 (`save_groups` через `build_groups_doc`), загружается при старте
 (`load_groups`/`parse_groups_doc`); при отсутствии файла — пустой список.
@@ -286,6 +299,17 @@ AppWindow
 счёт голосования (пишутся в последнее предложение после опроса участников).
 Имя участника (`member.name`) — кастомный nick из мастера, `model` — сырой id.
 
+### response_cache.json (`~/.local/share/vireon/response_cache.json`)
+```json
+{ "a1b2c3d4e5f60718": "Текст кэшированного ответа модели" }
+```
+Включается настройкой «Хеширование» (gen_hashing). Ключ — FNV-1a hex (16 символов)
+над именем модели, битами температуры и сообщениями (role \x1f content \x1e);
+заполняется и используется только обычным (нестримовым) `request_chat`;
+хранилище — `cache_file`/`cache_key`/`cache_lookup`/`cache_store`
+(src/main.rs:2004–2058), при переполнении до 100 записей вытесняются первые
+вставленные.
+
 ### settings.json (`~/.local/share/vireon/settings.json`)
 ```json
 {
@@ -294,6 +318,12 @@ AppWindow
   "auto_scroll": true,
   "open_last_chat": true,
   "assistant_model": "",
+  "feat_projects": true,
+  "feat_groups": true,
+  "feat_assistant": true,
+  "gen_temperature": 0.7,
+  "gen_streaming": false,
+  "gen_hashing": false,
   "sys_default": { "enabled": false, "text": "" },
   "model_prompts": {
     "gpt-4o-mini": { "enabled": true, "text": "Отвечай кратко." }
@@ -304,7 +334,7 @@ AppWindow
   ]
 }
 ```
-Структуры `AppSettings` / `PromptEntry` (src/main.rs:1754, 1722). Сохраняется при
+Структуры `AppSettings` / `PromptEntry` (src/main.rs:1956, 1941). Сохраняется при
 каждом изменении в настройках, загружается при старте (`load_settings`); при
 отсутствии файла или ошибке — значения по умолчанию. Удаление модели также
 удаляет её персональный промпт. Поле `models` — подключённые модели (имя, URL, ключ,
@@ -551,3 +581,10 @@ AppWindow
     `theme_dark` (с миграцией), палитры `Palette` + `apply_palette` в Rust
     (Кофейная тёмная/светлая, Океан, Изумруд, Аметист, Обсидиан, Жемчуг,
     Сакура), страница «Тема оформления» — 8 RadioOption с описаниями.
+23. Настройки «Функции» (включение/отключение Проектов, Групповых чатов и
+    Ассистента — разделы исчезают из левого меню, `feat_*` в settings.json,
+    `enforce_features` + фильтрация в `refresh_sidebar`) и «Чат и генерация»:
+    температура (`GEN_TEMPERATURE`, в теле запроса при > 0.0), потоковая печать
+    (`request_chat_stream`, SSE `data:`-чанки через `invoke_from_event_loop`,
+    защита от дублирования финального сообщения) и хеширование — кэш ответов
+    `response_cache.json` (FNV-1a ключ, лимит 100, только обычный чат).
