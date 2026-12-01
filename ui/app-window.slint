@@ -123,6 +123,10 @@ export global Theme {
     in-out property <color> welcome-grad-2: #5f9fd9;
     in-out property <color> welcome-grad-3: #3a7cbc;
     in-out property <color> copper-btn-text: #f2faff;
+    in-out property <color> glow: #5f9fd952;
+    in-out property <color> glow-soft: #5f9fd91a;
+    in-out property <color> glow-ring: #5f9fd938;
+    in-out property <color> glow-ring-0: #5f9fd900;
     in-out property <color> mode-grad-1: #202a3c;
     in-out property <color> mode-grad-2: #18212e;
     in-out property <color> mode-border: #2e3d52;
@@ -188,7 +192,6 @@ export global L10n {
         if (s == "Найденные модели добавятся в список автоматически") { return "Discovered models are added to the list automatically"; }
         if (s == "Новая модель") { return "New model"; }
         if (s == "Добавить") { return "Add"; }
-        if (s == "Мощность:") { return "Power:"; }
         if (s == "Название (напр. gpt-4o)") { return "Name (e.g. gpt-4o)"; }
         if (s == "Адрес (URL или IP, напр. http://localhost:1234/v1)") { return "Address (URL or IP, e.g. http://localhost:1234/v1)"; }
         if (s == "API-ключ (необязательно)") { return "API key (optional)"; }
@@ -205,11 +208,15 @@ export global L10n {
         if (s == "Enter — отправить  •  Подключите модель в настройках") { return "Enter to send  •  Connect a model in Settings"; }
         if (s == "Вкл") { return "On"; }
         if (s == "Выкл") { return "Off"; }
-        if (s == "Жемчуг (тёмная)") { return "Pearl (dark)"; }
+        if (s == "Жемчуг (тёмный)") { return "Pearl (dark)"; }
+        if (s == "Жемчуг (светлый)") { return "Pearl (light)"; }
         if (s == "Сакура (тёмная)") { return "Sakura (dark)"; }
+        if (s == "Сакура (светлая)") { return "Sakura (light)"; }
         if (s == "Тёмная жемчужная тема с серебристо-голубым акцентом (по умолчанию)") { return "Dark pearl theme with a silver-blue accent (default)"; }
         if (s == "Тёмная тема с мягким розовым акцентом") { return "Dark theme with a soft pink accent"; }
-        if (s == "Две темы оформления — тёмные палитры") { return "Two themes — dark palettes"; }
+        if (s == "Светлая жемчужная тема с серебристо-голубым акцентом") { return "Light pearl theme with a silver-blue accent"; }
+        if (s == "Светлая тема с мягким розовым акцентом") { return "Light theme with a soft pink accent"; }
+        if (s == "Четыре темы оформления — Жемчуг и Сакура, тёмные и светлые") { return "Four themes — Pearl and Sakura, dark and light"; }
         if (s == "Промпт отправляется модели сообщением system при каждом запросе.") { return "The prompt is sent to the model as a system message with every request."; }
         if (s == "Инструкции проекта добавляются отдельно и не перезаписываются этим промптом.") { return "Project instructions are added separately and are not overwritten by this prompt."; }
         if (s == "Выберите модель, чтобы задать ей отдельный промпт") { return "Pick a model to give it its own prompt"; }
@@ -373,17 +380,6 @@ component PencilIcon inherits Path {
 }
 
 // ---------- Логотип ----------
-
-component VMark inherits Rectangle {
-    Path {
-        width: 100%;
-        height: 100%;
-        viewbox-width: 64;
-        viewbox-height: 64;
-        fill: @linear-gradient(180deg, Theme.logo-grad-1 0%, Theme.welcome-grad-2 55%, Theme.btn-grad-2 100%);
-        commands: "M14 8 L27 8 L32 26 L37 8 L50 8 L39 52 L25 52 Z";
-    }
-}
 
 // ---------- Вкладки меню ----------
 
@@ -689,7 +685,7 @@ component CopperButton inherits Rectangle {
         : @linear-gradient(180deg, Theme.btn-grad-1 0%, Theme.btn-grad-2 100%);
     animate background { duration: 120ms; }
     drop-shadow-blur: 10px;
-    drop-shadow-color: rgba(255, 138, 61, 0.30);
+    drop-shadow-color: Theme.glow;
     drop-shadow-offset-y: 2px;
 
     btn-area := TouchArea {
@@ -985,22 +981,6 @@ component ModelChip inherits Rectangle {
 
 // ---------- Выбор мощности ----------
 
-component PowerSelect inherits Rectangle {
-    in-out property <string> value: "Средняя";
-
-    width: 140px;
-    DropdownChip {
-        width: parent.width;
-        label: root.value;
-        options: [
-            "Большая",
-            "Средняя",
-            "Маленькая",
-        ];
-        option-picked(v) => { root.value = v; }
-    }
-}
-
 // ---------- Блок кода с копированием ----------
 
 component CodeBlock inherits Rectangle {
@@ -1270,6 +1250,7 @@ component ChatBubble inherits Rectangle {
 // ---------- Центральный экран (чат) ----------
 
 component WelcomeView inherits Rectangle {
+    in property <int> theme-id: 0;
     in property <int> current-tab;
     in property <string> selected-model;
     in property <[ModelInfo]> connected-models;
@@ -1330,13 +1311,15 @@ component WelcomeView inherits Rectangle {
                     width: 220px;
                     height: 120px;
                     border-radius: 60px;
-                    background: @radial-gradient(circle, rgba(255, 138, 61, 0.22) 0%, rgba(255, 138, 61, 0.0) 70%);
+                    background: @radial-gradient(circle, Theme.glow-ring 0%, Theme.glow-ring-0 70%);
                 }
-                VMark {
+                Image {
+                    source: root.theme-id >= 2 ? @image-url("images/sakura-logo.png") : @image-url("images/jemchug-logo.png");
                     x: (parent.width - 82px) / 2;
                     y: (parent.height - 82px) / 2;
                     width: 82px;
                     height: 82px;
+                    image-fit: contain;
                 }
             }
         }
@@ -1425,7 +1408,7 @@ component WelcomeView inherits Rectangle {
             border-color: input.has-focus ? Theme.copper : Theme.stroke;
             background: @linear-gradient(180deg, Theme.input-grad-1 0%, Theme.input-grad-2 100%);
             drop-shadow-blur: 16px;
-            drop-shadow-color: rgba(200, 126, 79, 0.10);
+            drop-shadow-color: Theme.glow-soft;
             drop-shadow-offset-y: 3px;
 
             HorizontalLayout {
@@ -1477,7 +1460,7 @@ component WelcomeView inherits Rectangle {
                     border-radius: 10px;
                     background: @linear-gradient(160deg, Theme.btn-grad-1 0%, Theme.btn-grad-2 100%);
                     drop-shadow-blur: 12px;
-                    drop-shadow-color: rgba(255, 138, 61, 0.35);
+                    drop-shadow-color: Theme.glow;
                     drop-shadow-offset-y: 2px;
 
                     TouchArea {
@@ -1692,7 +1675,6 @@ component SettingsView inherits Rectangle {
     property <string> new-name;
     property <string> new-url;
     property <string> new-key;
-    property <string> new-power: "Средняя";
     property <string> auto-url;
     property <string> auto-key;
     property <bool> def-saved: false;
@@ -1728,7 +1710,7 @@ component SettingsView inherits Rectangle {
         Rectangle { height: 4px; }
 
         Text {
-            text: root.page == "theme" ? L10n.tr("Две темы оформления — тёмные палитры")
+            text: root.page == "theme" ? L10n.tr("Четыре темы оформления — Жемчуг и Сакура, тёмные и светлые")
                 : root.page == "lang" ? L10n.tr("Русский или English")
                 : root.page == "behavior" ? L10n.tr("Как приложение ведёт себя при работе")
                 : root.page == "features" ? L10n.tr("Включение и отключение разделов приложения")
@@ -1764,7 +1746,7 @@ component SettingsView inherits Rectangle {
                 }
 
                 RadioOption {
-                    label: L10n.tr("Жемчуг (тёмная)");
+                    label: L10n.tr("Жемчуг (тёмный)");
                     active: root.theme-id == 0;
                     pick => { root.theme-changed(0); }
                 }
@@ -1775,12 +1757,34 @@ component SettingsView inherits Rectangle {
                 }
 
                 RadioOption {
-                    label: L10n.tr("Сакура (тёмная)");
+                    label: L10n.tr("Жемчуг (светлый)");
                     active: root.theme-id == 1;
                     pick => { root.theme-changed(1); }
                 }
                 Text {
+                    text: L10n.tr("Светлая жемчужная тема с серебристо-голубым акцентом");
+                    font-size: 10.5px;
+                    color: Theme.text-faint;
+                }
+
+                RadioOption {
+                    label: L10n.tr("Сакура (тёмная)");
+                    active: root.theme-id == 2;
+                    pick => { root.theme-changed(2); }
+                }
+                Text {
                     text: L10n.tr("Тёмная тема с мягким розовым акцентом");
+                    font-size: 10.5px;
+                    color: Theme.text-faint;
+                }
+
+                RadioOption {
+                    label: L10n.tr("Сакура (светлая)");
+                    active: root.theme-id == 3;
+                    pick => { root.theme-changed(3); }
+                }
+                Text {
+                    text: L10n.tr("Светлая тема с мягким розовым акцентом");
                     font-size: 10.5px;
                     color: Theme.text-faint;
                 }
@@ -2487,22 +2491,6 @@ component SettingsView inherits Rectangle {
                                 text <=> root.new-key;
                             }
 
-                            HorizontalLayout {
-                                spacing: 10px;
-                                alignment: start;
-
-                                Text {
-                                    text: L10n.tr("Мощность:");
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                    color: Theme.text-dim;
-                                }
-
-                                PowerSelect {
-                                    value <=> root.new-power;
-                                }
-                            }
-
                             Rectangle {
                                 height: 32px;
                                 width: 110px;
@@ -2511,7 +2499,7 @@ component SettingsView inherits Rectangle {
                                     height: parent.height;
                                     label: L10n.tr("Добавить");
                                     clicked => {
-                                        root.add-model(root.new-name, root.new-url, root.new-key, root.new-power);
+                                        root.add-model(root.new-name, root.new-url, root.new-key, "Средняя");
                                         root.new-name = "";
                                         root.new-url = "";
                                         root.new-key = "";
@@ -3566,11 +3554,13 @@ export component AppWindow inherits Window {
                 Rectangle {
                     height: 40px;
 
-                    VMark {
+                    Image {
+                        source: root.theme-id >= 2 ? @image-url("images/sakura-logo.png") : @image-url("images/jemchug-logo.png");
                         x: 0px;
                         y: (parent.height - 30px) / 2;
                         width: 30px;
                         height: 30px;
+                        image-fit: contain;
                     }
                     Text {
                         x: 38px;
@@ -4084,6 +4074,7 @@ export component AppWindow inherits Window {
                 width: 100%;
                 height: 100%;
                 visible: !root.settings-open && !root.group-mode;
+                theme-id: root.theme-id;
                 current-tab: root.current-tab;
                 set-tab(index) => { root.set-tab(index); }
                 selected-model: root.selected-model;
