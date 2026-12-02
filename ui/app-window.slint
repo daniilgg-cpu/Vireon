@@ -2840,10 +2840,8 @@ component SettingsView inherits Rectangle {
 
                     Rectangle { horizontal-stretch: 1; }
 
-                    ModelChip {
-                        width: 220px;
+                    Rectangle {
                         height: 30px;
-<<<<<<< HEAD
                         ModelChip {
                             width: 120px;
                             height: parent.height;
@@ -2853,13 +2851,6 @@ component SettingsView inherits Rectangle {
                                 root.amp-model = value;
                                 root.amp-changed(root.amp-enabled, root.amp-model, root.amp-prompt, root.amp-visible, root.amp-stream);
                             }
-=======
-                        model: root.amp-model;
-                        items: root.connected-models;
-                        select-model(value) => {
-                            root.amp-model = value;
-                            root.amp-changed(root.amp-enabled, root.amp-model, root.amp-prompt, root.amp-visible, root.amp-stream);
->>>>>>> eb570684f836fea38eaabf9f8712b726c9cb05eb
                         }
                     }
                 }
