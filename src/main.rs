@@ -855,6 +855,252 @@ fn ask_save_path(fname: &str) -> Option<PathBuf> {
     Some(target)
 }
 
+fn normalize_audio_endpoint(url: &str) -> String {
+    let mut u = url.trim().to_string();
+    if !u.starts_with("http://") && !u.starts_with("https://") {
+        u = format!("http://{u}");
+    }
+    let mut u = u.trim_end_matches('/').to_string();
+    if u.ends_with("/chat/completions") {
+        u = u.trim_end_matches("/chat/completions").to_string();
+    }
+    if u.ends_with("/audio/transcriptions") {
+        u
+    } else if u.ends_with("/v1") {
+        format!("{u}/audio/transcriptions")
+    } else {
+        format!("{u}/v1/audio/transcriptions")
+    }
+}
+
+fn request_transcription(
+    endpoint: &str,
+    key: &str,
+    stt_model: &str,
+    wav_path: &std::path::Path,
+) -> Result<String, String> {
+    let data = std::fs::read(wav_path).map_err(|e| e.to_string())?;
+    if data.is_empty() {
+        return Err(trs("Пустая аудиозапись", "Empty audio recording"));
+    }
+    let boundary = "----VireonVoice7f3a9c2b";
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{}\r\n",
+            stt_model.trim()
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let mut req = ureq::post(endpoint)
+        .timeout(Duration::from_secs(120))
+        .set(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        );
+    if !key.trim().is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", key.trim()));
+    }
+    let resp = req.send(&body[..]).map_err(|e| match e {
+        ureq::Error::Status(code, resp) => {
+            let text = resp.into_string().unwrap_or_default();
+            let msg = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|doc| {
+                    doc.get("error").map(|err| match err {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other
+                            .get("message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or(text);
+            if msg.is_empty() {
+                format!("HTTP {code}")
+            } else {
+                format!("HTTP {code}: {msg}")
+            }
+        }
+        e => e.to_string(),
+    })?;
+    let text = resp.into_string().map_err(|e| e.to_string())?;
+    let doc = serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|_| trs("Некорректный ответ сервера", "Invalid server response"))?;
+    if let Some(err) = doc.get("error") {
+        let msg = match err {
+            serde_json::Value::String(s) => s.clone(),
+            other => other
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .to_string(),
+        };
+        if !msg.is_empty() {
+            return Err(msg);
+        }
+    }
+    let out = doc
+        .get("text")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if out.is_empty() {
+        return Err(trs("Речь не распознана", "No speech recognized"));
+    }
+    Ok(out)
+}
+
+fn wav_to_f32(path: &std::path::Path) -> Result<Vec<f32>, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(trs("Некорректный WAV-файл", "Invalid WAV file"));
+    }
+    let mut pos = 12usize;
+    let mut channels = 1usize;
+    let mut rate = 16000u32;
+    let mut samples: Vec<i16> = Vec::new();
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let data_start = pos + 8;
+        let data_end = (data_start + size).min(bytes.len());
+        if id == b"fmt " && data_start + 16 <= data_end {
+            channels =
+                u16::from_le_bytes([bytes[data_start + 2], bytes[data_start + 3]]) as usize;
+            rate = u32::from_le_bytes([
+                bytes[data_start + 4],
+                bytes[data_start + 5],
+                bytes[data_start + 6],
+                bytes[data_start + 7],
+            ]);
+        } else if id == b"data" {
+            let mut chunks = bytes[data_start..data_end].chunks_exact(2);
+            samples.extend(std::iter::from_fn(|| {
+                chunks.next().map(|c| i16::from_le_bytes([c[0], c[1]]))
+            }));
+        }
+        pos = data_start + size + (size % 2);
+    }
+    if samples.is_empty() {
+        return Err(trs("Пустая аудиозапись", "Empty audio recording"));
+    }
+    let channels = channels.max(1);
+    let mono: Vec<f32> = samples
+        .chunks(channels)
+        .map(|ch| ch.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / channels as f32)
+        .collect();
+    if rate == 16000 || rate == 0 {
+        return Ok(mono);
+    }
+    let step = rate as f32 / 16000.0;
+    let mut out = Vec::new();
+    let mut t = 0.0f32;
+    while (t as usize) < mono.len() {
+        let i = t as usize;
+        let frac = t - i as f32;
+        let a = mono[i];
+        let b = mono.get(i + 1).copied().unwrap_or(a);
+        out.push(a + (b - a) * frac);
+        t += step;
+    }
+    Ok(out)
+}
+
+fn spawn_voice_recorder(path: &std::path::Path) -> std::io::Result<std::process::Child> {
+    let p = path.display().to_string();
+    if let Ok(child) = std::process::Command::new("arecord")
+        .args([
+            "-f",
+            "S16_LE",
+            "-r",
+            "48000",
+            "-c",
+            "1",
+            "-t",
+            "wav",
+            "-d",
+            "120",
+            &p,
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        return Ok(child);
+    }
+    if let Ok(child) = std::process::Command::new("parecord")
+        .args([
+            "--format=s16le",
+            "--rate=48000",
+            "--channels=1",
+            "--file-format=wav",
+            &p,
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        return Ok(child);
+    }
+    std::process::Command::new("sox")
+        .args(["-d", "-r", "48000", "-c", "1", "-b", "16", &p])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+}
+
+fn voice_child() -> &'static std::sync::Mutex<Option<std::process::Child>> {
+    static V: std::sync::OnceLock<std::sync::Mutex<Option<std::process::Child>>> =
+        std::sync::OnceLock::new();
+    V.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn ask_open_path() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("zenity")
+        .args(["--file-selection", "--title=Выбрать файл"])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if path.is_empty() {
+                return None;
+            }
+            return Some(PathBuf::from(path));
+        }
+        return None;
+    }
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getopenfilename", ".", "*"])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if path.is_empty() {
+                return None;
+            }
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
+}
+
 const ASSISTANT_MARK: &str = "__assistant__";
 const ASSISTANT_TITLE: &str = "Ассистент";
 const ASSISTANT_PROMPT: &str = include_str!("../prompts/assistant.md");
@@ -2238,6 +2484,7 @@ struct AppSettings {
     amp_prompt: String,
     amp_visible: bool,
     amp_streaming: bool,
+    voice_model: String,
     sys_default: PromptEntry,
     model_prompts: std::collections::BTreeMap<String, PromptEntry>,
     models: Vec<StoredModel>,
@@ -2262,6 +2509,7 @@ impl Default for AppSettings {
             amp_prompt: AMP_PROMPT.to_string(),
             amp_visible: false,
             amp_streaming: false,
+            voice_model: "whisper-1".to_string(),
             sys_default: PromptEntry {
                 enabled: false,
                 text: String::new(),
@@ -2357,6 +2605,7 @@ fn save_settings(s: &AppSettings) {
         "amp_prompt": s.amp_prompt,
         "amp_visible": s.amp_visible,
         "amp_streaming": s.amp_streaming,
+        "voice_model": s.voice_model,
         "sys_default": prompts(&s.sys_default),
         "model_prompts": s
             .model_prompts
@@ -2549,6 +2798,19 @@ fn load_settings() -> AppSettings {
         },
         amp_visible: doc.get("amp_visible").and_then(|t| t.as_bool()).unwrap_or(false),
         amp_streaming: doc.get("amp_streaming").and_then(|t| t.as_bool()).unwrap_or(false),
+        voice_model: {
+            let m = doc
+                .get("voice_model")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if m.is_empty() {
+                "whisper-1".to_string()
+            } else {
+                m
+            }
+        },
         sys_default: load_prompt(doc.get("sys_default")),
         model_prompts: prompts,
         models,
@@ -3140,6 +3402,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_amp_prompt(s.amp_prompt.clone().into());
         ui.set_amp_visible(s.amp_visible);
         ui.set_amp_stream(s.amp_streaming);
+        ui.set_voice_model(s.voice_model.clone().into());
     }
     if !ui.get_opt_open_last() {
         sessions.lock().unwrap().push(ChatSession {
@@ -3903,6 +4166,199 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let ui_weak = ui.as_weak();
+    ui.on_attach_file(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let Some(path) = ask_open_path() else {
+            ui.set_status(trs("Выбор файла отменён", "File selection cancelled").into());
+            return;
+        };
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                ui.set_status(trf("Не удалось прочитать файл: {}", "Cannot read file: {}", &[&e.to_string()]).into());
+                return;
+            }
+        };
+        if meta.len() > 512 * 1024 {
+            ui.set_status(trs("Файл слишком большой (максимум 512 КБ)", "File is too large (max 512 KB)").into());
+            return;
+        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(_) => {
+                ui.set_status(trs("Не удалось прочитать файл как текст", "Cannot read the file as text").into());
+                return;
+            }
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut draft = ui.get_draft_text().to_string();
+        if !draft.is_empty() {
+            draft.push_str("\n\n");
+        }
+        draft.push_str(&format!("[Файл: {name}]\n```{ext}\n{content}\n```"));
+        ui.set_draft_text(draft.into());
+        let size_kb = meta.len() / 1024;
+        ui.set_status(
+            trf("Файл добавлен: {} ({} КБ)", "File attached: {} ({} KB)", &[&name, &size_kb]).into(),
+        );
+    });
+
+    let ui_weak = ui.as_weak();
+    let models_voice = models.clone();
+    let settings_voice = app_settings.clone();
+    ui.on_toggle_voice(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let mut guard = voice_child().lock().unwrap();
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        let selected = ui.get_selected_model().to_string();
+        let Some(m) = models_voice.iter().find(|m| m.name.as_str() == selected) else {
+            ui.set_status(
+                trs("Модель не подключена — добавьте её в настройках", "No model connected — add one in Settings").into(),
+            );
+            return;
+        };
+        let cfg = ModelCfg::from_info(&m);
+        if cfg.url.trim().is_empty() {
+            ui.set_status(trs("У модели не указан адрес сервера", "Model has no server URL").into());
+            return;
+        }
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let wav_path = std::env::temp_dir().join(format!("vireon_voice_{ts}.wav"));
+        let _ = std::fs::remove_file(&wav_path);
+        match spawn_voice_recorder(&wav_path) {
+            Ok(child) => {
+                *guard = Some(child);
+                drop(guard);
+                ui.set_voice_recording(true);
+                ui.set_status(
+                    trs(
+                        "🎙 Запись голоса… Нажмите на микрофон ещё раз для остановки",
+                        "🎙 Recording… Tap the mic again to stop",
+                    )
+                    .into(),
+                );
+                let endpoint = normalize_audio_endpoint(&cfg.url);
+                let key = cfg.key.clone();
+                let stt_model = settings_voice.lock().unwrap().voice_model.clone();
+                let ui_weak_v = ui_weak.clone();
+                thread::spawn(move || {
+                    let ui_weak_t = ui_weak_v.clone();
+                    for _ in 0..250 {
+                        thread::sleep(Duration::from_millis(500));
+                        let mut guard = voice_child().lock().unwrap();
+                        let finished = match guard.as_mut() {
+                            Some(c) => matches!(c.try_wait(), Ok(Some(_))),
+                            None => true,
+                        };
+                        if !finished {
+                            continue;
+                        }
+                        if let Some(mut c) = guard.take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                        drop(guard);
+                        let recognized = if wav_path.exists() {
+                            match wav_to_f32(&wav_path) {
+                                Ok(s) if s.len() >= 1600 => {
+                                    let ui_weak_s = ui_weak_v.clone();
+                                    let _ = slint::invoke_from_event_loop(move || {
+                                        if let Some(ui) = ui_weak_s.upgrade() {
+                                            ui.set_status(
+                                                trs("Распознавание голоса…", "Transcribing voice…").into(),
+                                            );
+                                        }
+                                    });
+                                    match request_transcription(&endpoint, &key, &stt_model, &wav_path) {
+                                        Ok(text) => Ok(Some(text)),
+                                        Err(e) => Err(e),
+                                    }
+                                }
+                                Ok(_) => Err(trs(
+                                    "Запись слишком короткая — скажите чуть больше",
+                                    "Recording is too short — say a bit more",
+                                )),
+                                Err(e) => Err(e),
+                            }
+                        } else {
+                            Err(trs("Запись не найдена", "Recording file not found"))
+                        };
+                        let _ = std::fs::remove_file(&wav_path);
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak_v.upgrade() {
+                                ui.set_voice_recording(false);
+                                match recognized {
+                                    Ok(Some(text)) => {
+                                        let mut draft = ui.get_draft_text().to_string();
+                                        if !draft.is_empty() {
+                                            draft.push_str("\n\n");
+                                        }
+                                        draft.push_str(&text);
+                                        ui.set_draft_text(draft.into());
+                                        ui.set_status(
+                                            trs("Голос распознан — текст в поле ввода", "Voice recognized — text is in the input").into(),
+                                        );
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        ui.set_status(
+                                            trf("Ошибка распознавания: {}", "Transcription error: {}", &[&e]).into(),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                        return;
+                    }
+                    {
+                        let mut guard = voice_child().lock().unwrap();
+                        if let Some(mut c) = guard.take() {
+                            let _ = c.kill();
+                            let _ = c.wait();
+                        }
+                    }
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_weak_t.upgrade() {
+                            ui.set_voice_recording(false);
+                            ui.set_status(
+                                trs(
+                                    "Запись остановлена по таймауту (2 мин)",
+                                    "Recording stopped by timeout (2 min)",
+                                )
+                                .into(),
+                            );
+                        }
+                    });
+                });
+            }
+            Err(e) => {
+                ui.set_status(
+                    trf(
+                        "Не удалось запустить запись (нужен arecord/parecord/sox): {}",
+                        "Cannot start recording (arecord/parecord/sox required): {}",
+                        &[&e.to_string()],
+                    )
+                    .into(),
+                );
+            }
+        }
+    });
+
+    let ui_weak = ui.as_weak();
     let models_refresh = models.clone();
     let settings_refresh = app_settings.clone();
     ui.on_refresh_models(move |url_in, key_in| {
@@ -4384,6 +4840,16 @@ fn main() -> Result<(), slint::PlatformError> {
         s.amp_prompt = prompt.to_string();
         s.amp_visible = visible;
         s.amp_streaming = stream;
+        save_settings(&s);
+    });
+
+    let settings_voice = app_settings.clone();
+    ui.on_voice_changed(move |model| {
+        let mut s = settings_voice.lock().unwrap();
+        s.voice_model = model.trim().to_string();
+        if s.voice_model.is_empty() {
+            s.voice_model = "whisper-1".to_string();
+        }
         save_settings(&s);
     });
 

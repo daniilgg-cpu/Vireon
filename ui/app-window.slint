@@ -181,6 +181,8 @@ export global L10n {
         if (s == "API-ключи") { return "API keys"; }
         if (s == "Добавить api-ключ") { return "Add API key"; }
         if (s == "Сохранено ✓") { return "Saved ✓"; }
+        if (s == "Модель распознавания речи") { return "Speech recognition model"; }
+        if (s == "Голосовой ввод: имя STT-модели на сервере выбранной модели (напр. whisper-1, whisper-large-v3)") { return "Voice input: STT model name on the selected model's server (e.g. whisper-1, whisper-large-v3)"; }
         if (s == "Усилитель промптов") { return "Prompt amplifier"; }
         if (s == "Перед отправкой выбранная модель улучшает ваш запрос: делает его точнее и подробнее.") { return "Before sending, the selected model improves your prompt: making it more precise and detailed."; }
         if (s == "Модель усилителя") { return "Amplifier model"; }
@@ -347,6 +349,16 @@ component SendIcon inherits Path {
     viewbox-width: 24;
     viewbox-height: 24;
     commands: "M22 2L11 13 M22 2l-7 20-4-9-9-4 20-7z";
+}
+
+component MicIcon inherits Path {
+    in property <color> icon-color: Theme.text-dim;
+    fill: transparent;
+    stroke: root.icon-color;
+    stroke-width: 2px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    commands: "M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z M19 10v2a7 7 0 0 1-14 0v-2 M12 19v4 M8 23h8";
 }
 
 component ChevronIcon inherits Path {
@@ -577,6 +589,13 @@ component IconButton inherits Rectangle {
         width: 17px;
         height: 17px;
         icon-color: touch.has-hover ? Theme.copper-light : Theme.text-dim;
+    }
+    if root.icon-type == 2: MicIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        icon-color: touch.has-hover ? Theme.copper-light : Theme.text-faint;
     }
 }
 
@@ -1272,6 +1291,10 @@ component WelcomeView inherits Rectangle {
     callback select-model(string /* value */);
     callback send-message(string /* text */);
     callback download-request(string /* filename */, string /* code */);
+    in property <bool> voice-recording: false;
+    in-out property <string> draft-text: "";
+    callback attach-file();
+    callback toggle-voice();
 
     out property <length> chat-view-height: flick.height;
     out property <length> chat-content-height: flick.content-height;
@@ -1431,7 +1454,25 @@ component WelcomeView inherits Rectangle {
                     icon-type: 0;
                     size: 32px;
                     y: (parent.height - self.height) / 2;
-                    clicked => { }
+                    clicked => { root.attach-file(); }
+                }
+
+                Rectangle {
+                    width: 32px;
+                    height: 32px;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: 8px;
+                    border-width: root.voice-recording ? 1px : 0px;
+                    border-color: Theme.error;
+                    background: root.voice-recording ? Theme.del-hover-bg : transparent;
+                    animate background { duration: 160ms; }
+
+                    IconButton {
+                        width: 100%;
+                        height: 100%;
+                        icon-type: 2;
+                        clicked => { root.toggle-voice(); }
+                    }
                 }
 
                 // Текстовое поле
@@ -1446,6 +1487,7 @@ component WelcomeView inherits Rectangle {
                         font-size: 13px;
                         color: Theme.text;
                         single-line: true;
+                        text <=> root.draft-text;
                         accepted => { root.send-message(input.text); input.text = ""; }
                     }
 
@@ -1668,8 +1710,10 @@ component SettingsView inherits Rectangle {
     in-out property <string> amp-prompt: "";
     in-out property <bool> amp-visible: false;
     in-out property <bool> amp-stream: false;
+    in-out property <string> voice-model: "";
     callback add-model(string /* name */, string /* id */, string /* url */, string /* key */, string /* power */);
     callback assistant-model-changed(string /* name */);
+    callback voice-changed(string /* model */);
     callback amp-changed(bool /* enabled */, string /* model */, string /* prompt */, bool /* visible in chat */, bool /* streaming */);
     callback refresh-models(string /* url */, string /* key */);
     callback set-model-power(int /* index */, string /* power */);
@@ -1699,6 +1743,7 @@ component SettingsView inherits Rectangle {
     property <bool> def-saved: false;
     property <bool> amp-saved: false;
     property <bool> model-saved: false;
+    property <bool> voice-saved: false;
 
     Flickable {
         width: 100%;
@@ -1908,6 +1953,63 @@ component SettingsView inherits Rectangle {
                         checked <=> root.opt-open-last;
                         toggled => { root.opts-changed(); }
                     }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Модель распознавания речи");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    Rectangle {
+                        width: 170px;
+                        height: 26px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: voice-input.has-focus ? Theme.copper : Theme.stroke-soft;
+                        background: Theme.row-bg;
+                        animate border-color { duration: 120ms; }
+
+                        voice-input := TextInput {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            font-size: 12px;
+                            color: Theme.text;
+                            text <=> root.voice-model;
+                        }
+                    }
+
+                    CopperButton {
+                        width: 84px;
+                        height: 26px;
+                        label: L10n.tr("Сохранить");
+                        clicked => {
+                            root.voice-changed(root.voice-model);
+                            root.voice-saved = true;
+                        }
+                    }
+                }
+
+                Text {
+                    text: L10n.tr("Голосовой ввод: имя STT-модели на сервере выбранной модели (напр. whisper-1, whisper-large-v3)");
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+
+                if root.voice-saved: Text {
+                    text: L10n.tr("Сохранено ✓");
+                    font-size: 11px;
+                    color: Theme.copper-light;
                 }
             }
         }
@@ -3752,6 +3854,9 @@ export component AppWindow inherits Window {
     in-out property <string> amp-prompt: "";
     in-out property <bool> amp-visible: false;
     in-out property <bool> amp-stream: false;
+    in-out property <string> voice-model: "";
+    in property <bool> voice-recording: false;
+    in-out property <string> draft-text: "";
     in-out property <int> assistant-index: -1;
     in-out property <bool> assistant-active: false;
     in-out property <bool> group-mode: false;
@@ -3801,6 +3906,9 @@ export component AppWindow inherits Window {
     callback select-prompt-model(string /* name */);
     callback save-model-prompt(string /* name */, string /* text */, bool /* enabled */);
     callback amp-changed(bool /* enabled */, string /* model */, string /* prompt */, bool /* visible in chat */, bool /* streaming */);
+    callback attach-file;
+    callback toggle-voice;
+    callback voice-changed(string /* model */);
 
 
     out property <length> chat-view-height: wv.chat-view-height;
@@ -4394,6 +4502,10 @@ export component AppWindow inherits Window {
                 select-model(value) => { root.selected-model = value; }
                 send-message(text) => { root.send-message(text); }
                 download-request(f, c) => { root.download-file(f, c); }
+                voice-recording: root.voice-recording;
+                draft-text <=> root.draft-text;
+                attach-file => { root.attach-file(); }
+                toggle-voice => { root.toggle-voice(); }
             }
 
             gv := GroupView {
@@ -4449,6 +4561,8 @@ export component AppWindow inherits Window {
                 amp-visible <=> root.amp-visible;
                 amp-stream <=> root.amp-stream;
                 amp-changed(enabled, model, prompt, visible, stream) => { root.amp-changed(enabled, model, prompt, visible, stream); }
+                voice-model <=> root.voice-model;
+                voice-changed(m) => { root.voice-changed(m); }
                 refresh-models(url, key) => { root.refresh-models(url, key); }
                 set-model-power(index, power) => { root.set-model-power(index, power); }
                 remove-model(index) => { root.remove-model(index); }
