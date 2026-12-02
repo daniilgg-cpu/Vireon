@@ -1,5 +1,9 @@
 # Vireon
 
+![Vireon](baner.png)
+
+**[⬇️ Скачать последнюю версию](https://github.com/daniilgg-cpu/Vireon/releases/latest) · [📦 Все релизы](https://github.com/daniilgg-cpu/Vireon/releases)**
+
 🇷🇺 Единая AI-среда для работы с локальными и облачными нейросетями. | 🇬🇧 A unified AI workspace for local and cloud models.
 
 ## Сборка и запуск
