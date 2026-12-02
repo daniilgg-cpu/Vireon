@@ -43,6 +43,7 @@ export struct CompareModel {
     local: bool,
     selected: bool,
     status: int, // 0 ожидание, 1 генерирует, 2 готово, 3 ошибка
+    text: string,
     blocks: [Block],
 }
 
@@ -288,6 +289,7 @@ export global L10n {
         if (s == "Избранные") { return "Favorites"; }
         if (s == "Все модели") { return "All models"; }
         if (s == "Сравнение моделей") { return "Model comparison"; }
+        if (s == "Сравнение") { return "Compare"; }
         if (s == "выбрано") { return "selected"; }
         if (s == "модели не выбраны") { return "no models selected"; }
         if (s == "Выбрать модели") { return "Select models"; }
@@ -1770,6 +1772,7 @@ component SettingsView inherits Rectangle {
     in-out property <bool> feat-projects;
     in-out property <bool> feat-groups;
     in-out property <bool> feat-assistant;
+    in-out property <bool> feat-compare;
     in-out property <string> gen-temperature-text;
     in-out property <bool> gen-streaming;
     in-out property <bool> gen-hashing;
@@ -2113,6 +2116,26 @@ component SettingsView inherits Rectangle {
                     ToggleSwitch {
                         y: (parent.height - self.height) / 2;
                         checked <=> root.feat-assistant;
+                        toggled => { root.features-changed(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Сравнение моделей");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ToggleSwitch {
+                        y: (parent.height - self.height) / 2;
+                        checked <=> root.feat-compare;
                         toggled => { root.features-changed(); }
                     }
                 }
@@ -3455,6 +3478,7 @@ component CompareColumn inherits Rectangle {
                     spacing: 4px;
 
                     if b.kind == 0 || b.kind == 3: Text {
+                        max-width: 520px;
                         text: b.text;
                         font-size: 12px;
                         color: Theme.text;
@@ -3462,6 +3486,7 @@ component CompareColumn inherits Rectangle {
                     }
 
                     if b.kind == 2: Text {
+                        max-width: 520px;
                         text: b.text;
                         font-size: 13.5px;
                         font-weight: 700;
@@ -3470,6 +3495,7 @@ component CompareColumn inherits Rectangle {
                     }
 
                     if b.kind == 1: CodeBlock {
+                        max-width: 560px;
                         code: b.text;
                         lang: b.lang;
                         filename: b.filename;
@@ -3487,6 +3513,7 @@ component CompareView inherits Rectangle {
     in property <[CompareModel]> compare-models;
     in property <bool> compare-busy: false;
     in property <string> compare-prompt: "";
+    in property <string> compare-chip: "";
     in property <int> selected-count: 0;
     callback compare-toggle-model(int /* index */);
     callback compare-send(string /* text */);
@@ -3511,10 +3538,12 @@ component CompareView inherits Rectangle {
             height: 46px;
 
             Text {
-                x: 0;
-                width: parent.width - 320px;
-                height: parent.height;
+                x: 150px;
+                y: 2px;
+                width: parent.width - 300px;
+                height: 24px;
                 vertical-alignment: center;
+                horizontal-alignment: center;
                 text: L10n.tr("Сравнение моделей");
                 font-size: 16px;
                 font-weight: 800;
@@ -3522,10 +3551,11 @@ component CompareView inherits Rectangle {
                 color: @linear-gradient(90deg, Theme.logo-grad-1 0%, Theme.logo-grad-2 100%);
             }
             Text {
-                x: 0;
+                x: 150px;
                 y: 28px;
-                width: parent.width - 320px;
+                width: parent.width - 300px;
                 height: 14px;
+                horizontal-alignment: center;
                 text: root.selected-count > 0
                     ? root.selected-count + " " + L10n.tr("выбрано")
                     : L10n.tr("модели не выбраны");
@@ -3534,39 +3564,11 @@ component CompareView inherits Rectangle {
             }
 
             HorizontalLayout {
-                x: parent.width - 300px;
-                width: 300px;
+                x: parent.width - 122px;
+                width: 110px;
                 y: (parent.height - 28px) / 2;
                 height: 28px;
-                spacing: 8px;
                 alignment: end;
-
-                Rectangle {
-                    width: 150px;
-                    height: 28px;
-                    border-radius: 9px;
-                    border-width: 1px;
-                    border-color: pick-touch.has-hover ? Theme.copper : Theme.menu-border;
-                    background: pick-touch.has-hover ? Theme.row-hover : Theme.row-bg;
-                    animate background { duration: 140ms; }
-
-                    pick-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { picker.show(); }
-                    }
-
-                    Text {
-                        width: 100%;
-                        height: 100%;
-                        vertical-alignment: center;
-                        horizontal-alignment: center;
-                        text: L10n.tr("Выбрать модели");
-                        font-size: 11px;
-                        font-weight: 600;
-                        color: pick-touch.has-hover ? Theme.text : Theme.text-dim;
-                        animate color { duration: 140ms; }
-                    }
-                }
 
                 Rectangle {
                     width: 110px;
@@ -3721,6 +3723,44 @@ component CompareView inherits Rectangle {
                     spacing: 8px;
 
                     Rectangle {
+                        width: min(220px, max(90px, chip-label.preferred-width + 34px));
+                        height: 28px;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: chip-touch.has-hover ? Theme.copper : Theme.menu-border;
+                        background: chip-touch.has-hover ? Theme.row-hover : Theme.row-bg;
+                        animate background { duration: 140ms; }
+
+                        chip-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { picker.show(); }
+                        }
+
+                        chip-label := Text {
+                            x: 10px;
+                            width: parent.width - 28px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: root.compare-chip == "" ? L10n.tr("Выбрать модели") : root.compare-chip;
+                            font-size: 11px;
+                            font-weight: 600;
+                            overflow: elide;
+                            color: chip-touch.has-hover ? Theme.text : Theme.text-dim;
+                            animate color { duration: 140ms; }
+                        }
+
+                        Text {
+                            x: parent.width - 16px;
+                            width: 10px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: "▾";
+                            font-size: 9px;
+                            color: Theme.text-faint;
+                        }
+                    }
+
+                    Rectangle {
                         horizontal-stretch: 1;
                         clip: true;
 
@@ -3764,7 +3804,7 @@ component CompareView inherits Rectangle {
     picker := PopupWindow {
         width: 260px;
         height: min(360px, 42px + root.compare-models.length * 34px);
-        x: 120px;
+        x: 8px;
         y: parent.height - self.height - 56px;
 
         Rectangle {
@@ -4326,6 +4366,7 @@ export component AppWindow inherits Window {
     in-out property <bool> feat-projects: true;
     in-out property <bool> feat-groups: true;
     in-out property <bool> feat-assistant: true;
+    in-out property <bool> feat-compare: true;
     in-out property <string> gen-temperature-text: "0.7";
     in-out property <bool> gen-streaming: false;
     in-out property <bool> gen-hashing: false;
@@ -4356,6 +4397,9 @@ export component AppWindow inherits Window {
     in-out property <bool> compare-busy: false;
     in-out property <string> compare-prompt: "";
     in-out property <int> compare-selected-count: 0;
+    in-out property <string> compare-chip: "";
+    in-out property <int> active-compare-index: -1;
+    in-out property <[SidebarItem]> compare-chats;
     in-out property <bool> group-mode: false;
     in-out property <int> active-group-index: -1;
     in-out property <[GroupMsg]> group-history;
@@ -4373,6 +4417,7 @@ export component AppWindow inherits Window {
     callback compare-toggle-model(int /* index in compare-models */);
     callback compare-send(string /* text */);
     callback compare-clear;
+    callback delete-compare-chat(int /* index in compare-chats */);
     callback add-model(string /* name */, string /* id */, string /* url */, string /* key */, string /* power */);
     callback assistant-model-changed(string /* name */);
     callback refresh-models(string /* url */, string /* key */);
@@ -4385,7 +4430,7 @@ export component AppWindow inherits Window {
     callback change-model-key(int /* index */, int /* key index */, string /* key */);
     callback download-file(string /* filename */, string /* code */);
     callback new-chat;
-    callback sidebar-click(int /* kind: 0 project, 1 project chat, 2 root chat, 5 assistant, 7 group */, int /* index */);
+    callback sidebar-click(int /* kind: 0 project, 1 project chat, 2 root chat, 5 assistant, 7 group, 8 compare header/new, 9 compare chat */, int /* index */);
     callback delete-chat(int /* kind: 1 project chat, 2 root chat */, int /* index */);
     callback delete-project(int /* project index */);
     callback open-group-wizard;
@@ -4520,38 +4565,6 @@ export component AppWindow inherits Window {
                         font-size: 11px;
                         overflow: elide;
                         color: root.assistant-active ? Theme.text : Theme.text-dim;
-                    }
-                }
-
-                Rectangle { height: 4px; }
-
-                // Раздел «Сравнение моделей»
-                Rectangle {
-                    height: 30px;
-                    border-radius: 8px;
-                    border-width: 1px;
-                    border-color: root.compare-mode
-                        ? Theme.user-border
-                        : (cmp-touch.has-hover ? Theme.hover-bg : transparent);
-                    background: root.compare-mode
-                        ? Theme.row-active
-                        : (cmp-touch.has-hover ? Theme.row-hover : transparent);
-                    animate background { duration: 140ms; }
-
-                    cmp-touch := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { root.sidebar-click(8, -1); }
-                    }
-
-                    Text {
-                        x: 10px;
-                        width: parent.width - 20px;
-                        height: parent.height;
-                        vertical-alignment: center;
-                        text: L10n.tr("Сравнение моделей");
-                        font-size: 11px;
-                        overflow: elide;
-                        color: root.compare-mode ? Theme.text : Theme.text-dim;
                     }
                 }
 
@@ -4839,6 +4852,119 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+
+                            // ===== Секция «Сравнение» =====
+                            if root.feat-compare: VerticalLayout {
+                                spacing: 2px;
+
+                                Rectangle {
+                                    height: 26px;
+                                    border-radius: 8px;
+                                    background: cmp-head-touch.has-hover ? Theme.row-hover : transparent;
+                                    animate background { duration: 140ms; }
+
+                                    cmp-head-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.sidebar-click(8, -1); }
+                                    }
+
+                                    Text {
+                                        x: 10px;
+                                        width: parent.width - 36px;
+                                        height: parent.height;
+                                        vertical-alignment: center;
+                                        text: L10n.tr("Сравнение");
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        overflow: elide;
+                                        color: Theme.text-faint;
+                                    }
+
+                                    Rectangle {
+                                        x: parent.width - 24px;
+                                        y: (parent.height - 18px) / 2;
+                                        width: 18px;
+                                        height: 18px;
+                                        border-radius: 5px;
+                                        background: cmp-plus-touch.has-hover ? Theme.chip-hover : transparent;
+                                        visible: cmp-head-touch.has-hover || cmp-plus-touch.has-hover;
+                                        animate background { duration: 140ms; }
+
+                                        cmp-plus-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.sidebar-click(8, -1); }
+                                        }
+
+                                        Text {
+                                            width: 100%;
+                                            height: 100%;
+                                            text: "+";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            color: cmp-plus-touch.has-hover ? Theme.copper-light : Theme.text-dim;
+                                            animate color { duration: 140ms; }
+                                        }
+                                    }
+                                }
+
+                                for c[i] in root.compare-chats: Rectangle {
+                                    height: 30px;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: root.compare-mode && c.index == root.active-compare-index
+                                        ? Theme.user-border
+                                        : (c-touch.has-hover ? Theme.hover-bg : transparent);
+                                    background: root.compare-mode && c.index == root.active-compare-index
+                                        ? Theme.row-active
+                                        : (c-touch.has-hover ? Theme.row-hover : transparent);
+                                    animate background { duration: 140ms; }
+
+                                    c-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.sidebar-click(9, c.index); }
+                                    }
+
+                                    Text {
+                                        x: 10px;
+                                        width: parent.width - 34px;
+                                        height: parent.height;
+                                        vertical-alignment: center;
+                                        text: c.title == "" ? L10n.tr("Новый чат") : c.title;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                        color: root.compare-mode && c.index == root.active-compare-index
+                                            ? Theme.text
+                                            : Theme.text-dim;
+                                    }
+
+                                    Rectangle {
+                                        x: parent.width - 24px;
+                                        y: (parent.height - 18px) / 2;
+                                        width: 18px;
+                                        height: 18px;
+                                        border-radius: 5px;
+                                        background: c-del-touch.has-hover ? Theme.del-hover-bg : transparent;
+                                        visible: c-touch.has-hover || c-del-touch.has-hover;
+                                        animate background { duration: 140ms; }
+
+                                        c-del-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.delete-compare-chat(c.index); }
+                                        }
+
+                                        XIcon {
+                                            width: 10px;
+                                            height: 10px;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            icon-color: c-del-touch.has-hover ? Theme.error : Theme.text-dim;
+                                            animate icon-color { duration: 140ms; }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -5043,6 +5169,7 @@ export component AppWindow inherits Window {
                 compare-models: root.compare-models;
                 compare-busy: root.compare-busy;
                 compare-prompt: root.compare-prompt;
+                compare-chip: root.compare-chip;
                 selected-count: root.compare-selected-count;
                 compare-toggle-model(i) => { root.compare-toggle-model(i); }
                 compare-send(text) => { root.compare-send(text); }
@@ -5080,6 +5207,7 @@ export component AppWindow inherits Window {
                 feat-projects <=> root.feat-projects;
                 feat-groups <=> root.feat-groups;
                 feat-assistant <=> root.feat-assistant;
+                feat-compare <=> root.feat-compare;
                 gen-temperature-text <=> root.gen-temperature-text;
                 gen-streaming <=> root.gen-streaming;
                 gen-hashing <=> root.gen-hashing;

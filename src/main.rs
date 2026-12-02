@@ -897,6 +897,15 @@ struct GroupChat {
     messages: Vec<GroupMsgData>,
 }
 
+#[derive(Clone)]
+struct CompareChat {
+    id: String,
+    title: String,
+    prompt: String,
+    models: Vec<String>,
+    answers: Vec<(String, i32, String)>,
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1286,6 +1295,88 @@ fn load_groups() -> Vec<GroupChat> {
         return Vec::new();
     };
     parse_groups_doc(&doc)
+}
+
+fn compares_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".local/share/vireon");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("compares.json"))
+}
+
+fn build_compares_doc(chats: &[CompareChat]) -> serde_json::Value {
+    serde_json::json!({
+        "compares": chats
+            .iter()
+            .map(|c| serde_json::json!({
+                "id": c.id,
+                "title": c.title,
+                "prompt": c.prompt,
+                "models": c.models,
+                "answers": c.answers.iter().map(|a| serde_json::json!({
+                    "model": a.0,
+                    "status": a.1,
+                    "text": a.2,
+                })).collect::<Vec<serde_json::Value>>(),
+            }))
+            .collect::<Vec<serde_json::Value>>()
+    })
+}
+
+fn parse_compares_doc(doc: &serde_json::Value) -> Vec<CompareChat> {
+    let empty: Vec<serde_json::Value> = Vec::new();
+    let mut out = Vec::new();
+    for c in doc.get("compares").and_then(|c| c.as_array()).unwrap_or(&empty) {
+        let mut answers = Vec::new();
+        for a in c.get("answers").and_then(|a| a.as_array()).unwrap_or(&empty) {
+            let model = a.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if model.is_empty() {
+                continue;
+            }
+            answers.push((
+                model,
+                a.get("status").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                a.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            ));
+        }
+        let models: Vec<String> = c
+            .get("models")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(CompareChat {
+            id: c.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            title: c.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            prompt: c.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            models,
+            answers,
+        });
+    }
+    out
+}
+
+fn save_compares(chats: &[CompareChat]) {
+    let Some(path) = compares_file() else {
+        return;
+    };
+    let _ = std::fs::write(&path, build_compares_doc(chats).to_string());
+}
+
+fn load_compares() -> Vec<CompareChat> {
+    let Some(path) = compares_file() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    parse_compares_doc(&doc)
 }
 
 #[derive(Clone)]
@@ -2231,6 +2322,7 @@ struct AppSettings {
     feat_projects: bool,
     feat_groups: bool,
     feat_assistant: bool,
+    feat_compare: bool,
     gen_temperature: f32,
     gen_streaming: bool,
     gen_hashing: bool,
@@ -2256,6 +2348,7 @@ impl Default for AppSettings {
             feat_projects: true,
             feat_groups: true,
             feat_assistant: true,
+            feat_compare: true,
             gen_temperature: 0.7,
             gen_streaming: false,
             gen_hashing: false,
@@ -2357,6 +2450,7 @@ fn sync_compare_models(ui: &AppWindow, models: &VecModel<ModelInfo>) {
                 local: m.local,
                 selected: false,
                 status: 0,
+                text: "".into(),
                 blocks: empty_blocks(),
             });
         }
@@ -2364,6 +2458,135 @@ fn sync_compare_models(ui: &AppWindow, models: &VecModel<ModelInfo>) {
     let count = rows.iter().filter(|r| r.selected).count();
     vm.set_vec(rows);
     ui.set_compare_selected_count(count as i32);
+    update_compare_chip(ui);
+}
+
+fn compare_title_from(prompt: &str) -> String {
+    let mut t = prompt.lines().next().unwrap_or("").trim().to_string();
+    if t.chars().count() > 40 {
+        t = t.chars().take(40).collect::<String>() + "…";
+    }
+    t
+}
+
+fn update_compare_chip(ui: &AppWindow) {
+    let rc = ui.get_compare_models();
+    let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+        return;
+    };
+    let names: Vec<String> = vm
+        .iter()
+        .filter(|r| r.selected)
+        .map(|r| r.name.to_string())
+        .collect();
+    ui.set_compare_chip(names.join(" / ").into());
+}
+
+fn capture_compare_ui(ui: &AppWindow) -> (String, Vec<(String, i32, String)>) {
+    let rc = ui.get_compare_models();
+    let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+        return (String::new(), Vec::new());
+    };
+    let mut answers = Vec::new();
+    for r in vm.iter() {
+        if !r.selected {
+            continue;
+        }
+        let status = if r.status == 1 { 0 } else { r.status };
+        answers.push((r.name.to_string(), status, r.text.to_string()));
+    }
+    (ui.get_compare_prompt().to_string(), answers)
+}
+
+fn store_compare_state(chat: &mut CompareChat, ui: &AppWindow) {
+    let (prompt, answers) = capture_compare_ui(ui);
+    chat.prompt = prompt.clone();
+    chat.answers = answers;
+    chat.models = chat.answers.iter().map(|a| a.0.clone()).collect();
+    if chat.title.is_empty() {
+        let t = compare_title_from(&prompt);
+        if !t.is_empty() {
+            chat.title = t;
+        }
+    }
+}
+
+fn load_compare_into_ui(ui: &AppWindow, chat: &CompareChat, models: &VecModel<ModelInfo>) {
+    sync_compare_models(ui, models);
+    let rc = ui.get_compare_models();
+    let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+        return;
+    };
+    for i in 0..vm.row_count() {
+        if let Some(mut row) = vm.row_data(i) {
+            let name = row.name.to_string();
+            row.selected = chat.models.iter().any(|m| m == &name);
+            match chat.answers.iter().find(|a| a.0 == name) {
+                Some((_, status, text)) => {
+                    row.status = *status;
+                    row.text = text.clone().into();
+                    row.blocks = if text.trim().is_empty() {
+                        empty_blocks()
+                    } else {
+                        parse_markdown(text)
+                    };
+                }
+                None => {
+                    row.status = 0;
+                    row.text = "".into();
+                    row.blocks = empty_blocks();
+                }
+            }
+            vm.set_row_data(i, row);
+        }
+    }
+    ui.set_compare_prompt(chat.prompt.clone().into());
+    let count = vm.iter().filter(|r| r.selected).count();
+    ui.set_compare_selected_count(count as i32);
+    update_compare_chip(ui);
+}
+
+fn refresh_compare_list(ui: &AppWindow, chats: &[CompareChat]) {
+    let rows: Vec<SidebarItem> = chats
+        .iter()
+        .enumerate()
+        .map(|(i, c)| SidebarItem {
+            kind: 9,
+            title: c.title.clone().into(),
+            index: i as i32,
+            active: false.into(),
+        })
+        .collect();
+    ui.set_compare_chats(ModelRc::from(Rc::new(VecModel::from(rows))));
+}
+
+fn reset_compare_view(ui: &AppWindow) {
+    let rc = ui.get_compare_models();
+    if let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() {
+        for i in 0..vm.row_count() {
+            if let Some(mut row) = vm.row_data(i) {
+                row.selected = false;
+                row.status = 0;
+                row.text = "".into();
+                row.blocks = empty_blocks();
+                vm.set_row_data(i, row);
+            }
+        }
+    }
+    ui.set_compare_prompt("".into());
+    ui.set_compare_selected_count(0);
+    update_compare_chip(ui);
+}
+
+fn sort_models_by_favorite(models: &VecModel<ModelInfo>) {
+    let rows: Vec<ModelInfo> = models.iter().collect();
+    let sorted = rows.windows(2).all(|w| w[0].favorite || !w[1].favorite);
+    if sorted {
+        return;
+    }
+    let mut rows = rows;
+    rows.sort_by_key(|m| !m.favorite);
+    models.set_vec(rows);
 }
 
 fn refresh_favorites(ui: &AppWindow, models: &VecModel<ModelInfo>, settings: &AppSettings) {
@@ -2390,6 +2613,7 @@ fn save_settings(s: &AppSettings) {
         "feat_projects": s.feat_projects,
         "feat_groups": s.feat_groups,
         "feat_assistant": s.feat_assistant,
+        "feat_compare": s.feat_compare,
         "gen_temperature": s.gen_temperature,
         "gen_streaming": s.gen_streaming,
         "gen_hashing": s.gen_hashing,
@@ -2553,6 +2777,10 @@ fn load_settings() -> AppSettings {
             .get("feat_assistant")
             .and_then(|t| t.as_bool())
             .unwrap_or(true),
+        feat_compare: doc
+            .get("feat_compare")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(true),
         gen_temperature: doc
             .get("gen_temperature")
             .and_then(|t| t.as_f64())
@@ -2657,10 +2885,11 @@ fn assistant_snapshot(s: &AppSettings) -> String {
         if s.lang_en { "английский" } else { "русский" }
     ));
     out.push_str(&format!(
-        "- Функции: Проекты — {}, Групповые чаты — {}, Ассистент — {};\n",
+        "- Функции: Проекты — {}, Групповые чаты — {}, Ассистент — {}, Сравнение моделей — {};\n",
         on_off(s.feat_projects),
         on_off(s.feat_groups),
-        on_off(s.feat_assistant)
+        on_off(s.feat_assistant),
+        on_off(s.feat_compare)
     ));
     out.push_str(&format!(
         "- Генерация: температура {}, потоковая печать — {}, хеширование — {};\n",
@@ -3094,6 +3323,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let loaded_groups = load_groups();
     let groups = Arc::new(Mutex::new(loaded_groups));
     let active_group = Rc::new(std::cell::Cell::new(-1i32));
+    let compares = Arc::new(Mutex::new(load_compares()));
+    let active_compare = Rc::new(std::cell::Cell::new(-1i32));
     let group_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let group_chat_model = Rc::new(VecModel::<GroupMsg>::default());
     ui.set_group_history(ModelRc::from(group_chat_model.clone()));
@@ -3145,6 +3376,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_feat_projects(s.feat_projects);
         ui.set_feat_groups(s.feat_groups);
         ui.set_feat_assistant(s.feat_assistant);
+        ui.set_feat_compare(s.feat_compare);
         ui.set_gen_temperature_text(format!("{}", s.gen_temperature).into());
         ui.set_gen_streaming(s.gen_streaming);
         ui.set_gen_hashing(s.gen_hashing);
@@ -3172,6 +3404,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 favorite: s.favorites.iter().any(|f| f == &m.name),
             });
         }
+        sort_models_by_favorite(&models);
         if let Some(first) = models.iter().next() {
             ui.set_selected_model(first.name.clone());
         }
@@ -3218,6 +3451,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.get_active_group_index(),
         ui.get_group_mode(),
     );
+    refresh_compare_list(&ui, &compares.lock().unwrap());
 
     let ui_weak = ui.as_weak();
     let sessions_new = sessions.clone();
@@ -3256,6 +3490,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let groups_click = groups.clone();
     let active_group_click = active_group.clone();
     let models_click = models.clone();
+    let compares_click = compares.clone();
+    let active_compare_click = active_compare.clone();
     ui.on_sidebar_click(move |kind, index| {
         if kind == 6 {
             let ui = ui_weak.upgrade().unwrap();
@@ -3302,9 +3538,42 @@ fn main() -> Result<(), slint::PlatformError> {
             );
             return;
         }
-        if kind == 8 {
+        if kind == 8 || kind == 9 {
             let ui = ui_weak.upgrade().unwrap();
             sync_compare_models(&ui, &models_click);
+            let target = {
+                let mut cs = compares_click.lock().unwrap();
+                let ai = active_compare_click.get();
+                if ai >= 0 {
+                    if let Some(chat) = cs.get_mut(ai as usize) {
+                        store_compare_state(chat, &ui);
+                    }
+                }
+                let target = if kind == 8 {
+                    let (prompt, answers) = capture_compare_ui(&ui);
+                    let selected: Vec<String> = answers.iter().map(|a| a.0.clone()).collect();
+                    cs.push(CompareChat {
+                        id: group_uid("c"),
+                        title: String::new(),
+                        prompt,
+                        models: selected,
+                        answers,
+                    });
+                    cs.len() - 1
+                } else {
+                    if index < 0 || index as usize >= cs.len() {
+                        return;
+                    }
+                    index as usize
+                };
+                active_compare_click.set(target as i32);
+                ui.set_active_compare_index(target as i32);
+                save_compares(&cs);
+                refresh_compare_list(&ui, &cs);
+                target
+            };
+            let chat = compares_click.lock().unwrap()[target].clone();
+            load_compare_into_ui(&ui, &chat, &models_click);
             ui.set_compare_mode(true);
             ui.set_group_mode(false);
             ui.set_active_group_index(-1);
@@ -4127,6 +4396,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                 }
+                sort_models_by_favorite(vm);
             }
         }
     });
@@ -4149,11 +4419,14 @@ fn main() -> Result<(), slint::PlatformError> {
         vm.set_row_data(index as usize, row);
         let count = vm.iter().filter(|r| r.selected).count();
         ui.set_compare_selected_count(count as i32);
+        update_compare_chip(&ui);
     });
 
     let ui_weak = ui.as_weak();
     let models_cmp_send = models.clone();
     let settings_cmp_send = app_settings.clone();
+    let compares_cmp_send = compares.clone();
+    let active_compare_send = active_compare.clone();
     ui.on_compare_send(move |text| {
         let ui = ui_weak.upgrade().unwrap();
         let text = text.trim().to_string();
@@ -4190,11 +4463,32 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_compare_prompt(text.clone().into());
         ui.set_compare_busy(true);
         ui.set_status("".into());
+        let chat_idx = ui.get_active_compare_index();
+        {
+            let mut cs = compares_cmp_send.lock().unwrap();
+            let ai = active_compare_send.get();
+            if ai >= 0 {
+                if let Some(chat) = cs.get_mut(ai as usize) {
+                    chat.prompt = text.clone();
+                    if chat.title.is_empty() {
+                        let t = compare_title_from(&text);
+                        if !t.is_empty() {
+                            chat.title = t;
+                        }
+                    }
+                    chat.models = targets.iter().map(|(_, c)| c.name.clone()).collect();
+                    chat.answers = Vec::new();
+                    save_compares(&cs);
+                    refresh_compare_list(&ui, &cs);
+                }
+            }
+        }
         let total = targets.len();
         let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         for (idx, cfg) in targets {
             let ui_w = ui_weak.clone();
             let done_c = done.clone();
+            let compares_res = compares_cmp_send.clone();
             let sysp = system_prompt_for(&settings_cmp_send.lock().unwrap(), &cfg.name);
             let msgs = with_system_prompt(&[("user".to_string(), text.clone())], sysp.as_deref());
             thread::spawn(move || {
@@ -4206,21 +4500,33 @@ fn main() -> Result<(), slint::PlatformError> {
                         return;
                     };
                     if let Some(mut row) = vm.row_data(idx) {
-                        match result {
-                            Ok(answer) => {
-                                row.status = 2;
-                                row.blocks = parse_markdown(&answer);
-                            }
-                            Err(e) => {
-                                row.status = 3;
-                                row.blocks = parse_markdown(&format!(
+                        let (status, answer_text) = match &result {
+                            Ok(answer) => (2, answer.clone()),
+                            Err(e) => (
+                                3,
+                                format!(
                                     "{} {}",
                                     trs("Ошибка запроса:", "Request error:"),
                                     e
-                                ));
+                                ),
+                            ),
+                        };
+                        let row_name = row.name.to_string();
+                        row.status = status;
+                        row.text = answer_text.clone().into();
+                        row.blocks = parse_markdown(&answer_text);
+                        vm.set_row_data(idx, row);
+                        if chat_idx >= 0 {
+                            let mut cs = compares_res.lock().unwrap();
+                            if let Some(chat) = cs.get_mut(chat_idx as usize) {
+                                if let Some(pos) = chat.answers.iter().position(|a| a.0 == row_name) {
+                                    chat.answers[pos] = (row_name, status, answer_text);
+                                } else {
+                                    chat.answers.push((row_name, status, answer_text));
+                                }
+                                save_compares(&cs);
                             }
                         }
-                        vm.set_row_data(idx, row);
                     }
                     let d = done_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     if d >= total {
@@ -4232,6 +4538,8 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let ui_weak = ui.as_weak();
+    let compares_clear = compares.clone();
+    let active_compare_clear = active_compare.clone();
     ui.on_compare_clear(move || {
         let ui = ui_weak.upgrade().unwrap();
         if ui.get_compare_busy() {
@@ -4244,11 +4552,50 @@ fn main() -> Result<(), slint::PlatformError> {
         for i in 0..vm.row_count() {
             if let Some(mut row) = vm.row_data(i) {
                 row.status = 0;
+                row.text = "".into();
                 row.blocks = empty_blocks();
                 vm.set_row_data(i, row);
             }
         }
         ui.set_compare_prompt("".into());
+        let ai = active_compare_clear.get();
+        if ai >= 0 {
+            let mut cs = compares_clear.lock().unwrap();
+            if let Some(chat) = cs.get_mut(ai as usize) {
+                chat.prompt = String::new();
+                chat.answers = Vec::new();
+                save_compares(&cs);
+                refresh_compare_list(&ui, &cs);
+            }
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    let compares_delc = compares.clone();
+    let active_compare_delc = active_compare.clone();
+    ui.on_delete_compare_chat(move |index| {
+        if index < 0 {
+            return;
+        }
+        let ui = ui_weak.upgrade().unwrap();
+        let index = index as usize;
+        let mut cs = compares_delc.lock().unwrap();
+        if index >= cs.len() {
+            return;
+        }
+        cs.remove(index);
+        let ai = active_compare_delc.get();
+        if ai == index as i32 {
+            active_compare_delc.set(-1);
+            ui.set_active_compare_index(-1);
+            ui.set_compare_mode(false);
+            reset_compare_view(&ui);
+        } else if ai > index as i32 {
+            active_compare_delc.set(ai - 1);
+            ui.set_active_compare_index(ai - 1);
+        }
+        save_compares(&cs);
+        refresh_compare_list(&ui, &cs);
     });
 
     let ui_weak = ui.as_weak();
@@ -4580,6 +4927,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let active_feat = active.clone();
     let groups_feat = groups.clone();
     let active_group_feat = active_group.clone();
+    let active_compare_feat = active_compare.clone();
     ui.on_features_changed(move || {
         let ui = ui_weak.upgrade().unwrap();
         {
@@ -4587,12 +4935,18 @@ fn main() -> Result<(), slint::PlatformError> {
             s.feat_projects = ui.get_feat_projects();
             s.feat_groups = ui.get_feat_groups();
             s.feat_assistant = ui.get_feat_assistant();
+            s.feat_compare = ui.get_feat_compare();
             save_settings(&s);
         }
         if !ui.get_feat_groups() && ui.get_group_mode() {
             active_group_feat.set(-1);
             ui.set_group_mode(false);
             ui.set_active_group_index(-1);
+        }
+        if !ui.get_feat_compare() && ui.get_compare_mode() {
+            active_compare_feat.set(-1);
+            ui.set_compare_mode(false);
+            ui.set_active_compare_index(-1);
         }
         enforce_features(&ui, &sessions_feat, &active_feat);
         refresh_sidebar(
