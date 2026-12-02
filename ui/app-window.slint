@@ -185,6 +185,7 @@ export global L10n {
         if (s == "Перед отправкой выбранная модель улучшает ваш запрос: делает его точнее и подробнее.") { return "Before sending, the selected model improves your prompt: making it more precise and detailed."; }
         if (s == "Модель усилителя") { return "Amplifier model"; }
         if (s == "Видимость в чате") { return "Visible in chat"; }
+        if (s == "Улучшение промптов перед отправкой модели") { return "Prompt improvement before sending to the model"; }
         if (s == "Видимость в чате: улучшенный промпт показывается вместо исходного сообщения. Потоковая печать: усилитель отвечает потоково.") { return "Visible in chat: the improved prompt replaces the original message. Streaming: the amplifier responds as a stream."; }
         if (s == "Системный промпт усилителя") { return "Amplifier system prompt"; }
         if (s == "Введите системный промпт усилителя (например, 4H)...") { return "Enter the amplifier system prompt (e.g. 4H)..."; }
@@ -1719,6 +1720,7 @@ component SettingsView inherits Rectangle {
                 : root.page == "features" ? L10n.tr("Функции")
                 : root.page == "prompt" ? L10n.tr("Системный промпт")
                 : root.page == "assistant" ? L10n.tr("Ассистент")
+                : root.page == "amp" ? L10n.tr("Усилитель промптов")
                 : root.page == "chatgen" ? L10n.tr("Чат и генерация")
                 : L10n.tr("Модели");
             font-size: 22px;
@@ -1735,6 +1737,7 @@ component SettingsView inherits Rectangle {
                 : root.page == "features" ? L10n.tr("Включение и отключение разделов приложения")
                 : root.page == "prompt" ? L10n.tr("Системные инструкции для моделей")
                 : root.page == "assistant" ? L10n.tr("Настройки системного помощника")
+                : root.page == "amp" ? L10n.tr("Улучшение промптов перед отправкой модели")
                 : root.page == "chatgen" ? L10n.tr("Параметры генерации ответов")
                 : L10n.tr("Подключение AI-моделей (OpenAI-совместимый API)");
             font-size: 12.5px;
@@ -2781,8 +2784,8 @@ component SettingsView inherits Rectangle {
             }
         }
 
-        // ===== Страница «Модели»: раздел «Усилитель промптов» =====
-        if root.page == "models": Rectangle {
+        // ===== Страница «Усилитель промптов» =====
+        if root.page == "amp": Rectangle {
             border-radius: 14px;
             border-width: 1px;
             border-color: Theme.stroke-soft;
@@ -4320,6 +4323,12 @@ export component AppWindow inherits Window {
                         label: L10n.tr("Ассистент");
                         active: root.settings-page == "assistant";
                         open => { root.settings-page = "assistant"; }
+                    }
+                    NavItem {
+                        vertical-stretch: 0;
+                        label: L10n.tr("Усилитель промптов");
+                        active: root.settings-page == "amp";
+                        open => { root.settings-page = "amp"; }
                     }
 
                     Rectangle { vertical-stretch: 1; }
