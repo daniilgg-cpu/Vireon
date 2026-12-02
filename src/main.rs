@@ -164,14 +164,11 @@ fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String,
     Ok(answer)
 }
 
-fn request_chat_stream(
+fn post_chat(
     cfg: &ModelCfg,
     messages: &[(String, String)],
-    acc: &std::sync::Mutex<String>,
-    send_idx: usize,
-    ui_weak: &slint::Weak<AppWindow>,
-    rendered: &Arc<std::sync::atomic::AtomicBool>,
-) -> Result<String, String> {
+    stream: bool,
+) -> Result<ureq::Response, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_read(Duration::from_secs(120))
         .timeout_write(Duration::from_secs(30))
@@ -180,10 +177,15 @@ fn request_chat_stream(
     if !cfg.key.is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", cfg.key));
     }
-    let resp = req
-        .send_json(chat_request_body(cfg, messages, true))
-        .map_err(request_error)?;
-    let reader = std::io::BufReader::new(resp.into_reader());
+    req.send_json(chat_request_body(cfg, messages, stream))
+        .map_err(request_error)
+}
+
+fn read_sse_lines(
+    reader: std::io::BufReader<impl std::io::Read>,
+    acc: &std::sync::Mutex<String>,
+    mut on_chunk: impl FnMut(),
+) -> Result<(), String> {
     for line in reader.lines() {
         let line = line.map_err(|e| e.to_string())?;
         let line = line.trim();
@@ -200,11 +202,30 @@ fn request_chat_stream(
         let Some(chunk) = v["choices"][0]["delta"]["content"].as_str() else {
             continue;
         };
-        let full = {
+        if chunk.is_empty() {
+            continue;
+        }
+        {
             let mut a = acc.lock().unwrap();
             a.push_str(chunk);
-            a.clone()
-        };
+        }
+        on_chunk();
+    }
+    Ok(())
+}
+
+fn request_chat_stream(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    acc: &std::sync::Mutex<String>,
+    send_idx: usize,
+    ui_weak: &slint::Weak<AppWindow>,
+    rendered: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<String, String> {
+    let resp = post_chat(cfg, messages, true)?;
+    let reader = std::io::BufReader::new(resp.into_reader());
+    read_sse_lines(reader, acc, || {
+        let full = acc.lock().unwrap().clone();
         let ui_w = ui_weak.clone();
         let rendered = rendered.clone();
         let _ = slint::invoke_from_event_loop(move || {
@@ -228,7 +249,55 @@ fn request_chat_stream(
                     vm.push(msg);
                 }
             });
+    })?;
+    let answer = acc.lock().unwrap().clone();
+    if answer.trim().is_empty() {
+        return Err("Пустой ответ модели".to_string());
     }
+    Ok(answer)
+}
+
+fn request_amp_stream(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    acc: &std::sync::Mutex<String>,
+    ui_weak: &slint::Weak<AppWindow>,
+    send_idx: usize,
+    show: bool,
+) -> Result<String, String> {
+    let resp = post_chat(cfg, messages, true)?;
+    let reader = std::io::BufReader::new(resp.into_reader());
+    read_sse_lines(reader, acc, || {
+        if !show {
+            return;
+        }
+        let full = acc.lock().unwrap().clone();
+        let ui_w = ui_weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            if ui.get_active_chat() as usize != send_idx {
+                return;
+            }
+            let model = ui.get_chat_history();
+            let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() else {
+                return;
+            };
+            let msg = ChatMsg {
+                role: "user".into(),
+                blocks: parse_markdown(&full),
+            };
+            let mut i = vm.row_count();
+            while i > 0 {
+                i -= 1;
+                if let Some(m) = vm.row_data(i) {
+                    if m.role == "user" {
+                        vm.set_row_data(i, msg);
+                        break;
+                    }
+                }
+            }
+        });
+    })?;
     let answer = acc.lock().unwrap().clone();
     if answer.trim().is_empty() {
         return Err("Пустой ответ модели".to_string());
@@ -789,6 +858,7 @@ fn ask_save_path(fname: &str) -> Option<PathBuf> {
 const ASSISTANT_MARK: &str = "__assistant__";
 const ASSISTANT_TITLE: &str = "Ассистент";
 const ASSISTANT_PROMPT: &str = include_str!("../prompts/assistant.md");
+const AMP_PROMPT: &str = include_str!("../prompts/amplifier.md");
 
 const GROUP_SILENCE_MARK: &str = "<NO_RESPONSE>";
 const GROUP_MAX_AUTO: usize = 10;
@@ -2163,6 +2233,11 @@ struct AppSettings {
     gen_streaming: bool,
     gen_hashing: bool,
     assistant_model: String,
+    amp_enabled: bool,
+    amp_model: String,
+    amp_prompt: String,
+    amp_visible: bool,
+    amp_streaming: bool,
     sys_default: PromptEntry,
     model_prompts: std::collections::BTreeMap<String, PromptEntry>,
     models: Vec<StoredModel>,
@@ -2182,6 +2257,11 @@ impl Default for AppSettings {
             gen_streaming: false,
             gen_hashing: false,
             assistant_model: String::new(),
+            amp_enabled: false,
+            amp_model: String::new(),
+            amp_prompt: AMP_PROMPT.to_string(),
+            amp_visible: false,
+            amp_streaming: false,
             sys_default: PromptEntry {
                 enabled: false,
                 text: String::new(),
@@ -2272,6 +2352,11 @@ fn save_settings(s: &AppSettings) {
         "gen_streaming": s.gen_streaming,
         "gen_hashing": s.gen_hashing,
         "assistant_model": s.assistant_model,
+        "amp_enabled": s.amp_enabled,
+        "amp_model": s.amp_model,
+        "amp_prompt": s.amp_prompt,
+        "amp_visible": s.amp_visible,
+        "amp_streaming": s.amp_streaming,
         "sys_default": prompts(&s.sys_default),
         "model_prompts": s
             .model_prompts
@@ -2443,6 +2528,27 @@ fn load_settings() -> AppSettings {
             .and_then(|t| t.as_str())
             .unwrap_or("")
             .to_string(),
+        amp_enabled: doc.get("amp_enabled").and_then(|t| t.as_bool()).unwrap_or(false),
+        amp_model: doc
+            .get("amp_model")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .to_string(),
+        amp_prompt: {
+            let p = doc
+                .get("amp_prompt")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if p.is_empty() {
+                AMP_PROMPT.to_string()
+            } else {
+                p
+            }
+        },
+        amp_visible: doc.get("amp_visible").and_then(|t| t.as_bool()).unwrap_or(false),
+        amp_streaming: doc.get("amp_streaming").and_then(|t| t.as_bool()).unwrap_or(false),
         sys_default: load_prompt(doc.get("sys_default")),
         model_prompts: prompts,
         models,
@@ -2488,6 +2594,65 @@ fn with_system_prompt(history: &[(String, String)], sys: Option<&str>) -> Vec<(S
     }
     out.extend(history.iter().cloned());
     out
+}
+
+fn assistant_snapshot(s: &AppSettings) -> String {
+    let mut out = String::new();
+    out.push_str("## Текущие настройки Vireon\n\n");
+    out.push_str(&format!(
+        "- Тема: №{}; Язык интерфейса: {};\n", 
+        s.theme_id,
+        if s.lang_en { "английский" } else { "русский" }
+    ));
+    out.push_str(&format!(
+        "- Функции: Проекты — {}, Групповые чаты — {}, Ассистент — {};\n",
+        on_off(s.feat_projects),
+        on_off(s.feat_groups),
+        on_off(s.feat_assistant)
+    ));
+    out.push_str(&format!(
+        "- Генерация: температура {}, потоковая печать — {}, хеширование — {};\n",
+        s.gen_temperature,
+        on_off(s.gen_streaming),
+        on_off(s.gen_hashing)
+    ));
+    if s.models.is_empty() {
+        out.push_str("- Подключённые модели: нет.\n");
+    } else {
+        out.push_str(&format!(
+            "- Подключённые модели ({}):\n",
+            s.models.len()
+        ));
+        for m in &s.models {
+            out.push_str(&format!(
+                "  - {} (ID: `{}`) — {}, адрес {}, мощность «{}», API-ключей: {};\n",
+                m.name,
+                m.id,
+                if is_local_url(&m.url) { "локальная" } else { "облачная" },
+                m.url,
+                m.power,
+                m.keys.len()
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "- Модель ассистента: {};\n",
+        if s.assistant_model.is_empty() { "(не выбрана)" } else { &s.assistant_model }
+    ));
+    if s.amp_enabled {
+        out.push_str(&format!(
+            "- Усилитель промптов: включён, модель {};\n",
+            if s.amp_model.is_empty() { "(не выбрана)" } else { &s.amp_model }
+        ));
+    } else {
+        out.push_str("- Усилитель промптов: выключен.\n");
+    }
+    out.push_str("\nДанные хранятся в ~/.local/share/vireon/ (settings.json, sessions.json, groups.json, response_cache.json).\n");
+    out
+}
+
+fn on_off(v: bool) -> &'static str {
+    if v { "вкл" } else { "выкл" }
 }
 
 
@@ -2964,6 +3129,17 @@ fn main() -> Result<(), slint::PlatformError> {
         } else {
             ui.set_assistant_model(s.assistant_model.clone().into());
         }
+        ui.set_amp_enabled(s.amp_enabled);
+        if s.amp_model.is_empty() {
+            if let Some(first) = models.iter().next() {
+                ui.set_amp_model(first.name.clone());
+            }
+        } else {
+            ui.set_amp_model(s.amp_model.clone().into());
+        }
+        ui.set_amp_prompt(s.amp_prompt.clone().into());
+        ui.set_amp_visible(s.amp_visible);
+        ui.set_amp_stream(s.amp_streaming);
     }
     if !ui.get_opt_open_last() {
         sessions.lock().unwrap().push(ChatSession {
@@ -3182,6 +3358,83 @@ fn main() -> Result<(), slint::PlatformError> {
         save_sessions(
             &sessions_del.lock().unwrap(),
             &projects_del.lock().unwrap(),
+            new_active,
+        );
+    });
+
+    let ui_weak = ui.as_weak();
+    let sessions_pdel = sessions.clone();
+    let projects_pdel = projects.clone();
+    let active_pdel = active.clone();
+    let groups_pdel = groups.clone();
+    let active_group_pdel = active_group.clone();
+    ui.on_delete_project(move |index| {
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        let pname = {
+            let mut pr = projects_pdel.lock().unwrap();
+            if index >= pr.len() {
+                return;
+            }
+            pr.remove(index).name
+        };
+        let new_active = {
+            let mut st = sessions_pdel.lock().unwrap();
+            let active_idx = active_pdel.get();
+            let mut removed_before = 0usize;
+            let mut removed_active = false;
+            let mut kept: Vec<ChatSession> = Vec::new();
+            for (i, s) in st.drain(..).enumerate() {
+                if s.project == pname {
+                    if i < active_idx {
+                        removed_before += 1;
+                    }
+                    if i == active_idx {
+                        removed_active = true;
+                    }
+                } else {
+                    kept.push(s);
+                }
+            }
+            if kept.is_empty() {
+                kept.push(ChatSession {
+                    title: String::new(),
+                    messages: Vec::new(),
+                    project: String::new(),
+                });
+            }
+            *st = kept;
+            let na = if removed_active {
+                active_idx.saturating_sub(removed_before).min(st.len() - 1)
+            } else {
+                active_idx.saturating_sub(removed_before).min(st.len() - 1)
+            };
+            active_pdel.set(na);
+            na
+        };
+        let ui = ui_weak.upgrade().unwrap();
+        active_group_pdel.set(-1);
+        ui.set_group_mode(false);
+        ui.set_active_group_index(-1);
+        ui.set_generating(false);
+        ui.set_status("".into());
+        ui.set_chat_content_y(0.0);
+        let cur = sessions_pdel.lock().unwrap()[new_active].clone();
+        load_chat_into_ui(&ui, &cur);
+        refresh_sidebar(
+            &ui,
+            &projects_pdel.lock().unwrap(),
+            &sessions_pdel.lock().unwrap(),
+            new_active,
+            &groups_pdel.lock().unwrap(),
+            -1,
+            false,
+        );
+        save_sessions(
+            &sessions_pdel.lock().unwrap(),
+            &projects_pdel.lock().unwrap(),
             new_active,
         );
     });
@@ -3823,14 +4076,40 @@ fn main() -> Result<(), slint::PlatformError> {
                 .unwrap_or_default()
         };
         let sys_prompt = if is_assistant {
-            Some(ASSISTANT_PROMPT.to_string())
+            Some(format!(
+                "{}\n\n---\n\n{}",
+                ASSISTANT_PROMPT,
+                assistant_snapshot(&settings_send.lock().unwrap())
+            ))
         } else {
             merge_system_prompts(&[
                 Some(proj_instr),
                 system_prompt_for(&settings_send.lock().unwrap(), &cfg.name),
             ])
         };
-        let msgs = with_system_prompt(&snapshot, sys_prompt.as_deref());
+        let mut msgs = with_system_prompt(&snapshot, sys_prompt.as_deref());
+        let amp_setup = {
+            let s = settings_send.lock().unwrap();
+            if s.amp_enabled && !is_assistant {
+                let prompt = {
+                    let p = s.amp_prompt.trim();
+                    if p.is_empty() {
+                        AMP_PROMPT.to_string()
+                    } else {
+                        p.to_string()
+                    }
+                };
+                Some((s.amp_model.clone(), prompt, s.amp_visible, s.amp_streaming))
+            } else {
+                None
+            }
+        };
+        let amp_cfg = amp_setup.as_ref().and_then(|(name, _, _, _)| {
+            models_send
+                .iter()
+                .find(|m| m.name.as_str() == name)
+                .map(|m| ModelCfg::from_info(&m))
+        });
         let ui_weak2 = ui_weak.clone();
         {
             let ui_weak_s = ui_weak.clone();
@@ -3854,6 +4133,81 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut on_switch = |idx: usize, key: String| {
                 persist_active_key(&ui_weak_keys, &settings_keys, &model_name, idx, &key);
             };
+            if let (Some(amp_cfg), Some((_, amp_prompt, amp_visible, amp_stream))) = (amp_cfg, amp_setup) {
+                if let Some(pos) = msgs.iter().rposition(|(r, _)| r == "user") {
+                    let orig = msgs[pos].1.clone();
+                    let amp_msgs = with_system_prompt(&[("user".to_string(), orig)], Some(&amp_prompt));
+                    let enhanced = if amp_stream {
+                        let acc = std::sync::Mutex::new(String::new());
+                        match request_amp_stream(&amp_cfg, &amp_msgs, &acc, &ui_weak2, send_idx, amp_visible) {
+                            Ok(a) => Ok(a),
+                            Err(e) => {
+                                let partial = acc.lock().unwrap().clone();
+                                if partial.trim().is_empty() {
+                                    Err(e)
+                                } else {
+                                    Ok(partial)
+                                }
+                            }
+                        }
+                    } else {
+                        request_chat(&amp_cfg, &amp_msgs)
+                    };
+                    if let Ok(enhanced) = enhanced {
+                        let enhanced = enhanced.trim().to_string();
+                        if !enhanced.is_empty() {
+                            msgs[pos].1 = enhanced.clone();
+                            if amp_visible {
+                                {
+                                    let mut store = sessions_answer.lock().unwrap();
+                                    if send_idx < store.len() {
+                                        if let Some(p) = store[send_idx]
+                                            .messages
+                                            .iter_mut()
+                                            .rposition(|(r, _)| r == "user")
+                                        {
+                                            store[send_idx].messages[p].1 = enhanced.clone();
+                                        }
+                                    }
+                                }
+                                let ui_w = ui_weak2.clone();
+                                let enh = enhanced;
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    let Some(ui) = ui_w.upgrade() else { return };
+                                    if ui.get_active_chat() as usize != send_idx {
+                                        return;
+                                    }
+                                    let model = ui.get_chat_history();
+                                    let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() else {
+                                        return;
+                                    };
+                                    let mut i = vm.row_count();
+                                    while i > 0 {
+                                        i -= 1;
+                                        if let Some(m) = vm.row_data(i) {
+                                            if m.role == "user" {
+                                                vm.set_row_data(
+                                                    i,
+                                                    ChatMsg {
+                                                        role: "user".into(),
+                                                        blocks: parse_markdown(&enh),
+                                                    },
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                });
+                                save_sessions(
+                                    &sessions_answer.lock().unwrap(),
+                                    &projects_answer.lock().unwrap(),
+                                    send_idx,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             let result = if use_streaming {
                 let acc = Arc::new(std::sync::Mutex::new(String::new()));
                 match request_chat_stream_keys(
@@ -4019,6 +4373,17 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_assistant_model_changed(move |name| {
         let mut s = settings_asst.lock().unwrap();
         s.assistant_model = name.to_string();
+        save_settings(&s);
+    });
+
+    let settings_amp = app_settings.clone();
+    ui.on_amp_changed(move |enabled, model, prompt, visible, stream| {
+        let mut s = settings_amp.lock().unwrap();
+        s.amp_enabled = enabled;
+        s.amp_model = model.to_string();
+        s.amp_prompt = prompt.to_string();
+        s.amp_visible = visible;
+        s.amp_streaming = stream;
         save_settings(&s);
     });
 
@@ -4963,5 +5328,35 @@ mod tests {
         let for_other = group_request_messages(&msgs, "m2", "Локал");
         assert_eq!(for_other.len(), 1);
         assert!(for_other[0].1.contains("Предложение"));
+    }
+
+    #[test]
+    fn assistant_snapshot_lists_models_without_keys() {
+        let mut s = AppSettings::default();
+        s.models.push(StoredModel {
+            name: "Qwen".into(),
+            id: "qwen2.5:7b".into(),
+            url: "http://localhost:11434/v1".into(),
+            key: "sk-secret".into(),
+            keys: vec!["sk-secret".into()],
+            key_index: 0,
+            power: "Средняя".into(),
+            manual: true,
+        });
+        s.amp_enabled = true;
+        s.amp_model = "Qwen".into();
+        let snap = assistant_snapshot(&s);
+        assert!(snap.contains("qwen2.5:7b"));
+        assert!(snap.contains("localhost:11434"));
+        assert!(!snap.contains("sk-secret"));
+        assert!(snap.contains("Усилитель промптов: включён"));
+    }
+
+    #[test]
+    fn amp_defaults_are_ready() {
+        let s = AppSettings::default();
+        assert!(!s.amp_enabled);
+        assert!(s.amp_model.is_empty());
+        assert!(!s.amp_prompt.trim().is_empty());
     }
 }
