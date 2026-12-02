@@ -181,6 +181,11 @@ export global L10n {
         if (s == "API-ключи") { return "API keys"; }
         if (s == "Добавить api-ключ") { return "Add API key"; }
         if (s == "Сохранено ✓") { return "Saved ✓"; }
+        if (s == "Усилитель промптов") { return "Prompt amplifier"; }
+        if (s == "Перед отправкой выбранная модель улучшает ваш запрос: делает его точнее и подробнее. Исходное сообщение в чате не меняется.") { return "Before sending, the selected model improves your prompt: making it more precise and detailed. The original message in the chat stays unchanged."; }
+        if (s == "Модель усилителя") { return "Amplifier model"; }
+        if (s == "Системный промпт усилителя") { return "Amplifier system prompt"; }
+        if (s == "Введите системный промпт усилителя (например, 4H)...") { return "Enter the amplifier system prompt (e.g. 4H)..."; }
         if (s == "Копировать") { return "Copy"; }
         if (s == "Скопировано") { return "Copied"; }
         if (s == "Скачать") { return "Download"; }
@@ -1655,8 +1660,12 @@ component SettingsView inherits Rectangle {
     in-out property <string> prompt-model-text;
     in-out property <bool> prompt-model-on;
     in property <string> assistant-model;
+    in-out property <bool> amp-enabled: false;
+    in-out property <string> amp-model: "";
+    in-out property <string> amp-prompt: "";
     callback add-model(string /* name */, string /* id */, string /* url */, string /* key */, string /* power */);
     callback assistant-model-changed(string /* name */);
+    callback amp-changed(bool /* enabled */, string /* model */, string /* prompt */);
     callback refresh-models(string /* url */, string /* key */);
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
@@ -1683,6 +1692,7 @@ component SettingsView inherits Rectangle {
     property <string> auto-url;
     property <string> auto-key;
     property <bool> def-saved: false;
+    property <bool> amp-saved: false;
     property <bool> model-saved: false;
 
     Flickable {
@@ -2749,6 +2759,145 @@ component SettingsView inherits Rectangle {
                         }
                     }
 
+                    // Усилитель промптов
+                    Rectangle {
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: Theme.stroke-soft;
+                        background: Theme.row-bg;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                height: 28px;
+                                spacing: 12px;
+
+                                Text {
+                                    text: L10n.tr("Усилитель промптов");
+                                    font-size: 13px;
+                                    font-weight: 700;
+                                    vertical-alignment: center;
+                                    color: Theme.copper-light;
+                                }
+
+                                Rectangle { horizontal-stretch: 1; }
+
+                                ToggleSwitch {
+                                    y: (parent.height - self.height) / 2;
+                                    checked <=> root.amp-enabled;
+                                    toggled => { root.amp-changed(root.amp-enabled, root.amp-model, root.amp-prompt); }
+                                }
+                            }
+
+                            Text {
+                                text: L10n.tr("Перед отправкой выбранная модель улучшает ваш запрос: делает его точнее и подробнее. Исходное сообщение в чате не меняется.");
+                                font-size: 11px;
+                                color: Theme.text-dim;
+                                wrap: word-wrap;
+                            }
+
+                            HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+
+                                Text {
+                                    text: L10n.tr("Модель усилителя");
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                    color: Theme.text;
+                                }
+
+                                Rectangle { horizontal-stretch: 1; }
+
+                                Rectangle {
+                                    height: 30px;
+                                    ModelChip {
+                                        width: 220px;
+                                        height: parent.height;
+                                        model: root.amp-model;
+                                        items: root.connected-models;
+                                        select-model(value) => {
+                                            root.amp-model = value;
+                                            root.amp-changed(root.amp-enabled, root.amp-model, root.amp-prompt);
+                                        }
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: L10n.tr("Системный промпт усилителя");
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: Theme.text-dim;
+                            }
+
+                            Rectangle {
+                                height: 110px;
+                                border-radius: 10px;
+                                border-width: 1px;
+                                border-color: amp-input.has-focus ? Theme.copper : Theme.stroke-soft;
+                                background: Theme.card;
+                                animate border-color { duration: 120ms; }
+                                clip: true;
+
+                                amp-input := TextInput {
+                                    x: 10px;
+                                    width: parent.width - 20px;
+                                    height: parent.height;
+                                    vertical-alignment: top;
+                                    font-size: 12px;
+                                    color: Theme.text;
+                                    wrap: word-wrap;
+                                    text <=> root.amp-prompt;
+                                }
+
+                                if amp-input.text == "" && !amp-input.has-focus: Text {
+                                    x: 10px;
+                                    y: 8px;
+                                    width: parent.width - 20px;
+                                    text: L10n.tr("Введите системный промпт усилителя (например, 4H)...");
+                                    font-size: 12px;
+                                    color: Theme.text-faint;
+                                    wrap: word-wrap;
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                alignment: start;
+
+                                Rectangle {
+                                    height: 32px;
+                                    width: 110px;
+                                    CopperButton {
+                                        width: parent.width;
+                                        height: parent.height;
+                                        label: L10n.tr("Сохранить");
+                                        clicked => {
+                                            root.amp-changed(root.amp-enabled, root.amp-model, root.amp-prompt);
+                                            root.amp-saved = true;
+                                        }
+                                    }
+                                }
+
+                                if root.amp-saved: Text {
+                                    text: L10n.tr("Сохранено ✓");
+                                    font-size: 11.5px;
+                                    vertical-alignment: center;
+                                    color: Theme.copper-light;
+                                }
+                            }
+
+                            amp-saved-timer := Timer {
+                                interval: 1600ms;
+                                running: root.amp-saved;
+                                triggered => { root.amp-saved = false; }
+                            }
+                        }
+                    }
+
                     if root.status != "": Text {
                         text: root.status;
                         font-size: 11.5px;
@@ -3530,6 +3679,9 @@ export component AppWindow inherits Window {
     in-out property <string> prompt-model-text: "";
     in-out property <bool> prompt-model-on: false;
     in-out property <string> assistant-model: "";
+    in-out property <bool> amp-enabled: false;
+    in-out property <string> amp-model: "";
+    in-out property <string> amp-prompt: "";
     in-out property <int> assistant-index: -1;
     in-out property <bool> assistant-active: false;
     in-out property <bool> group-mode: false;
@@ -3559,6 +3711,7 @@ export component AppWindow inherits Window {
     callback new-chat;
     callback sidebar-click(int /* kind: 0 project, 1 project chat, 2 root chat, 5 assistant, 7 group */, int /* index */);
     callback delete-chat(int /* kind: 1 project chat, 2 root chat */, int /* index */);
+    callback delete-project(int /* project index */);
     callback open-group-wizard;
     callback group-toggle-model(int /* index in group-check-models */);
     callback group-nick-changed(int /* index in group-check-models */, string /* nick */);
@@ -3577,6 +3730,7 @@ export component AppWindow inherits Window {
     callback save-default-prompt(string /* text */, bool /* enabled */);
     callback select-prompt-model(string /* name */);
     callback save-model-prompt(string /* name */, string /* text */, bool /* enabled */);
+    callback amp-changed(bool /* enabled */, string /* model */, string /* prompt */);
 
 
     out property <length> chat-view-height: wv.chat-view-height;
@@ -3860,6 +4014,32 @@ export component AppWindow inherits Window {
                                         vertical-alignment: center;
                                         color: side-plus-touch.has-hover ? Theme.copper-light : Theme.text-dim;
                                         animate color { duration: 140ms; }
+                                    }
+                                }
+
+                                // «×» у проекта — удаление проекта и его чатов
+                                if it.kind == 0: Rectangle {
+                                    x: parent.width - 46px;
+                                    y: (parent.height - 18px) / 2;
+                                    width: 18px;
+                                    height: 18px;
+                                    border-radius: 5px;
+                                    background: side-pdel-touch.has-hover ? Theme.del-hover-bg : transparent;
+                                    visible: side-touch.has-hover || side-pdel-touch.has-hover;
+                                    animate background { duration: 140ms; }
+
+                                    side-pdel-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.delete-project(it.index); }
+                                    }
+
+                                    XIcon {
+                                        width: 10px;
+                                        height: 10px;
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        icon-color: side-pdel-touch.has-hover ? Theme.error : Theme.text-dim;
+                                        animate icon-color { duration: 140ms; }
                                     }
                                 }
 
@@ -4187,6 +4367,10 @@ export component AppWindow inherits Window {
                 add-model(name, id, url, key, power) => { root.add-model(name, id, url, key, power); }
                 assistant-model: root.assistant-model;
                 assistant-model-changed(name) => { root.assistant-model-changed(name); }
+                amp-enabled <=> root.amp-enabled;
+                amp-model <=> root.amp-model;
+                amp-prompt <=> root.amp-prompt;
+                amp-changed(enabled, model, prompt) => { root.amp-changed(enabled, model, prompt); }
                 refresh-models(url, key) => { root.refresh-models(url, key); }
                 set-model-power(index, power) => { root.set-model-power(index, power); }
                 remove-model(index) => { root.remove-model(index); }
