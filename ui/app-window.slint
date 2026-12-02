@@ -2645,29 +2645,41 @@ component SettingsView inherits Rectangle {
 
                             if !m.manual: Rectangle {
                                 width: 44px;
-                                height: 18px;
-                                border-radius: 6px;
-                                background: Theme.badge-bg;
-                                Text {
-                                    text: L10n.tr("авто");
-                                    font-size: 10px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                    color: Theme.copper-light;
+                                Rectangle {
+                                    y: (parent.height - 18px) / 2;
+                                    width: parent.width;
+                                    height: 18px;
+                                    border-radius: 6px;
+                                    background: Theme.badge-bg;
+                                    Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: L10n.tr("авто");
+                                        font-size: 10px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        color: Theme.copper-light;
+                                    }
                                 }
                             }
 
                             Rectangle {
                                 width: 72px;
-                                height: 18px;
-                                border-radius: 6px;
-                                background: Theme.badge-bg;
-                                Text {
-                                    text: m.local ? L10n.tr("локальная") : L10n.tr("облачная");
-                                    font-size: 10px;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                    color: m.local ? Theme.copper-light : Theme.text-dim;
+                                Rectangle {
+                                    y: (parent.height - 18px) / 2;
+                                    width: parent.width;
+                                    height: 18px;
+                                    border-radius: 6px;
+                                    background: Theme.badge-bg;
+                                    Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: m.local ? L10n.tr("локальная") : L10n.tr("облачная");
+                                        font-size: 10px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        color: m.local ? Theme.copper-light : Theme.text-dim;
+                                    }
                                 }
                             }
 
@@ -2675,10 +2687,10 @@ component SettingsView inherits Rectangle {
 
                             Rectangle {
                                 width: 118px;
-                                height: 30px;
                                 DropdownChip {
+                                    y: (parent.height - self.height) / 2;
                                     width: parent.width;
-                                    height: parent.height;
+                                    height: 30px;
                                     label: m.power;
                                     options: ["Большая", "Средняя", "Маленькая"];
                                     option-picked(p) => { root.set-model-power(i, p); }
@@ -2687,43 +2699,51 @@ component SettingsView inherits Rectangle {
 
                             Rectangle {
                                 width: 26px;
-                                height: 26px;
-                                border-radius: 7px;
-                                background: pen-touch.has-hover ? Theme.hover-bg : transparent;
-                                animate background { duration: 120ms; }
+                                Rectangle {
+                                    y: (parent.height - 26px) / 2;
+                                    width: parent.width;
+                                    height: 26px;
+                                    border-radius: 7px;
+                                    background: pen-touch.has-hover ? Theme.hover-bg : transparent;
+                                    animate background { duration: 120ms; }
 
-                                pen-touch := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.edit-model(i); }
-                                }
+                                    pen-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.edit-model(i); }
+                                    }
 
-                                PencilIcon {
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    width: 13px;
-                                    height: 13px;
-                                    icon-color: pen-touch.has-hover ? Theme.copper-light : Theme.text-faint;
+                                    PencilIcon {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        width: 13px;
+                                        height: 13px;
+                                        icon-color: pen-touch.has-hover ? Theme.copper-light : Theme.text-faint;
+                                    }
                                 }
                             }
 
                             Rectangle {
                                 width: 26px;
-                                height: 26px;
-                                border-radius: 7px;
-                                background: del-touch.has-hover ? Theme.del-hover-bg : transparent;
-                                animate background { duration: 120ms; }
+                                Rectangle {
+                                    y: (parent.height - 26px) / 2;
+                                    width: parent.width;
+                                    height: 26px;
+                                    border-radius: 7px;
+                                    background: del-touch.has-hover ? Theme.del-hover-bg : transparent;
+                                    animate background { duration: 120ms; }
 
-                                del-touch := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { root.remove-model(i); }
-                                }
+                                    del-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.remove-model(i); }
+                                    }
 
-                                XIcon {
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
-                                    width: 12px;
-                                    height: 12px;
-                                    icon-color: del-touch.has-hover ? Theme.error : Theme.text-faint;
+                                    XIcon {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        width: 12px;
+                                        height: 12px;
+                                        icon-color: del-touch.has-hover ? Theme.error : Theme.text-faint;
+                                    }
                                 }
                             }
                         }
@@ -3714,7 +3734,7 @@ export component AppWindow inherits Window {
                         height: 18px;
                         border-radius: 5px;
                         background: proj-plus-touch.has-hover ? Theme.chip-hover : transparent;
-                        visible: proj-head-touch.has-hover;
+                        visible: proj-head-touch.has-hover || proj-plus-touch.has-hover;
                         animate background { duration: 140ms; }
 
                         proj-plus-touch := TouchArea {
@@ -3822,7 +3842,7 @@ export component AppWindow inherits Window {
                                     height: 18px;
                                     border-radius: 5px;
                                     background: side-plus-touch.has-hover ? Theme.chip-hover : transparent;
-                                    visible: side-touch.has-hover;
+                                    visible: side-touch.has-hover || side-plus-touch.has-hover;
                                     animate background { duration: 140ms; }
 
                                     side-plus-touch := TouchArea {
@@ -3851,7 +3871,7 @@ export component AppWindow inherits Window {
                                     height: 18px;
                                     border-radius: 5px;
                                     background: side-chats-plus.has-hover ? Theme.chip-hover : transparent;
-                                    visible: side-touch.has-hover;
+                                    visible: side-touch.has-hover || side-chats-plus.has-hover;
                                     animate background { duration: 140ms; }
 
                                     side-chats-plus := TouchArea {
@@ -3880,7 +3900,7 @@ export component AppWindow inherits Window {
                                     height: 18px;
                                     border-radius: 5px;
                                     background: side-groups-plus.has-hover ? Theme.chip-hover : transparent;
-                                    visible: side-touch.has-hover;
+                                    visible: side-touch.has-hover || side-groups-plus.has-hover;
                                     animate background { duration: 140ms; }
 
                                     side-groups-plus := TouchArea {
@@ -3909,7 +3929,7 @@ export component AppWindow inherits Window {
                                     height: 18px;
                                     border-radius: 5px;
                                     background: side-del-touch.has-hover ? Theme.del-hover-bg : transparent;
-                                    visible: side-touch.has-hover;
+                                    visible: side-touch.has-hover || side-del-touch.has-hover;
                                     animate background { duration: 140ms; }
 
                                     side-del-touch := TouchArea {
@@ -4465,7 +4485,7 @@ export component AppWindow inherits Window {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             width: 460px;
-            height: 430px;
+            height: 480px;
             border-radius: 14px;
             border-width: 1px;
             border-color: Theme.menu-border;

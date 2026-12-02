@@ -200,6 +200,9 @@ fn request_chat_stream(
         let Some(chunk) = v["choices"][0]["delta"]["content"].as_str() else {
             continue;
         };
+        if chunk.is_empty() {
+            continue;
+        }
         let full = {
             let mut a = acc.lock().unwrap();
             a.push_str(chunk);
