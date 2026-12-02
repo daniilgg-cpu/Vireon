@@ -334,6 +334,8 @@ AppWindow
   "amp_enabled": false,
   "amp_model": "",
   "amp_prompt": "…системный промпт усилителя…",
+  "amp_visible": false,
+  "amp_streaming": false,
   "feat_projects": true,
   "feat_groups": true,
   "feat_assistant": true,

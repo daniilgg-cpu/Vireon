@@ -164,14 +164,11 @@ fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String,
     Ok(answer)
 }
 
-fn request_chat_stream(
+fn post_chat(
     cfg: &ModelCfg,
     messages: &[(String, String)],
-    acc: &std::sync::Mutex<String>,
-    send_idx: usize,
-    ui_weak: &slint::Weak<AppWindow>,
-    rendered: &Arc<std::sync::atomic::AtomicBool>,
-) -> Result<String, String> {
+    stream: bool,
+) -> Result<ureq::Response, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_read(Duration::from_secs(120))
         .timeout_write(Duration::from_secs(30))
@@ -180,10 +177,15 @@ fn request_chat_stream(
     if !cfg.key.is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", cfg.key));
     }
-    let resp = req
-        .send_json(chat_request_body(cfg, messages, true))
-        .map_err(request_error)?;
-    let reader = std::io::BufReader::new(resp.into_reader());
+    req.send_json(chat_request_body(cfg, messages, stream))
+        .map_err(request_error)
+}
+
+fn read_sse_lines(
+    reader: std::io::BufReader<impl std::io::Read>,
+    acc: &std::sync::Mutex<String>,
+    mut on_chunk: impl FnMut(),
+) -> Result<(), String> {
     for line in reader.lines() {
         let line = line.map_err(|e| e.to_string())?;
         let line = line.trim();
@@ -203,11 +205,27 @@ fn request_chat_stream(
         if chunk.is_empty() {
             continue;
         }
-        let full = {
+        {
             let mut a = acc.lock().unwrap();
             a.push_str(chunk);
-            a.clone()
-        };
+        }
+        on_chunk();
+    }
+    Ok(())
+}
+
+fn request_chat_stream(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    acc: &std::sync::Mutex<String>,
+    send_idx: usize,
+    ui_weak: &slint::Weak<AppWindow>,
+    rendered: &Arc<std::sync::atomic::AtomicBool>,
+) -> Result<String, String> {
+    let resp = post_chat(cfg, messages, true)?;
+    let reader = std::io::BufReader::new(resp.into_reader());
+    read_sse_lines(reader, acc, || {
+        let full = acc.lock().unwrap().clone();
         let ui_w = ui_weak.clone();
         let rendered = rendered.clone();
         let _ = slint::invoke_from_event_loop(move || {
@@ -231,8 +249,20 @@ fn request_chat_stream(
                     vm.push(msg);
                 }
             });
-    }
+    })?;
     let answer = acc.lock().unwrap().clone();
+    if answer.trim().is_empty() {
+        return Err("Пустой ответ модели".to_string());
+    }
+    Ok(answer)
+}
+
+fn request_amp_stream(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String, String> {
+    let resp = post_chat(cfg, messages, true)?;
+    let acc = std::sync::Mutex::new(String::new());
+    let reader = std::io::BufReader::new(resp.into_reader());
+    read_sse_lines(reader, &acc, || {})?;
+    let answer = acc.into_inner().unwrap();
     if answer.trim().is_empty() {
         return Err("Пустой ответ модели".to_string());
     }
@@ -2170,6 +2200,8 @@ struct AppSettings {
     amp_enabled: bool,
     amp_model: String,
     amp_prompt: String,
+    amp_visible: bool,
+    amp_streaming: bool,
     sys_default: PromptEntry,
     model_prompts: std::collections::BTreeMap<String, PromptEntry>,
     models: Vec<StoredModel>,
@@ -2192,6 +2224,8 @@ impl Default for AppSettings {
             amp_enabled: false,
             amp_model: String::new(),
             amp_prompt: AMP_PROMPT.to_string(),
+            amp_visible: false,
+            amp_streaming: false,
             sys_default: PromptEntry {
                 enabled: false,
                 text: String::new(),
@@ -2285,6 +2319,8 @@ fn save_settings(s: &AppSettings) {
         "amp_enabled": s.amp_enabled,
         "amp_model": s.amp_model,
         "amp_prompt": s.amp_prompt,
+        "amp_visible": s.amp_visible,
+        "amp_streaming": s.amp_streaming,
         "sys_default": prompts(&s.sys_default),
         "model_prompts": s
             .model_prompts
@@ -2475,6 +2511,8 @@ fn load_settings() -> AppSettings {
                 p
             }
         },
+        amp_visible: doc.get("amp_visible").and_then(|t| t.as_bool()).unwrap_or(false),
+        amp_streaming: doc.get("amp_streaming").and_then(|t| t.as_bool()).unwrap_or(false),
         sys_default: load_prompt(doc.get("sys_default")),
         model_prompts: prompts,
         models,
@@ -3064,6 +3102,8 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_amp_model(s.amp_model.clone().into());
         }
         ui.set_amp_prompt(s.amp_prompt.clone().into());
+        ui.set_amp_visible(s.amp_visible);
+        ui.set_amp_stream(s.amp_streaming);
     }
     if !ui.get_opt_open_last() {
         sessions.lock().unwrap().push(ChatSession {
@@ -4023,18 +4063,17 @@ fn main() -> Result<(), slint::PlatformError> {
                         p.to_string()
                     }
                 };
-                Some((s.amp_model.clone(), prompt))
+                Some((s.amp_model.clone(), prompt, s.amp_visible, s.amp_streaming))
             } else {
                 None
             }
         };
-        let amp_cfg = amp_setup.as_ref().and_then(|(name, _)| {
+        let amp_cfg = amp_setup.as_ref().and_then(|(name, _, _, _)| {
             models_send
                 .iter()
                 .find(|m| m.name.as_str() == name)
                 .map(|m| ModelCfg::from_info(&m))
         });
-        let amp_prompt = amp_setup.map(|(_, p)| p);
         let ui_weak2 = ui_weak.clone();
         {
             let ui_weak_s = ui_weak.clone();
@@ -4058,14 +4097,66 @@ fn main() -> Result<(), slint::PlatformError> {
             let mut on_switch = |idx: usize, key: String| {
                 persist_active_key(&ui_weak_keys, &settings_keys, &model_name, idx, &key);
             };
-            if let (Some(amp_cfg), Some(amp_prompt)) = (amp_cfg, amp_prompt) {
+            if let (Some(amp_cfg), Some((_, amp_prompt, amp_visible, amp_stream))) = (amp_cfg, amp_setup) {
                 if let Some(pos) = msgs.iter().rposition(|(r, _)| r == "user") {
                     let orig = msgs[pos].1.clone();
                     let amp_msgs = with_system_prompt(&[("user".to_string(), orig)], Some(&amp_prompt));
-                    if let Ok(enhanced) = request_chat(&amp_cfg, &amp_msgs) {
+                    let enhanced = if amp_stream {
+                        request_amp_stream(&amp_cfg, &amp_msgs)
+                    } else {
+                        request_chat(&amp_cfg, &amp_msgs)
+                    };
+                    if let Ok(enhanced) = enhanced {
                         let enhanced = enhanced.trim().to_string();
                         if !enhanced.is_empty() {
-                            msgs[pos].1 = enhanced;
+                            msgs[pos].1 = enhanced.clone();
+                            if amp_visible {
+                                {
+                                    let mut store = sessions_answer.lock().unwrap();
+                                    if send_idx < store.len() {
+                                        if let Some(p) = store[send_idx]
+                                            .messages
+                                            .iter_mut()
+                                            .rposition(|(r, _)| r == "user")
+                                        {
+                                            store[send_idx].messages[p].1 = enhanced.clone();
+                                        }
+                                    }
+                                }
+                                let ui_w = ui_weak2.clone();
+                                let enh = enhanced;
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    let Some(ui) = ui_w.upgrade() else { return };
+                                    if ui.get_active_chat() as usize != send_idx {
+                                        return;
+                                    }
+                                    let model = ui.get_chat_history();
+                                    let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() else {
+                                        return;
+                                    };
+                                    let mut i = vm.row_count();
+                                    while i > 0 {
+                                        i -= 1;
+                                        if let Some(m) = vm.row_data(i) {
+                                            if m.role == "user" {
+                                                vm.set_row_data(
+                                                    i,
+                                                    ChatMsg {
+                                                        role: "user".into(),
+                                                        blocks: parse_markdown(&enh),
+                                                    },
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                });
+                                save_sessions(
+                                    &sessions_answer.lock().unwrap(),
+                                    &projects_answer.lock().unwrap(),
+                                    send_idx,
+                                );
+                            }
                         }
                     }
                 }
@@ -4239,11 +4330,13 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let settings_amp = app_settings.clone();
-    ui.on_amp_changed(move |enabled, model, prompt| {
+    ui.on_amp_changed(move |enabled, model, prompt, visible, stream| {
         let mut s = settings_amp.lock().unwrap();
         s.amp_enabled = enabled;
         s.amp_model = model.to_string();
         s.amp_prompt = prompt.to_string();
+        s.amp_visible = visible;
+        s.amp_streaming = stream;
         save_settings(&s);
     });
 
