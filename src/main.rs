@@ -257,12 +257,48 @@ fn request_chat_stream(
     Ok(answer)
 }
 
-fn request_amp_stream(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String, String> {
+fn request_amp_stream(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    acc: &std::sync::Mutex<String>,
+    ui_weak: &slint::Weak<AppWindow>,
+    send_idx: usize,
+    show: bool,
+) -> Result<String, String> {
     let resp = post_chat(cfg, messages, true)?;
-    let acc = std::sync::Mutex::new(String::new());
     let reader = std::io::BufReader::new(resp.into_reader());
-    read_sse_lines(reader, &acc, || {})?;
-    let answer = acc.into_inner().unwrap();
+    read_sse_lines(reader, acc, || {
+        if !show {
+            return;
+        }
+        let full = acc.lock().unwrap().clone();
+        let ui_w = ui_weak.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = ui_w.upgrade() else { return };
+            if ui.get_active_chat() as usize != send_idx {
+                return;
+            }
+            let model = ui.get_chat_history();
+            let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() else {
+                return;
+            };
+            let msg = ChatMsg {
+                role: "user".into(),
+                blocks: parse_markdown(&full),
+            };
+            let mut i = vm.row_count();
+            while i > 0 {
+                i -= 1;
+                if let Some(m) = vm.row_data(i) {
+                    if m.role == "user" {
+                        vm.set_row_data(i, msg);
+                        break;
+                    }
+                }
+            }
+        });
+    })?;
+    let answer = acc.lock().unwrap().clone();
     if answer.trim().is_empty() {
         return Err("Пустой ответ модели".to_string());
     }
@@ -4102,7 +4138,18 @@ fn main() -> Result<(), slint::PlatformError> {
                     let orig = msgs[pos].1.clone();
                     let amp_msgs = with_system_prompt(&[("user".to_string(), orig)], Some(&amp_prompt));
                     let enhanced = if amp_stream {
-                        request_amp_stream(&amp_cfg, &amp_msgs)
+                        let acc = std::sync::Mutex::new(String::new());
+                        match request_amp_stream(&amp_cfg, &amp_msgs, &acc, &ui_weak2, send_idx, amp_visible) {
+                            Ok(a) => Ok(a),
+                            Err(e) => {
+                                let partial = acc.lock().unwrap().clone();
+                                if partial.trim().is_empty() {
+                                    Err(e)
+                                } else {
+                                    Ok(partial)
+                                }
+                            }
+                        }
                     } else {
                         request_chat(&amp_cfg, &amp_msgs)
                     };
