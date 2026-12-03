@@ -552,6 +552,25 @@ fn push_text_blocks(s: &str, out: &mut Vec<Block>) {
             flush_para(&mut para, out);
             continue;
         }
+        if trimmed.starts_with("[📎 ") && trimmed.ends_with(']') {
+            flush_para(&mut para, out);
+            let inner = &trimmed["[📎 ".len()..trimmed.len() - 1];
+            let (name, meta) = match inner.rfind(" (") {
+                Some(pos) => (
+                    inner[..pos].to_string(),
+                    inner[pos + 2..].trim_end_matches(')').to_string(),
+                ),
+                None => (inner.to_string(), String::new()),
+            };
+            out.push(Block {
+                kind: 4,
+                text: name.into(),
+                lang: "".into(),
+                filename: meta.into(),
+                code_lines: empty_code_lines(),
+            });
+            continue;
+        }
         let after = trimmed.trim_start_matches('#');
         let hashes = trimmed.len() - after.len();
         if hashes >= 1 && hashes <= 6 && after.starts_with(' ') {
@@ -3508,6 +3527,29 @@ fn empty_code_lines() -> ModelRc<CodeLine> {
     ModelRc::from(Rc::new(VecModel::from(Vec::<CodeLine>::new())))
 }
 
+fn user_msg_blocks(text: &str, files: &[AttachedFile]) -> ModelRc<Block> {
+    let mut blocks: Vec<Block> = files
+        .iter()
+        .map(|f| Block {
+            kind: 4,
+            text: f.name.clone().into(),
+            lang: "".into(),
+            filename: f.meta.clone().into(),
+            code_lines: empty_code_lines(),
+        })
+        .collect();
+    if !text.trim().is_empty() {
+        blocks.push(Block {
+            kind: 0,
+            text: text.into(),
+            lang: "".into(),
+            filename: "".into(),
+            code_lines: empty_code_lines(),
+        });
+    }
+    ModelRc::from(Rc::new(VecModel::from(blocks)))
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
 
@@ -4833,13 +4875,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         chat_send.push(ChatMsg {
             role: "user".into(),
-            blocks: ModelRc::from(Rc::new(VecModel::from(vec![Block {
-                kind: 0,
-                text: display.clone().into(),
-                lang: "".into(),
-                filename: "".into(),
-                code_lines: empty_code_lines(),
-            }]))),
+            blocks: user_msg_blocks(&text, &files),
         });
         refresh_sidebar(&ui, &projects_send.lock().unwrap(), &sessions_send.lock().unwrap(), send_idx, &groups_send.lock().unwrap(), active_group_send.get(), ui.get_group_mode());
         save_sessions(&sessions_send.lock().unwrap(), &projects_send.lock().unwrap(), send_idx);

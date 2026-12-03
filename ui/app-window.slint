@@ -1253,6 +1253,47 @@ component ChatBubble inherits Rectangle {
         for b in root.msg.blocks: VerticalLayout {
             spacing: 4px;
 
+            if b.kind == 4: HorizontalLayout {
+                alignment: start;
+
+                Rectangle {
+                    height: 30px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.row-bg;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 6px;
+
+                        ClipIcon {
+                            y: (parent.height - self.height) / 2;
+                            width: 13px;
+                            height: 13px;
+                            icon-color: Theme.text-dim;
+                        }
+
+                        Text {
+                            vertical-alignment: center;
+                            text: b.text;
+                            font-size: 11.5px;
+                            color: Theme.text;
+                            overflow: elide;
+                            max-width: 220px;
+                        }
+
+                        Text {
+                            vertical-alignment: center;
+                            text: b.filename;
+                            font-size: 10px;
+                            color: Theme.text-faint;
+                        }
+                    }
+                }
+            }
+
             if b.kind == 0 || b.kind == 3: Text {
                 max-width: 520px;
                 text: b.text;
