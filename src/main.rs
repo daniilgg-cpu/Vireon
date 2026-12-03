@@ -1081,9 +1081,11 @@ fn write_wav(path: &std::path::Path, samples: &[f32], rate: u32) -> std::io::Res
     std::fs::write(path, bytes)
 }
 
+#[cfg(feature = "local-whisper")]
 const WHISPER_MODEL_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
 
+#[cfg(feature = "local-whisper")]
 fn whisper_model_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(d).join("vireon"));
@@ -1097,6 +1099,16 @@ fn whisper_model_dir() -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(feature = "local-whisper"))]
+fn ensure_whisper_model(_progress: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
+    Err(trs(
+        "Локальное распознавание отключено в этой сборке",
+        "Local transcription is disabled in this build",
+    )
+    .to_string())
+}
+
+#[cfg(feature = "local-whisper")]
 fn ensure_whisper_model(progress: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
     let dir = whisper_model_dir().ok_or_else(|| {
         trs(
@@ -1155,6 +1167,16 @@ fn ensure_whisper_model(progress: &mut dyn FnMut(String)) -> Result<PathBuf, Str
     Ok(path)
 }
 
+#[cfg(not(feature = "local-whisper"))]
+fn transcribe_local(_model_path: &std::path::Path, _samples: &[f32]) -> Result<String, String> {
+    Err(trs(
+        "Локальное распознавание отключено в этой сборке",
+        "Local transcription is disabled in this build",
+    )
+    .to_string())
+}
+
+#[cfg(feature = "local-whisper")]
 fn transcribe_local(model_path: &std::path::Path, samples: &[f32]) -> Result<String, String> {
     let ctx = whisper_rs::WhisperContext::new_with_params(
         model_path,
