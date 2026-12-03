@@ -1,14 +1,30 @@
 slint::include_modules!();
 
+#[cfg(target_arch = "wasm32")]
+mod web;
+
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::thread;
 use std::time::Duration;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_bg(f: impl FnOnce() + Send + 'static) {
+    thread::spawn(f);
+}
+
+#[cfg(target_arch = "wasm32")]
+fn spawn_bg(f: impl FnOnce() + 'static) {
+    wasm_bindgen_futures::spawn_local(async move { f(); });
+}
 
 #[derive(Clone)]
 struct ModelCfg {
@@ -132,6 +148,7 @@ fn chat_request_body(
     body
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn request_error(e: ureq::Error) -> String {
     match e {
         ureq::Error::Status(code, r) => format!(
@@ -162,18 +179,10 @@ fn request_chat(
             return Ok(hit);
         }
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_read(Duration::from_secs(120))
-        .timeout_write(Duration::from_secs(30))
-        .build();
-    let mut req = agent.post(&normalize_endpoint(&cfg.url));
-    if !cfg.key.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {}", cfg.key));
-    }
-    let resp = req
-        .send_json(chat_request_body(cfg, messages, false, images))
-        .map_err(request_error)?;
-    let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
+    let body = serde_json::to_string(&chat_request_body(cfg, messages, false, images))
+        .map_err(|e| e.to_string())?;
+    let raw = http_post_json_text(&normalize_endpoint(&cfg.url), &cfg.key, &body)?;
+    let v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let answer = v["choices"][0]["message"]["content"]
         .as_str()
         .map(|s| s.to_string())
@@ -184,6 +193,27 @@ fn request_chat(
     Ok(answer)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn http_post_json_text(url: &str, key: &str, body: &str) -> Result<String, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(30))
+        .build();
+    let mut req = agent.post(url);
+    if !key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", key));
+    }
+    req = req.set("Content-Type", "application/json");
+    let resp = req.send_string(body).map_err(request_error)?;
+    resp.into_string().map_err(|e| e.to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn http_post_json_text(url: &str, key: &str, body: &str) -> Result<String, String> {
+    web::http_sync("POST", url, Some(key), Some(body))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn post_chat(
     cfg: &ModelCfg,
     messages: &[(String, String)],
@@ -202,6 +232,7 @@ fn post_chat(
         .map_err(request_error)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn read_sse_lines(
     reader: std::io::BufReader<impl std::io::Read>,
     acc: &std::sync::Mutex<String>,
@@ -235,6 +266,7 @@ fn read_sse_lines(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn request_chat_stream(
     cfg: &ModelCfg,
     messages: &[(String, String)],
@@ -279,6 +311,7 @@ fn request_chat_stream(
     Ok(answer)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn request_amp_stream(
     cfg: &ModelCfg,
     messages: &[(String, String)],
@@ -367,6 +400,7 @@ fn request_chat_keys(
     Err(last_err)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn request_chat_stream_keys(
     cfg: &ModelCfg,
     messages: &[(String, String)],
@@ -391,6 +425,106 @@ fn request_chat_stream_keys(
         c.key_idx = idx;
         c.key = cfg.keys[idx].clone();
         match request_chat_stream(&c, messages, images, acc, send_idx, ui_weak, rendered) {
+            Ok(a) => return Ok(a),
+            Err(e) => {
+                if !acc.lock().unwrap().trim().is_empty() {
+                    return Err(e);
+                }
+                last_err = e;
+                idx = rotate_step(cfg.keys.len(), idx);
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn request_chat_stream_wasm(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    images: &[(String, String)],
+    acc: &Mutex<String>,
+    send_idx: usize,
+    ui_weak: &slint::Weak<AppWindow>,
+    rendered: &Arc<AtomicBool>,
+) -> Result<String, String> {
+    let body = serde_json::to_string(&chat_request_body(cfg, messages, true, images))
+        .map_err(|e| e.to_string())?;
+    let url = normalize_endpoint(&cfg.url);
+    let key = cfg.key.clone();
+    web::http_sse(&url, &key, &body, &mut |data| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
+            return;
+        };
+        let Some(chunk) = v["choices"][0]["delta"]["content"].as_str() else {
+            return;
+        };
+        if chunk.is_empty() {
+            return;
+        }
+        acc.lock().unwrap().push_str(chunk);
+        let full = acc.lock().unwrap().clone();
+        let ui_w = ui_weak.clone();
+        let rendered = rendered.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = ui_w.upgrade() else {
+                return;
+            };
+            if ui.get_active_chat() as usize != send_idx {
+                return;
+            }
+            let model = ui.get_chat_history();
+            let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() else {
+                return;
+            };
+            let msg = ChatMsg {
+                role: "assistant".into(),
+                blocks: parse_markdown(&full),
+            };
+            if rendered.swap(true, Ordering::SeqCst) {
+                if let Some(last) = vm.row_count().checked_sub(1) {
+                    vm.set_row_data(last, msg);
+                }
+            } else {
+                vm.push(msg);
+            }
+        });
+    })
+    .await?;
+    let answer = acc.lock().unwrap().clone();
+    if answer.trim().is_empty() {
+        return Err("Пустой ответ модели".to_string());
+    }
+    Ok(answer)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn request_chat_stream_keys_wasm(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    images: &[(String, String)],
+    acc: &Mutex<String>,
+    send_idx: usize,
+    ui_weak: &slint::Weak<AppWindow>,
+    rendered: &Arc<AtomicBool>,
+    on_switch: &mut dyn FnMut(usize, String),
+) -> Result<String, String> {
+    if cfg.keys.len() <= 1 {
+        return request_chat_stream_wasm(cfg, messages, images, acc, send_idx, ui_weak, rendered)
+            .await;
+    }
+    let start = cfg.key_idx.min(cfg.keys.len() - 1);
+    let mut idx = start;
+    let mut last_err = String::new();
+    for _ in 0..cfg.keys.len() {
+        if idx != cfg.key_idx {
+            on_switch(idx, cfg.keys[idx].clone());
+        }
+        let mut c = cfg.clone();
+        c.key_idx = idx;
+        c.key = cfg.keys[idx].clone();
+        match request_chat_stream_wasm(&c, messages, images, acc, send_idx, ui_weak, rendered).await
+        {
             Ok(a) => return Ok(a),
             Err(e) => {
                 if !acc.lock().unwrap().trim().is_empty() {
@@ -466,29 +600,7 @@ fn persist_active_key(
     });
 }
 
-fn fetch_models(base: &str, key: &str) -> Result<Vec<String>, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout_read(Duration::from_secs(30))
-        .timeout_write(Duration::from_secs(10))
-        .build();
-    let url = normalize_models_endpoint(base);
-    let mut req = agent.get(&url);
-    if !key.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {key}"));
-    }
-    let resp = req.call().map_err(|e| match e {
-        ureq::Error::Status(code, r) => format!(
-            "HTTP {code}: {}",
-            r.into_string()
-                .unwrap_or_default()
-                .chars()
-                .take(300)
-                .collect::<String>()
-        ),
-        ureq::Error::Transport(t) => format!("Сеть: {t}"),
-    })?;
-    let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
-
+fn parse_models_list(v: &serde_json::Value) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = Vec::new();
     if let Some(data) = v["data"].as_array() {
         for m in data {
@@ -525,6 +637,40 @@ fn fetch_models(base: &str, key: &str) -> Result<Vec<String>, String> {
     } else {
         Ok(names)
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fetch_models(base: &str, key: &str) -> Result<Vec<String>, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_read(Duration::from_secs(30))
+        .timeout_write(Duration::from_secs(10))
+        .build();
+    let url = normalize_models_endpoint(base);
+    let mut req = agent.get(&url);
+    if !key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {key}"));
+    }
+    let resp = req.call().map_err(|e| match e {
+        ureq::Error::Status(code, r) => format!(
+            "HTTP {code}: {}",
+            r.into_string()
+                .unwrap_or_default()
+                .chars()
+                .take(300)
+                .collect::<String>()
+        ),
+        ureq::Error::Transport(t) => format!("Сеть: {t}"),
+    })?;
+    let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
+    parse_models_list(&v)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn fetch_models(base: &str, key: &str) -> Result<Vec<String>, String> {
+    let url = normalize_models_endpoint(base);
+    let text = web::http_sync("GET", &url, Some(key), None)?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    parse_models_list(&v)
 }
 
 fn inline_clean(s: &str) -> String {
@@ -792,6 +938,7 @@ fn sanitize_filename(name: &str) -> String {
     cleaned.trim_matches('.').to_string()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn downloads_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
@@ -810,6 +957,7 @@ fn downloads_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn ask_dir_path() -> Option<PathBuf> {
     if let Ok(out) = Command::new("zenity")
         .args([
@@ -841,6 +989,7 @@ fn ask_dir_path() -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn ask_open_file_path() -> Option<PathBuf> {
     if let Ok(out) = Command::new("zenity")
         .args(["--file-selection", "--title=Прикрепить файл"])
@@ -871,6 +1020,7 @@ fn ask_open_file_path() -> Option<PathBuf> {
     None
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn ask_save_path(fname: &str) -> Option<PathBuf> {
     let suggested = downloads_dir().join(fname);
     if let Ok(out) = Command::new("zenity")
@@ -928,6 +1078,7 @@ fn ask_save_path(fname: &str) -> Option<PathBuf> {
     Some(target)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn normalize_audio_endpoint(url: &str) -> String {
     let mut u = url.trim().to_string();
     if !u.starts_with("http://") && !u.starts_with("https://") {
@@ -946,6 +1097,7 @@ fn normalize_audio_endpoint(url: &str) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn request_transcription(
     endpoint: &str,
     key: &str,
@@ -1035,6 +1187,7 @@ fn request_transcription(
     Ok(out)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn mono_resample(samples: &[f32], channels: usize, rate: u32) -> Vec<f32> {
     let channels = channels.max(1);
     let mono: Vec<f32> = samples
@@ -1058,6 +1211,7 @@ fn mono_resample(samples: &[f32], channels: usize, rate: u32) -> Vec<f32> {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn write_wav(path: &std::path::Path, samples: &[f32], rate: u32) -> std::io::Result<()> {
     let data_len = (samples.len() * 2) as u32;
     let mut bytes: Vec<u8> = Vec::with_capacity(44 + data_len as usize);
@@ -1081,11 +1235,11 @@ fn write_wav(path: &std::path::Path, samples: &[f32], rate: u32) -> std::io::Res
     std::fs::write(path, bytes)
 }
 
-#[cfg(feature = "local-whisper")]
+#[cfg(all(feature = "local-whisper", not(target_arch = "wasm32")))]
 const WHISPER_MODEL_URL: &str =
     "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
 
-#[cfg(feature = "local-whisper")]
+#[cfg(all(feature = "local-whisper", not(target_arch = "wasm32")))]
 fn whisper_model_dir() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(d).join("vireon"));
@@ -1099,7 +1253,8 @@ fn whisper_model_dir() -> Option<PathBuf> {
     None
 }
 
-#[cfg(not(feature = "local-whisper"))]
+#[cfg(any(not(feature = "local-whisper"), target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn ensure_whisper_model(_progress: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
     Err(trs(
         "Локальное распознавание отключено в этой сборке",
@@ -1108,7 +1263,7 @@ fn ensure_whisper_model(_progress: &mut dyn FnMut(String)) -> Result<PathBuf, St
     .to_string())
 }
 
-#[cfg(feature = "local-whisper")]
+#[cfg(all(feature = "local-whisper", not(target_arch = "wasm32")))]
 fn ensure_whisper_model(progress: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
     let dir = whisper_model_dir().ok_or_else(|| {
         trs(
@@ -1167,7 +1322,8 @@ fn ensure_whisper_model(progress: &mut dyn FnMut(String)) -> Result<PathBuf, Str
     Ok(path)
 }
 
-#[cfg(not(feature = "local-whisper"))]
+#[cfg(any(not(feature = "local-whisper"), target_arch = "wasm32"))]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 fn transcribe_local(_model_path: &std::path::Path, _samples: &[f32]) -> Result<String, String> {
     Err(trs(
         "Локальное распознавание отключено в этой сборке",
@@ -1176,7 +1332,7 @@ fn transcribe_local(_model_path: &std::path::Path, _samples: &[f32]) -> Result<S
     .to_string())
 }
 
-#[cfg(feature = "local-whisper")]
+#[cfg(all(feature = "local-whisper", not(target_arch = "wasm32")))]
 fn transcribe_local(model_path: &std::path::Path, samples: &[f32]) -> Result<String, String> {
     let ctx = whisper_rs::WhisperContext::new_with_params(
         model_path,
@@ -1206,16 +1362,19 @@ fn transcribe_local(model_path: &std::path::Path, samples: &[f32]) -> Result<Str
     Ok(out)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct VoiceRec {
     stream: cpal::Stream,
     stop: Arc<AtomicBool>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn voice_state() -> &'static Mutex<Option<VoiceRec>> {
     static V: std::sync::OnceLock<Mutex<Option<VoiceRec>>> = std::sync::OnceLock::new();
     V.get_or_init(|| Mutex::new(None))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn start_voice_recording() -> Result<(cpal::Stream, Arc<Mutex<Vec<f32>>>, u32, usize), String> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
@@ -1272,6 +1431,7 @@ fn start_voice_recording() -> Result<(cpal::Stream, Arc<Mutex<Vec<f32>>>, u32, u
     Ok((stream, samples, rate, channels))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn ask_open_paths() -> Vec<PathBuf> {
     if let Ok(out) = Command::new("zenity")
         .args([
@@ -1729,11 +1889,42 @@ fn build_group_system_prompt(
     parts.join("\n\n")
 }
 
-fn groups_file() -> Option<PathBuf> {
+#[cfg(not(target_arch = "wasm32"))]
+fn data_file(name: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     let dir = PathBuf::from(home).join(".local/share/vireon");
     std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join("groups.json"))
+    Some(dir.join(name))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn data_file(name: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(name))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn store_read(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn store_read(path: &std::path::Path) -> Option<String> {
+    web::storage_get(&format!("vireon:{}", path.to_string_lossy()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn store_write(path: &std::path::Path, data: &str) -> std::io::Result<()> {
+    std::fs::write(path, data)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn store_write(path: &std::path::Path, data: &str) -> std::io::Result<()> {
+    web::storage_set(&format!("vireon:{}", path.to_string_lossy()), data);
+    Ok(())
+}
+
+fn groups_file() -> Option<PathBuf> {
+    data_file("groups.json")
 }
 
 fn build_groups_doc(groups: &[GroupChat]) -> serde_json::Value {
@@ -1822,14 +2013,14 @@ fn save_groups(groups: &[GroupChat]) {
     let Some(path) = groups_file() else {
         return;
     };
-    let _ = std::fs::write(&path, build_groups_doc(groups).to_string());
+    let _ = store_write(&path, &build_groups_doc(groups).to_string());
 }
 
 fn load_groups() -> Vec<GroupChat> {
     let Some(path) = groups_file() else {
         return Vec::new();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(text) = store_read(&path) else {
         return Vec::new();
     };
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -1839,10 +2030,7 @@ fn load_groups() -> Vec<GroupChat> {
 }
 
 fn compares_file() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let dir = PathBuf::from(home).join(".local/share/vireon");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join("compares.json"))
+    data_file("compares.json")
 }
 
 fn build_compares_doc(chats: &[CompareChat]) -> serde_json::Value {
@@ -1906,14 +2094,14 @@ fn save_compares(chats: &[CompareChat]) {
     let Some(path) = compares_file() else {
         return;
     };
-    let _ = std::fs::write(&path, build_compares_doc(chats).to_string());
+    let _ = store_write(&path, &build_compares_doc(chats).to_string());
 }
 
 fn load_compares() -> Vec<CompareChat> {
     let Some(path) = compares_file() else {
         return Vec::new();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(text) = store_read(&path) else {
         return Vec::new();
     };
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -1939,10 +2127,7 @@ struct Project {
 }
 
 fn sessions_file() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let dir = PathBuf::from(home).join(".local/share/vireon");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join("sessions.json"))
+    data_file("sessions.json")
 }
 
 fn save_sessions(sessions: &[ChatSession], projects: &[Project], active: usize) {
@@ -1976,7 +2161,7 @@ fn save_sessions(sessions: &[ChatSession], projects: &[Project], active: usize) 
         })
         .collect();
     let doc = serde_json::json!({ "active": active, "projects": projs, "chats": chats });
-    let _ = std::fs::write(&path, doc.to_string());
+    let _ = store_write(&path, &doc.to_string());
 }
 
 fn load_sessions() -> (Vec<ChatSession>, Vec<Project>, usize) {
@@ -1984,7 +2169,7 @@ fn load_sessions() -> (Vec<ChatSession>, Vec<Project>, usize) {
     let Some(path) = sessions_file() else {
         return (Vec::new(), Vec::new(), 0);
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(text) = store_read(&path) else {
         return (Vec::new(), Vec::new(), 0);
     };
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -2919,17 +3104,11 @@ impl Default for AppSettings {
 }
 
 fn settings_file() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let dir = PathBuf::from(home).join(".local/share/vireon");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join("settings.json"))
+    data_file("settings.json")
 }
 
 fn cache_file() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let dir = PathBuf::from(home).join(".local/share/vireon");
-    std::fs::create_dir_all(&dir).ok()?;
-    Some(dir.join("response_cache.json"))
+    data_file("response_cache.json")
 }
 
 fn cache_key(cfg: &ModelCfg, messages: &[(String, String)], temperature: f32) -> String {
@@ -2953,7 +3132,7 @@ fn cache_key(cfg: &ModelCfg, messages: &[(String, String)], temperature: f32) ->
 
 fn cache_lookup(key: &str) -> Option<String> {
     let path = cache_file()?;
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = store_read(&path)?;
     let doc = serde_json::from_str::<serde_json::Value>(&text).ok()?;
     doc.get(key)
         .and_then(|v| v.as_str())
@@ -2964,8 +3143,7 @@ fn cache_store(key: &str, answer: &str) {
     let Some(path) = cache_file() else {
         return;
     };
-    let mut doc = std::fs::read_to_string(&path)
-        .ok()
+    let mut doc = store_read(&path)
         .and_then(|t| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&t).ok())
         .unwrap_or_default();
     while doc.len() >= 100 {
@@ -2978,7 +3156,7 @@ fn cache_store(key: &str, answer: &str) {
         key.to_string(),
         serde_json::Value::String(answer.to_string()),
     );
-    let _ = std::fs::write(&path, serde_json::Value::Object(doc).to_string());
+    let _ = store_write(&path, &serde_json::Value::Object(doc).to_string());
 }
 
 fn empty_blocks() -> ModelRc<Block> {
@@ -3283,7 +3461,7 @@ fn save_settings(s: &AppSettings) {
         "favorites": s.favorites,
         "ratings": s.ratings,
     });
-    let _ = std::fs::write(&path, doc.to_string());
+    let _ = store_write(&path, &doc.to_string());
 }
 
 fn load_prompt(v: Option<&serde_json::Value>) -> PromptEntry {
@@ -3307,7 +3485,7 @@ fn load_settings() -> AppSettings {
     let Some(path) = settings_file() else {
         return AppSettings::default();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Some(text) = store_read(&path) else {
         return AppSettings::default();
     };
     let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -4534,11 +4712,26 @@ fn main() -> Result<(), slint::PlatformError> {
     let active_wiz = active.clone();
     let groups_wiz = groups.clone();
     let active_group_wiz = active_group.clone();
-    ui.on_pick_project_folder(move || ask_dir_path()
-        .map(|p| p.display().to_string())
-        .unwrap_or_default()
-        .into());
+    ui.on_pick_project_folder(move || {
+        #[cfg(target_arch = "wasm32")]
+        {
+            return "".into();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            ask_dir_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+                .into()
+        }
+    });
     ui.on_pick_attach_file(move || {
+        #[cfg(target_arch = "wasm32")]
+        {
+            return "".into();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         let Some(path) = ask_open_file_path() else {
             return "".into();
         };
@@ -4563,6 +4756,7 @@ fn main() -> Result<(), slint::PlatformError> {
             )
             .into(),
             Err(_) => trs("\n\n[Не удалось прочитать файл]", "\n\n[Could not read the file]").into(),
+        }
         }
     });
     ui.on_wizard_advance(move || {
@@ -4959,19 +5153,114 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_status(trs("Не удалось определить имя файла", "Could not determine the file name").into());
             return;
         }
-        match ask_save_path(&fname) {
-            Some(path) => match std::fs::write(&path, code.as_str()) {
-                Ok(_) => ui.set_status(
-                    trf("Файл сохранён: {}", "File saved: {}", &[&path.display().to_string()]).into(),
+        #[cfg(target_arch = "wasm32")]
+        {
+            match web::download_file(&fname, code.as_str().as_bytes(), "text/plain; charset=utf-8") {
+                Ok(()) => ui.set_status(
+                    trf("Файл сохранён: {}", "File saved: {}", &[&fname]).into(),
                 ),
-                Err(e) => ui.set_status(trf("Ошибка сохранения: {}", "Save error: {}", &[&e.to_string()]).into()),
-            },
-            None => ui.set_status(trs("Сохранение отменено", "Save cancelled").into()),
+                Err(e) => ui.set_status(trf("Ошибка сохранения: {}", "Save error: {}", &[&e]).into()),
+            }
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match ask_save_path(&fname) {
+                Some(path) => match std::fs::write(&path, code.as_str()) {
+                    Ok(_) => ui.set_status(
+                        trf("Файл сохранён: {}", "File saved: {}", &[&path.display().to_string()]).into(),
+                    ),
+                    Err(e) => ui.set_status(trf("Ошибка сохранения: {}", "Save error: {}", &[&e.to_string()]).into()),
+                },
+                None => ui.set_status(trs("Сохранение отменено", "Save cancelled").into()),
+            }
         }
     });
 
     let ui_weak = ui.as_weak();
     ui.on_attach_file(move || {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let ui_weak_a = ui_weak.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                let Some(ui) = ui_weak_a.upgrade() else {
+                    return;
+                };
+                let files = web::pick_files().await;
+                if files.is_empty() {
+                    ui.set_status(trs("Выбор файла отменён", "File selection cancelled").into());
+                    return;
+                }
+                let mut added = 0usize;
+                for (name, data) in files {
+                    let ext = name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let size = data.len() as u64;
+                    let size_str = human_size(size);
+                    if let Some(mime) = is_image_ext(&ext) {
+                        if size > 20 * 1024 * 1024 {
+                            ui.set_status(
+                                trf(
+                                    "Изображение {} слишком большое (максимум 20 МБ)",
+                                    "Image {} is too large (max 20 MB)",
+                                    &[&name],
+                                )
+                                .into(),
+                            );
+                            continue;
+                        }
+                        let kind = mime.split('/').nth(1).unwrap_or(mime);
+                        attachments().lock().unwrap().push(AttachedFile {
+                            name: name.clone(),
+                            meta: format!("{}, {}", kind, size_str),
+                            text: None,
+                            mime: Some(mime.to_string()),
+                            data,
+                        });
+                        added += 1;
+                    } else {
+                        if size > 10 * 1024 * 1024 {
+                            ui.set_status(
+                                trf(
+                                    "Файл {} слишком большой (максимум 10 МБ)",
+                                    "File {} is too large (max 10 MB)",
+                                    &[&name],
+                                )
+                                .into(),
+                            );
+                            continue;
+                        }
+                        let content = String::from_utf8_lossy(&data).to_string();
+                        let text = format!("[Файл: {name}]\n```{ext}\n{content}\n```");
+                        attachments().lock().unwrap().push(AttachedFile {
+                            name: name.clone(),
+                            meta: size_str.clone(),
+                            text: Some(text),
+                            mime: None,
+                            data: Vec::new(),
+                        });
+                        added += 1;
+                    }
+                }
+                refresh_attachments(&ui);
+                if added > 0 {
+                    ui.set_status(
+                        trf(
+                            "Вложений добавлено: {}",
+                            "Attachments added: {}",
+                            &[&added],
+                        )
+                        .into(),
+                    );
+                }
+            });
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         let ui = ui_weak.upgrade().unwrap();
         let paths = ask_open_paths();
         if paths.is_empty() {
@@ -5089,6 +5378,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .into(),
             );
         }
+        }
     });
 
     let ui_weak = ui.as_weak();
@@ -5104,10 +5394,23 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let ui_weak = ui.as_weak();
+    #[cfg(not(target_arch = "wasm32"))]
     let models_voice = models.clone();
+    #[cfg(not(target_arch = "wasm32"))]
     let settings_voice = app_settings.clone();
     ui.on_toggle_voice(move || {
         let ui = ui_weak.upgrade().unwrap();
+        #[cfg(target_arch = "wasm32")]
+        {
+            ui.set_status(trs(
+                "Голосовой ввод недоступен в веб-версии",
+                "Voice input is unavailable in the web version",
+            )
+            .into());
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
         let mut guard = voice_state().lock().unwrap();
         if let Some(rec) = guard.take() {
             rec.stop.store(true, Ordering::Relaxed);
@@ -5148,7 +5451,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     .into(),
                 );
                 let ui_weak_v = ui_weak.clone();
-                thread::spawn(move || {
+                spawn_bg(move || {
                     let mut timed_out = true;
                     for _ in 0..240 {
                         thread::sleep(Duration::from_millis(500));
@@ -5252,6 +5555,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 );
             }
         }
+        }
     });
 
     let ui_weak = ui.as_weak();
@@ -5280,7 +5584,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let url_c = url.clone();
         let key_c = key.clone();
         let settings_models = settings_refresh.clone();
-        thread::spawn(move || {
+        spawn_bg(move || {
             let result = fetch_models(&url, &key);
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak2.upgrade() {
@@ -5522,7 +5826,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let compares_res = compares_cmp_send.clone();
             let sysp = system_prompt_for(&settings_cmp_send.lock().unwrap(), &cfg.name);
             let msgs = with_system_prompt(&[("user".to_string(), text.clone())], sysp.as_deref());
-            thread::spawn(move || {
+            spawn_bg(move || {
                 let result = request_chat_keys(&cfg, &msgs, &[], &mut |_, _| {});
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = ui_w.upgrade() else { return };
@@ -5835,7 +6139,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let stream_rendered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ui_weak_keys = ui_weak2.clone();
         let settings_keys = settings_send.clone();
-        thread::spawn(move || {
+        #[cfg(not(target_arch = "wasm32"))]
+        spawn_bg(move || {
             let model_name = cfg.name.clone();
             let mut on_switch = |idx: usize, key: String| {
                 persist_active_key(&ui_weak_keys, &settings_keys, &model_name, idx, &key);
@@ -5928,6 +6233,153 @@ fn main() -> Result<(), slint::PlatformError> {
                     &stream_rendered,
                     &mut on_switch,
                 ) {
+                    Ok(answer) => Ok(answer),
+                    Err(e) => {
+                        let partial = acc.lock().unwrap().clone();
+                        if partial.trim().is_empty() {
+                            Err(e)
+                        } else {
+                            Ok(partial)
+                        }
+                    }
+                }
+            } else {
+                request_chat_keys(&cfg, &msgs, &images, &mut on_switch)
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak2.upgrade() {
+                    ui.set_generating(false);
+                    match result {
+                        Ok(answer) => {
+                            {
+                                let mut store = sessions_answer.lock().unwrap();
+                                if send_idx < store.len() {
+                                    store[send_idx]
+                                        .messages
+                                        .push(("assistant".into(), answer.clone()));
+                                }
+                            }
+                            let active_now = ui.get_active_chat() as usize;
+                            let already_streamed =
+                                use_streaming && stream_rendered.load(std::sync::atomic::Ordering::SeqCst);
+                            if active_now == send_idx && !already_streamed {
+                                let model = ui.get_chat_history();
+                                if let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() {
+                                    vm.push(ChatMsg {
+                                        role: "assistant".into(),
+                                        blocks: parse_markdown(&answer),
+                                    });
+                                }
+                            }
+                            refresh_sidebar(
+                                &ui,
+                                &projects_answer.lock().unwrap(),
+                                &sessions_answer.lock().unwrap(),
+                                active_now,
+                                &groups_answer.lock().unwrap(),
+                                ui.get_active_group_index(),
+                                ui.get_group_mode(),
+                            );
+                            save_sessions(&sessions_answer.lock().unwrap(), &projects_answer.lock().unwrap(), active_now);
+                            ui.set_status("".into());
+                        }
+                        Err(e) => {
+                            ui.set_status(trf("Ошибка: {}", "Error: {}", &[&e]).into());
+                        }
+                    }
+                    let ui_weak_s = ui_weak2.clone();
+                    slint::Timer::single_shot(Duration::from_millis(50), move || {
+                        if let Some(ui) = ui_weak_s.upgrade() {
+                            if ui.get_opt_auto_scroll() {
+                                scroll_chat_to_bottom(&ui);
+                            }
+                        }
+                    });
+                }
+            });
+        });
+
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let model_name = cfg.name.clone();
+            let mut on_switch = |idx: usize, key: String| {
+                persist_active_key(&ui_weak_keys, &settings_keys, &model_name, idx, &key);
+            };
+            if let (Some(amp_cfg), Some((_, amp_prompt, amp_visible, _amp_stream))) = (amp_cfg, amp_setup) {
+                if let Some(pos) = msgs.iter().rposition(|(r, _)| r == "user") {
+                    let orig = msgs[pos].1.clone();
+                    let amp_msgs = with_system_prompt(&[("user".to_string(), orig)], Some(&amp_prompt));
+                    let enhanced = request_chat(&amp_cfg, &amp_msgs, &[]);
+                    if let Ok(enhanced) = enhanced {
+                        let enhanced = enhanced.trim().to_string();
+                        if !enhanced.is_empty() {
+                            msgs[pos].1 = enhanced.clone();
+                            if amp_visible {
+                                {
+                                    let mut store = sessions_answer.lock().unwrap();
+                                    if send_idx < store.len() {
+                                        if let Some(p) = store[send_idx]
+                                            .messages
+                                            .iter_mut()
+                                            .rposition(|(r, _)| r == "user")
+                                        {
+                                            store[send_idx].messages[p].1 = enhanced.clone();
+                                        }
+                                    }
+                                }
+                                let ui_w = ui_weak2.clone();
+                                let enh = enhanced;
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    let Some(ui) = ui_w.upgrade() else { return };
+                                    if ui.get_active_chat() as usize != send_idx {
+                                        return;
+                                    }
+                                    let model = ui.get_chat_history();
+                                    let Some(vm) = model.as_any().downcast_ref::<VecModel<ChatMsg>>() else {
+                                        return;
+                                    };
+                                    let mut i = vm.row_count();
+                                    while i > 0 {
+                                        i -= 1;
+                                        if let Some(m) = vm.row_data(i) {
+                                            if m.role == "user" {
+                                                vm.set_row_data(
+                                                    i,
+                                                    ChatMsg {
+                                                        role: "user".into(),
+                                                        blocks: parse_markdown(&enh),
+                                                    },
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                });
+                                save_sessions(
+                                    &sessions_answer.lock().unwrap(),
+                                    &projects_answer.lock().unwrap(),
+                                    send_idx,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            inject_attachments(&mut msgs, &file_texts);
+            let result = if use_streaming {
+                let acc = Arc::new(std::sync::Mutex::new(String::new()));
+                match request_chat_stream_keys_wasm(
+                    &cfg,
+                    &msgs,
+                    &images,
+                    &acc,
+                    send_idx,
+                    &ui_weak2,
+                    &stream_rendered,
+                    &mut on_switch,
+                )
+                .await
+                {
                     Ok(answer) => Ok(answer),
                     Err(e) => {
                         let partial = acc.lock().unwrap().clone();
@@ -6558,7 +7010,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let settings_mgr = settings_gsend.clone();
         let stop_mgr = stop_gsend.clone();
         let ui_weak_mgr = ui_weak.clone();
-        thread::spawn(move || {
+        spawn_bg(move || {
             group_manager_run(groups_mgr, gi, cfgs, stop_mgr, ui_weak_mgr, settings_mgr);
         });
     });
@@ -6573,6 +7025,13 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.run()
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn main_web() -> Result<(), wasm_bindgen::JsValue> {
+    console_error_panic_hook::set_once();
+    main().map_err(|e| format!("{e}").into())
 }
 
 #[cfg(test)]

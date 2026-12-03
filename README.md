@@ -20,6 +20,27 @@
 cargo run --release
 ```
 
+## Веб-версия (WebAssembly)
+
+Приложение собирается в браузерную версию через [Trunk](https://trunkrs.dev): тот же Slint-интерфейс компилируется в WASM и работает как обычный сайт.
+
+Требования: Rust с целью `wasm32-unknown-unknown` и Trunk.
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install trunk --locked
+trunk serve          # локальный запуск для разработки (http://localhost:8080)
+trunk build --release   # итоговый сайт в каталоге dist/
+```
+
+Каталог `dist/` — статические файлы, подходят любой хостинг: GitHub Pages, Nginx, VPS, Cloudflare Pages. Репозиторий содержит workflow `.github/workflows/deploy-web.yml`: он собирает веб-версию и публикует её на GitHub Pages при пуше в `main` или `Web` (включите Pages в настройках репозитория: Settings → Pages → Source → GitHub Actions).
+
+Особенности веб-версии:
+
+- Настройки, чаты, группы и сравнения хранятся в `localStorage` браузера (`vireon:*`), а не в файлах.
+- Скачивание файлов из ответов идёт через браузер; голосовой ввод, выбор папки проекта и локальный whisper недоступны.
+- Запросы к нейросетям идут напрямую из браузера — провайдер API должен разрешать CORS для адреса сайта.
+
 ## Структура проекта
 
 - `src/main.rs` — вся логика приложения: сеть, парсер Markdown, чаты, группы, проекты, настройки
