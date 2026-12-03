@@ -3791,7 +3791,7 @@ component CompareView inherits Rectangle {
             padding-bottom: 2px;
             alignment: center;
             spacing: 8px;
-            visible: root.answered && !root.compare-busy
+            visible: root.answered && !root.compare-busy && root.verdict < 0
                 && root.compare-slot0 != "" && root.compare-slot1 != "";
 
             Rectangle {
