@@ -1129,15 +1129,17 @@ fn start_voice_recording() -> Result<(cpal::Stream, Arc<Mutex<Vec<f32>>>, u32, u
         .default_input_device()
         .ok_or_else(|| trs("Микрофон не найден", "No microphone found").to_string())?;
     let config = device.default_input_config().map_err(|e| e.to_string())?;
-    let rate = config.sample_rate().0;
+    let rate = config.sample_rate();
     let channels = config.channels() as usize;
     let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
-    let err_fn = |_: cpal::StreamError| {};
-    let stream = match config.sample_format() {
+    let err_fn = |_: cpal::Error| {};
+    let format = config.sample_format();
+    let stream_cfg: cpal::StreamConfig = config.into();
+    let stream = match format {
         cpal::SampleFormat::F32 => {
             let buf = samples.clone();
             device.build_input_stream(
-                &config.into(),
+                stream_cfg.clone(),
                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
                     buf.lock().unwrap().extend_from_slice(data);
                 },
@@ -1148,7 +1150,7 @@ fn start_voice_recording() -> Result<(cpal::Stream, Arc<Mutex<Vec<f32>>>, u32, u
         cpal::SampleFormat::I16 => {
             let buf = samples.clone();
             device.build_input_stream(
-                &config.into(),
+                stream_cfg.clone(),
                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
                     buf.lock().unwrap().extend(data.iter().map(|&v| v as f32 / 32768.0));
                 },
@@ -1159,7 +1161,7 @@ fn start_voice_recording() -> Result<(cpal::Stream, Arc<Mutex<Vec<f32>>>, u32, u
         cpal::SampleFormat::U16 => {
             let buf = samples.clone();
             device.build_input_stream(
-                &config.into(),
+                stream_cfg.clone(),
                 move |data: &[u16], _: &cpal::InputCallbackInfo| {
                     buf.lock()
                         .unwrap()
