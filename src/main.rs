@@ -2518,6 +2518,45 @@ fn update_compare_slots(ui: &AppWindow) {
     ui.set_compare_slot1(names.get(1).cloned().unwrap_or_default().into());
 }
 
+fn reorder_compare_models(ui: &AppWindow) {
+    let rc = ui.get_compare_models();
+    let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+        return;
+    };
+    let rows: Vec<CompareModel> = vm.iter().collect();
+    if rows.is_empty() {
+        return;
+    }
+    let slot0 = ui.get_compare_slot0().to_string();
+    let slot1 = ui.get_compare_slot1().to_string();
+    let take =
+        |name: &str, rest: &mut Vec<CompareModel>| -> Option<CompareModel> {
+            if name.is_empty() {
+                return None;
+            }
+            rest.iter()
+                .position(|r| r.name == name)
+                .map(|pos| rest.remove(pos))
+        };
+    let mut ordered: Vec<CompareModel> = Vec::with_capacity(rows.len());
+    let mut rest = rows;
+    if let Some(r) = take(&slot0, &mut rest) {
+        ordered.push(r);
+    }
+    if let Some(r) = take(&slot1, &mut rest) {
+        ordered.push(r);
+    }
+    ordered.extend(rest);
+    let same = ordered.len() == vm.row_count()
+        && ordered
+            .iter()
+            .zip(vm.iter())
+            .all(|(a, b)| a.name == b.name);
+    if !same {
+        vm.set_vec(ordered);
+    }
+}
+
 fn capture_compare_ui(ui: &AppWindow) -> (String, Vec<(String, i32, String)>) {
     let rc = ui.get_compare_models();
     let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
@@ -2600,7 +2639,11 @@ fn load_compare_into_ui(ui: &AppWindow, chat: &CompareChat, models: &VecModel<Mo
     ui.set_compare_verdict(chat.verdict);
     let count = vm.iter().filter(|r| r.selected).count();
     ui.set_compare_selected_count(count as i32);
-    update_compare_slots(ui);
+    let slot0 = chat.models.first().cloned().unwrap_or_default();
+    let slot1 = chat.models.get(1).cloned().unwrap_or_default();
+    ui.set_compare_slot0(slot0.into());
+    ui.set_compare_slot1(slot1.into());
+    reorder_compare_models(ui);
     let answered = !chat.answers.is_empty()
         && chat.answers.iter().all(|a| a.1 == 2 || a.1 == 3)
         && chat.models.iter().all(|m| {
@@ -4568,6 +4611,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_compare_slot1(second.into());
         let count = vm.iter().filter(|r| r.selected).count();
         ui.set_compare_selected_count(count as i32);
+        reorder_compare_models(&ui);
     });
 
     let ui_weak = ui.as_weak();
