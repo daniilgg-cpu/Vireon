@@ -1283,6 +1283,16 @@ fn refresh_attachments(ui: &AppWindow) {
     ui.set_attachments(ModelRc::from(Rc::new(VecModel::from(items))));
 }
 
+fn human_size(len: u64) -> String {
+    let kb = (len / 1024).max(1);
+    if kb >= 1024 {
+        let mb = format!("{:.1}", kb as f64 / 1024.0).replace('.', ",");
+        trf("{} МБ", "{} MB", &[&mb])
+    } else {
+        trf("{} КБ", "{} KB", &[&kb])
+    }
+}
+
 fn is_image_ext(ext: &str) -> Option<&'static str> {
     match ext.to_ascii_lowercase().as_str() {
         "png" => Some("image/png"),
@@ -4454,13 +4464,13 @@ fn main() -> Result<(), slint::PlatformError> {
                 .extension()
                 .map(|e| e.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let size_kb = (meta.len() / 1024).max(1);
+            let size_str = human_size(meta.len());
             if let Some(mime) = is_image_ext(&ext) {
-                if meta.len() > 8 * 1024 * 1024 {
+                if meta.len() > 20 * 1024 * 1024 {
                     ui.set_status(
                         trf(
-                            "Изображение {} слишком большое (максимум 8 МБ)",
-                            "Image {} is too large (max 8 MB)",
+                            "Изображение {} слишком большое (максимум 20 МБ)",
+                            "Image {} is too large (max 20 MB)",
                             &[&name],
                         )
                         .into(),
@@ -4472,7 +4482,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         let kind = mime.split('/').nth(1).unwrap_or(mime);
                         attachments().lock().unwrap().push(AttachedFile {
                             name: name.clone(),
-                            meta: format!("{}, {} КБ", kind, size_kb),
+                            meta: format!("{}, {}", kind, size_str),
                             text: None,
                             mime: Some(mime.to_string()),
                             data,
@@ -4491,11 +4501,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             } else {
-                if meta.len() > 512 * 1024 {
+                if meta.len() > 10 * 1024 * 1024 {
                     ui.set_status(
                         trf(
-                            "Файл {} слишком большой (максимум 512 КБ)",
-                            "File {} is too large (max 512 KB)",
+                            "Файл {} слишком большой (максимум 10 МБ)",
+                            "File {} is too large (max 10 MB)",
                             &[&name],
                         )
                         .into(),
@@ -4507,7 +4517,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         let text = format!("[Файл: {name}]\n```{ext}\n{content}\n```");
                         attachments().lock().unwrap().push(AttachedFile {
                             name: name.clone(),
-                            meta: trf("{} КБ", "{} KB", &[&size_kb]).to_string(),
+                            meta: size_str.clone(),
                             text: Some(text),
                             mime: None,
                             data: Vec::new(),
@@ -4517,14 +4527,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     Err(_) => {
                         attachments().lock().unwrap().push(AttachedFile {
                             name: name.clone(),
-                            meta: trf(
-                                "бинарный, {} КБ",
-                                "binary, {} KB",
-                                &[&size_kb],
-                            )
-                            .to_string(),
+                            meta: trf("бинарный, {}", "binary, {}", &[&size_str])
+                                .to_string(),
                             text: Some(format!(
-                                "[Файл: {name} — бинарный, {size_kb} КБ, содержимое не вставлено]"
+                                "[Файл: {name} — бинарный, {size_str}, содержимое не вставлено]"
                             )),
                             mime: None,
                             data: Vec::new(),

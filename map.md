@@ -135,7 +135,7 @@ AI-агент удалён из кода (был встроен в обычны�
 - `prompts/group.md` (в репозитории) — системные инструкции группового чата (роль участника, @упоминания, `<NO_RESPONSE>`), вшивается через `include_str!`
 - `$HOME/Downloads` (или `Загрузки`) — папка скачивания файлов по умолчанию
 - Диалоги: `zenity` → `kdialog` → автофолбэк (без GUI-зависимостей в Rust)
-- Вложения: глобальное состояние `attachments()` (Mutex<Vec<AttachedFile>>); текст ≤512 КБ инжектится в запрос (`inject_attachments`), изображения ≤8 МБ (png/jpg/jpeg/gif/webp/bmp) → base64 → `image_url` в последнем user-месседже; в отправленном сообщении файл рендерится плашкой (Block kind 4 в ChatBubble, маркер «[📎 имя (meta)]» парсится в `push_text_blocks`, сборка блоков — `user_msg_blocks`); плашки ввода очищаются при отправке; групповой чат без вложений
+- Вложения: глобальное состояние `attachments()` (Mutex<Vec<AttachedFile>>); текст ≤10 МБ инжектится в запрос (`inject_attachments`), изображения ≤20 МБ (png/jpg/jpeg/gif/webp/bmp) → base64 → `image_url` в последнем user-месседже; в отправленном сообщении файл рендерится плашкой (Block kind 4 в ChatBubble, маркер «[📎 имя (meta)]» парсится в `push_text_blocks`, сборка блоков — `user_msg_blocks`); плашки ввода очищаются при отправке; групповой чат без вложений
 - Голосовой ввод: запись через `cpal` (кроссплатформенно), локальное распознавание через `whisper-rs`/whisper.cpp (модель `ggml-base.bin` авто-скачивается в `~/.local/share/vireon/`), фолбэк — OpenAI-совместимый `…/v1/audio/transcriptions` выбранной модели (STT-модель из настройки `voice_model`); для сборки нужны `cmake` + C++-компилятор, на Linux `pkg-config`/`libasound2-dev`
 
 ## Сборка и проверки
