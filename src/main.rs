@@ -5501,7 +5501,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let sysp = system_prompt_for(&settings_cmp_send.lock().unwrap(), &cfg.name);
             let msgs = with_system_prompt(&[("user".to_string(), text.clone())], sysp.as_deref());
             thread::spawn(move || {
-                let result = request_chat_keys(&cfg, &msgs, &mut |_, _| {});
+                let result = request_chat_keys(&cfg, &msgs, &[], &mut |_, _| {});
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = ui_w.upgrade() else { return };
                     let rc = ui.get_compare_models();
