@@ -76,6 +76,11 @@ export struct GroupCheckModel {
     checked: bool,
 }
 
+export struct AttachInfo {
+    name: string,
+    meta: string,
+}
+
 export global Theme {
     in-out property <color> bg: #150d07;
     in-out property <color> surface: #111721;
@@ -1293,8 +1298,10 @@ component WelcomeView inherits Rectangle {
     callback download-request(string /* filename */, string /* code */);
     in property <bool> voice-recording: false;
     in-out property <string> draft-text: "";
+    in property <[AttachInfo]> attachments;
     callback attach-file();
     callback toggle-voice();
+    callback remove-attachment(int /* index */);
 
     out property <length> chat-view-height: flick.height;
     out property <length> chat-content-height: flick.content-height;
@@ -1433,6 +1440,77 @@ component WelcomeView inherits Rectangle {
         }
 
         Rectangle { height: 14px; }
+
+        if root.attachments.length > 0: Rectangle {
+            height: 34px;
+            clip: true;
+
+            chips-flick := Flickable {
+                width: 100%;
+                height: 100%;
+
+                chips-row := HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    for a[i] in root.attachments: Rectangle {
+                        height: 30px;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: Theme.stroke-soft;
+                        background: Theme.row-bg;
+                        animate background { duration: 120ms; }
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 7px;
+                            spacing: 6px;
+
+                            ClipIcon {
+                                y: (parent.height - self.height) / 2;
+                                width: 13px;
+                                height: 13px;
+                                icon-color: Theme.text-dim;
+                            }
+
+                            Text {
+                                vertical-alignment: center;
+                                text: a.name;
+                                font-size: 11.5px;
+                                color: Theme.text;
+                                overflow: elide;
+                                max-width: 160px;
+                            }
+
+                            Text {
+                                vertical-alignment: center;
+                                text: a.meta;
+                                font-size: 10px;
+                                color: Theme.text-faint;
+                            }
+
+                            del-touch := TouchArea {
+                                width: 16px;
+                                height: 16px;
+                                y: (parent.height - self.height) / 2;
+                                mouse-cursor: pointer;
+                                clicked => { root.remove-attachment(i); }
+
+                                XIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 10px;
+                                    height: 10px;
+                                    icon-color: del-touch.has-hover ? Theme.error : Theme.text-faint;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.attachments.length > 0: Rectangle { height: 8px; }
 
         // Поле ввода
         Rectangle {
@@ -3857,6 +3935,7 @@ export component AppWindow inherits Window {
     in-out property <string> voice-model: "";
     in property <bool> voice-recording: false;
     in-out property <string> draft-text: "";
+    in-out property <[AttachInfo]> attachments;
     in-out property <int> assistant-index: -1;
     in-out property <bool> assistant-active: false;
     in-out property <bool> group-mode: false;
@@ -3908,6 +3987,7 @@ export component AppWindow inherits Window {
     callback amp-changed(bool /* enabled */, string /* model */, string /* prompt */, bool /* visible in chat */, bool /* streaming */);
     callback attach-file;
     callback toggle-voice;
+    callback remove-attachment(int /* index */);
     callback voice-changed(string /* model */);
 
 
@@ -4504,8 +4584,10 @@ export component AppWindow inherits Window {
                 download-request(f, c) => { root.download-file(f, c); }
                 voice-recording: root.voice-recording;
                 draft-text <=> root.draft-text;
+                attachments: root.attachments;
                 attach-file => { root.attach-file(); }
                 toggle-voice => { root.toggle-voice(); }
+                remove-attachment(i) => { root.remove-attachment(i); }
             }
 
             gv := GroupView {

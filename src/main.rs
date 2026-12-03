@@ -101,14 +101,29 @@ fn chat_request_body(
     cfg: &ModelCfg,
     messages: &[(String, String)],
     stream: bool,
+    images: &[(String, String)],
 ) -> serde_json::Value {
     let t = gen_temperature();
+    let mut msgs_json: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
+        .collect();
+    if !images.is_empty() {
+        if let Some(last) = msgs_json.iter_mut().rev().find(|m| m["role"] == "user") {
+            let text = last["content"].as_str().unwrap_or_default().to_string();
+            let mut parts = vec![serde_json::json!({"type": "text", "text": text})];
+            for (mime, b64) in images {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:{mime};base64,{b64}")}
+                }));
+            }
+            last["content"] = serde_json::Value::Array(parts);
+        }
+    }
     let mut body = serde_json::json!({
         "model": cfg.id,
-        "messages": messages
-            .iter()
-            .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
-            .collect::<Vec<_>>(),
+        "messages": msgs_json,
         "stream": stream
     });
     if t > 0.0 {
@@ -131,9 +146,13 @@ fn request_error(e: ureq::Error) -> String {
     }
 }
 
-fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String, String> {
+fn request_chat(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    images: &[(String, String)],
+) -> Result<String, String> {
     let hashing = GEN_HASHING.load(std::sync::atomic::Ordering::SeqCst);
-    let key = if hashing {
+    let key = if hashing && images.is_empty() {
         Some(cache_key(cfg, messages, gen_temperature()))
     } else {
         None
@@ -152,7 +171,7 @@ fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String,
         req = req.set("Authorization", &format!("Bearer {}", cfg.key));
     }
     let resp = req
-        .send_json(chat_request_body(cfg, messages, false))
+        .send_json(chat_request_body(cfg, messages, false, images))
         .map_err(request_error)?;
     let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
     let answer = v["choices"][0]["message"]["content"]
@@ -169,6 +188,7 @@ fn post_chat(
     cfg: &ModelCfg,
     messages: &[(String, String)],
     stream: bool,
+    images: &[(String, String)],
 ) -> Result<ureq::Response, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_read(Duration::from_secs(120))
@@ -178,7 +198,7 @@ fn post_chat(
     if !cfg.key.is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", cfg.key));
     }
-    req.send_json(chat_request_body(cfg, messages, stream))
+    req.send_json(chat_request_body(cfg, messages, stream, images))
         .map_err(request_error)
 }
 
@@ -218,12 +238,13 @@ fn read_sse_lines(
 fn request_chat_stream(
     cfg: &ModelCfg,
     messages: &[(String, String)],
+    images: &[(String, String)],
     acc: &std::sync::Mutex<String>,
     send_idx: usize,
     ui_weak: &slint::Weak<AppWindow>,
     rendered: &Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<String, String> {
-    let resp = post_chat(cfg, messages, true)?;
+    let resp = post_chat(cfg, messages, true, images)?;
     let reader = std::io::BufReader::new(resp.into_reader());
     read_sse_lines(reader, acc, || {
         let full = acc.lock().unwrap().clone();
@@ -266,7 +287,7 @@ fn request_amp_stream(
     send_idx: usize,
     show: bool,
 ) -> Result<String, String> {
-    let resp = post_chat(cfg, messages, true)?;
+    let resp = post_chat(cfg, messages, true, &[])?;
     let reader = std::io::BufReader::new(resp.into_reader());
     read_sse_lines(reader, acc, || {
         if !show {
@@ -319,10 +340,11 @@ fn rotate_step(keys_len: usize, current: usize) -> usize {
 fn request_chat_keys(
     cfg: &ModelCfg,
     messages: &[(String, String)],
+    images: &[(String, String)],
     on_switch: KeySwitch,
 ) -> Result<String, String> {
     if cfg.keys.len() <= 1 {
-        return request_chat(cfg, messages);
+        return request_chat(cfg, messages, images);
     }
     let start = cfg.key_idx.min(cfg.keys.len() - 1);
     let mut idx = start;
@@ -334,7 +356,7 @@ fn request_chat_keys(
         let mut c = cfg.clone();
         c.key_idx = idx;
         c.key = cfg.keys[idx].clone();
-        match request_chat(&c, messages) {
+        match request_chat(&c, messages, images) {
             Ok(a) => return Ok(a),
             Err(e) => {
                 last_err = e;
@@ -348,6 +370,7 @@ fn request_chat_keys(
 fn request_chat_stream_keys(
     cfg: &ModelCfg,
     messages: &[(String, String)],
+    images: &[(String, String)],
     acc: &std::sync::Mutex<String>,
     send_idx: usize,
     ui_weak: &slint::Weak<AppWindow>,
@@ -355,7 +378,7 @@ fn request_chat_stream_keys(
     on_switch: KeySwitch,
 ) -> Result<String, String> {
     if cfg.keys.len() <= 1 {
-        return request_chat_stream(cfg, messages, acc, send_idx, ui_weak, rendered);
+        return request_chat_stream(cfg, messages, images, acc, send_idx, ui_weak, rendered);
     }
     let start = cfg.key_idx.min(cfg.keys.len() - 1);
     let mut idx = start;
@@ -367,7 +390,7 @@ fn request_chat_stream_keys(
         let mut c = cfg.clone();
         c.key_idx = idx;
         c.key = cfg.keys[idx].clone();
-        match request_chat_stream(&c, messages, acc, send_idx, ui_weak, rendered) {
+        match request_chat_stream(&c, messages, images, acc, send_idx, ui_weak, rendered) {
             Ok(a) => return Ok(a),
             Err(e) => {
                 if !acc.lock().unwrap().trim().is_empty() {
@@ -1178,33 +1201,117 @@ fn start_voice_recording() -> Result<(cpal::Stream, Arc<Mutex<Vec<f32>>>, u32, u
     Ok((stream, samples, rate, channels))
 }
 
-fn ask_open_path() -> Option<PathBuf> {
+fn ask_open_paths() -> Vec<PathBuf> {
     if let Ok(out) = Command::new("zenity")
-        .args(["--file-selection", "--title=Выбрать файл"])
+        .args([
+            "--file-selection",
+            "--multiple",
+            "--separator=|",
+            "--title=Выбрать файлы",
+        ])
         .output()
     {
         if out.status.success() {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if path.is_empty() {
-                return None;
-            }
-            return Some(PathBuf::from(path));
+            let paths = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return paths
+                .split('|')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .collect();
         }
-        return None;
+        return Vec::new();
     }
     if let Ok(out) = Command::new("kdialog")
-        .args(["--getopenfilename", ".", "*"])
+        .args(["--getopenfilename", ".", "*", "--multiple", "--separate-output"])
         .output()
     {
         if out.status.success() {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if path.is_empty() {
-                return None;
-            }
-            return Some(PathBuf::from(path));
+            return String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .collect();
         }
     }
-    None
+    Vec::new()
+}
+
+struct AttachedFile {
+    name: String,
+    meta: String,
+    text: Option<String>,
+    mime: Option<String>,
+    data: Vec<u8>,
+}
+
+fn attachments() -> &'static Mutex<Vec<AttachedFile>> {
+    static V: std::sync::OnceLock<Mutex<Vec<AttachedFile>>> = std::sync::OnceLock::new();
+    V.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn refresh_attachments(ui: &AppWindow) {
+    let items: Vec<AttachInfo> = attachments()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|f| AttachInfo {
+            name: f.name.clone().into(),
+            meta: f.meta.clone().into(),
+        })
+        .collect();
+    ui.set_attachments(ModelRc::from(Rc::new(VecModel::from(items))));
+}
+
+fn is_image_ext(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn inject_attachments(msgs: &mut [(String, String)], texts: &[String]) {
+    if texts.is_empty() {
+        return;
+    }
+    if let Some(pos) = msgs.iter().rposition(|(r, _)| r == "user") {
+        let extra = texts
+            .iter()
+            .map(|t| format!("\n\n{t}"))
+            .collect::<String>();
+        msgs[pos].1.push_str(&extra);
+    }
 }
 
 const ASSISTANT_MARK: &str = "__assistant__";
@@ -2179,6 +2286,7 @@ fn group_run_round(
         let result = request_chat_keys(
             cfg,
             &with_system_prompt(&history_snapshot, Some(&sys_prompt)),
+            &[],
             &mut on_switch,
         );
         match result {
@@ -2297,6 +2405,7 @@ fn group_run_offer_votes(
         if let Ok(answer) = request_chat_keys(
             cfg,
             &with_system_prompt(&hist, Some(&sys)),
+            &[],
             &mut on_switch,
         ) {
             match parse_vote(&answer) {
@@ -4274,62 +4383,138 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_weak = ui.as_weak();
     ui.on_attach_file(move || {
         let ui = ui_weak.upgrade().unwrap();
-        let Some(path) = ask_open_path() else {
+        let paths = ask_open_paths();
+        if paths.is_empty() {
             ui.set_status(trs("Выбор файла отменён", "File selection cancelled").into());
             return;
-        };
-        let meta = match std::fs::metadata(&path) {
-            Ok(m) => m,
-            Err(e) => {
-                ui.set_status(trf("Не удалось прочитать файл: {}", "Cannot read file: {}", &[&e.to_string()]).into());
-                return;
-            }
-        };
-        if meta.len() > 512 * 1024 {
-            ui.set_status(trs("Файл слишком большой (максимум 512 КБ)", "File is too large (max 512 KB)").into());
-            return;
         }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let size_kb = (meta.len() / 1024).max(1);
-        let mut draft = ui.get_draft_text().to_string();
-        if !draft.is_empty() {
-            draft.push_str("\n\n");
-        }
-        match std::fs::read_to_string(&path) {
-            Ok(content) => {
-                draft.push_str(&format!("[Файл: {name}]\n```{ext}\n{content}\n```"));
-                ui.set_draft_text(draft.into());
-                ui.set_status(
-                    trf(
-                        "Файл добавлен: {} ({} КБ)",
-                        "File attached: {} ({} KB)",
-                        &[&name, &size_kb],
-                    )
-                    .into(),
-                );
+        let mut added = 0usize;
+        for path in paths {
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    ui.set_status(
+                        trf(
+                            "Не удалось прочитать файл: {}",
+                            "Cannot read file: {}",
+                            &[&e.to_string()],
+                        )
+                        .into(),
+                    );
+                    continue;
+                }
+            };
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let size_kb = (meta.len() / 1024).max(1);
+            if let Some(mime) = is_image_ext(&ext) {
+                if meta.len() > 8 * 1024 * 1024 {
+                    ui.set_status(
+                        trf(
+                            "Изображение {} слишком большое (максимум 8 МБ)",
+                            "Image {} is too large (max 8 MB)",
+                            &[&name],
+                        )
+                        .into(),
+                    );
+                    continue;
+                }
+                match std::fs::read(&path) {
+                    Ok(data) => {
+                        let kind = mime.split('/').nth(1).unwrap_or(mime);
+                        attachments().lock().unwrap().push(AttachedFile {
+                            name: name.clone(),
+                            meta: format!("{}, {} КБ", kind, size_kb),
+                            text: None,
+                            mime: Some(mime.to_string()),
+                            data,
+                        });
+                        added += 1;
+                    }
+                    Err(e) => {
+                        ui.set_status(
+                            trf(
+                                "Не удалось прочитать файл: {}",
+                                "Cannot read file: {}",
+                                &[&e.to_string()],
+                            )
+                            .into(),
+                        );
+                    }
+                }
+            } else {
+                if meta.len() > 512 * 1024 {
+                    ui.set_status(
+                        trf(
+                            "Файл {} слишком большой (максимум 512 КБ)",
+                            "File {} is too large (max 512 KB)",
+                            &[&name],
+                        )
+                        .into(),
+                    );
+                    continue;
+                }
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => {
+                        let text = format!("[Файл: {name}]\n```{ext}\n{content}\n```");
+                        attachments().lock().unwrap().push(AttachedFile {
+                            name: name.clone(),
+                            meta: trf("{} КБ", "{} KB", &[&size_kb]).to_string(),
+                            text: Some(text),
+                            mime: None,
+                            data: Vec::new(),
+                        });
+                        added += 1;
+                    }
+                    Err(_) => {
+                        attachments().lock().unwrap().push(AttachedFile {
+                            name: name.clone(),
+                            meta: trf(
+                                "бинарный, {} КБ",
+                                "binary, {} KB",
+                                &[&size_kb],
+                            )
+                            .to_string(),
+                            text: Some(format!(
+                                "[Файл: {name} — бинарный, {size_kb} КБ, содержимое не вставлено]"
+                            )),
+                            mime: None,
+                            data: Vec::new(),
+                        });
+                        added += 1;
+                    }
+                }
             }
-            Err(_) => {
-                draft.push_str(&format!(
-                    "[Файл: {name} — бинарный, {size_kb} КБ, содержимое не вставлено]"
-                ));
-                ui.set_draft_text(draft.into());
-                ui.set_status(
-                    trf(
-                        "Файл бинарный — вставлен только заголовок: {} ({} КБ)",
-                        "Binary file — only the header was inserted: {} ({} KB)",
-                        &[&name, &size_kb],
-                    )
-                    .into(),
-                );
-            }
         }
+        refresh_attachments(&ui);
+        if added > 0 {
+            ui.set_status(
+                trf(
+                    "Вложений добавлено: {}",
+                    "Attachments added: {}",
+                    &[&added],
+                )
+                .into(),
+            );
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_remove_attachment(move |index| {
+        let ui = ui_weak.upgrade().unwrap();
+        let idx = index as usize;
+        let mut files = attachments().lock().unwrap();
+        if idx < files.len() {
+            files.remove(idx);
+        }
+        drop(files);
+        refresh_attachments(&ui);
     });
 
     let ui_weak = ui.as_weak();
@@ -4606,6 +4791,24 @@ fn main() -> Result<(), slint::PlatformError> {
         if send_idx >= sessions_send.lock().unwrap().len() {
             return;
         }
+        let files: Vec<AttachedFile> = std::mem::take(&mut *attachments().lock().unwrap());
+        refresh_attachments(&ui);
+        let mut display = text.clone();
+        if !files.is_empty() {
+            let marks = files
+                .iter()
+                .map(|f| format!("[📎 {} ({})]", f.name, f.meta))
+                .collect::<Vec<_>>()
+                .join("\n");
+            display.push_str("\n\n");
+            display.push_str(&marks);
+        }
+        let file_texts: Vec<String> = files.iter().filter_map(|f| f.text.clone()).collect();
+        let images: Vec<(String, String)> = files
+            .iter()
+            .filter(|f| f.mime.is_some())
+            .map(|f| (f.mime.clone().unwrap(), base64_encode(&f.data)))
+            .collect();
         let is_assistant = sessions_send.lock().unwrap()[send_idx].project == ASSISTANT_MARK;
         let cfg = if is_assistant {
             let am = settings_send.lock().unwrap().assistant_model.clone();
@@ -4626,13 +4829,13 @@ fn main() -> Result<(), slint::PlatformError> {
             if store[send_idx].title.is_empty() {
                 store[send_idx].title = chat_title_from(&text);
             }
-            store[send_idx].messages.push(("user".into(), text.clone()));
+            store[send_idx].messages.push(("user".into(), display.clone()));
         }
         chat_send.push(ChatMsg {
             role: "user".into(),
             blocks: ModelRc::from(Rc::new(VecModel::from(vec![Block {
                 kind: 0,
-                text: text.clone().into(),
+                text: display.clone().into(),
                 lang: "".into(),
                 filename: "".into(),
                 code_lines: empty_code_lines(),
@@ -4732,7 +4935,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                         }
                     } else {
-                        request_chat(&amp_cfg, &amp_msgs)
+                        request_chat(&amp_cfg, &amp_msgs, &[])
                     };
                     if let Ok(enhanced) = enhanced {
                         let enhanced = enhanced.trim().to_string();
@@ -4789,11 +4992,13 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             }
+            inject_attachments(&mut msgs, &file_texts);
             let result = if use_streaming {
                 let acc = Arc::new(std::sync::Mutex::new(String::new()));
                 match request_chat_stream_keys(
                     &cfg,
                     &msgs,
+                    &images,
                     &acc,
                     send_idx,
                     &ui_weak2,
@@ -4811,7 +5016,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             } else {
-                request_chat_keys(&cfg, &msgs, &mut on_switch)
+                request_chat_keys(&cfg, &msgs, &images, &mut on_switch)
             };
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak2.upgrade() {
@@ -5455,11 +5660,11 @@ mod tests {
             keys: Vec::new(),
             key_idx: 0,
         };
-        let body = chat_request_body(&cfg, &[("user".to_string(), "hi".to_string())], false);
+        let body = chat_request_body(&cfg, &[("user".to_string(), "hi".to_string())], false, &[]);
         assert_eq!(body["temperature"], 0.5);
         assert_eq!(body["stream"], false);
         set_gen_options(0.0, false);
-        let body = chat_request_body(&cfg, &[("user".to_string(), "hi".to_string())], false);
+        let body = chat_request_body(&cfg, &[("user".to_string(), "hi".to_string())], false, &[]);
         assert!(body.get("temperature").is_none());
         set_gen_options(0.7, false);
     }
