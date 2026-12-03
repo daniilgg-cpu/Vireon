@@ -3431,6 +3431,7 @@ component SettingsView inherits Rectangle {
 
 component CompareColumn inherits Rectangle {
     in property <CompareModel> model;
+    out property <length> content-h;
     callback copy-request(string /* text */);
     callback download-request(string /* filename */, string /* code */);
 
@@ -3440,7 +3441,9 @@ component CompareColumn inherits Rectangle {
     background: Theme.card;
     clip: true;
 
-    VerticalLayout {
+    content-h: cc-col.preferred-height;
+
+    cc-col := VerticalLayout {
         padding: 10px;
         spacing: 6px;
 
@@ -3466,45 +3469,34 @@ component CompareColumn inherits Rectangle {
             wrap: word-wrap;
         }
 
-        Flickable {
-            vertical-stretch: 1;
-            width: 100%;
-            content-width: self.width;
-            content-height: max(self.height, cmp-col.preferred-height);
+        for b in root.model.blocks: VerticalLayout {
+            spacing: 4px;
 
-            cmp-col := VerticalLayout {
-                spacing: 6px;
+            if b.kind == 0 || b.kind == 3: Text {
+                width: min(520px, parent.width);
+                text: b.text;
+                font-size: 12px;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
 
-                for b in root.model.blocks: VerticalLayout {
-                    spacing: 4px;
+            if b.kind == 2: Text {
+                width: min(520px, parent.width);
+                text: b.text;
+                font-size: 13.5px;
+                font-weight: 700;
+                color: Theme.copper-light;
+                wrap: word-wrap;
+            }
 
-                    if b.kind == 0 || b.kind == 3: Text {
-                        width: min(520px, parent.width);
-                        text: b.text;
-                        font-size: 12px;
-                        color: Theme.text;
-                        wrap: word-wrap;
-                    }
-
-                    if b.kind == 2: Text {
-                        width: min(520px, parent.width);
-                        text: b.text;
-                        font-size: 13.5px;
-                        font-weight: 700;
-                        color: Theme.copper-light;
-                        wrap: word-wrap;
-                    }
-
-                    if b.kind == 1: CodeBlock {
-                        width: min(560px, parent.width);
-                        code: b.text;
-                        lang: b.lang;
-                        filename: b.filename;
-                        code-lines: b.code-lines;
-                        copy-request(t) => { root.copy-request(t); }
-                        download-request(f, c) => { root.download-request(f, c); }
-                    }
-                }
+            if b.kind == 1: CodeBlock {
+                width: min(560px, parent.width);
+                code: b.text;
+                lang: b.lang;
+                filename: b.filename;
+                code-lines: b.code-lines;
+                copy-request(t) => { root.copy-request(t); }
+                download-request(f, c) => { root.download-request(f, c); }
             }
         }
     }
@@ -3685,12 +3677,15 @@ component CompareView inherits Rectangle {
                         spacing: 10px;
                         vertical-stretch: 0;
 
+                        Rectangle { horizontal-stretch: 1; }
+
                         for m[i] in root.compare-models: Rectangle {
-                            width: m.selected ? (parent.width - (root.selected-count - 1) * 10px) / root.selected-count : 0;
+                            width: m.selected ? min((parent.width - (root.selected-count - 1) * 10px) / root.selected-count, 520px) : 0;
+                            height: cc.content-h;
                             visible: m.selected;
                             vertical-stretch: 0;
 
-                            CompareColumn {
+                            cc := CompareColumn {
                                 width: 100%;
                                 height: 100%;
                                 model: m;
@@ -3702,6 +3697,8 @@ component CompareView inherits Rectangle {
                                 download-request(f, c) => { root.download-request(f, c); }
                             }
                         }
+
+                        Rectangle { horizontal-stretch: 1; }
                     }
                 }
             }
