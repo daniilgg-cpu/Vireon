@@ -12,6 +12,7 @@ export struct ModelInfo {
     manual: bool,
     local: bool,
     prompt-set: bool,
+    favorite: bool,
 }
 
 export struct CodeSpan {
@@ -37,11 +38,25 @@ export struct ChatMsg {
     blocks: [Block],
 }
 
+export struct CompareModel {
+    name: string,
+    local: bool,
+    selected: bool,
+    status: int, // 0 ожидание, 1 генерирует, 2 готово, 3 ошибка
+    text: string,
+    blocks: [Block],
+}
+
 export struct SidebarItem {
     kind: int,
     title: string,
     index: int,
     active: bool,
+}
+
+export struct RatingEntry {
+    name: string,
+    rating: int,
 }
 
 export struct GroupMemberInfo {
@@ -191,6 +206,7 @@ export global L10n {
         if (s == "Усилитель промптов") { return "Prompt amplifier"; }
         if (s == "Перед отправкой выбранная модель улучшает ваш запрос: делает его точнее и подробнее.") { return "Before sending, the selected model improves your prompt: making it more precise and detailed."; }
         if (s == "Модель усилителя") { return "Amplifier model"; }
+        if (s == "Модель") { return "Model"; }
         if (s == "Видимость в чате") { return "Visible in chat"; }
         if (s == "Улучшение промптов перед отправкой модели") { return "Prompt improvement before sending to the model"; }
         if (s == "Видимость в чате: улучшенный промпт показывается вместо исходного сообщения. Потоковая печать: усилитель отвечает потоково.") { return "Visible in chat: the improved prompt replaces the original message. Streaming: the amplifier responds as a stream."; }
@@ -283,6 +299,27 @@ export global L10n {
         if (s == "Сообщение группе...") { return "Message the group..."; }
         if (s == "Отправить") { return "Send"; }
         if (s == "Остановить") { return "Stop"; }
+        if (s == "Избранные") { return "Favorites"; }
+        if (s == "Все модели") { return "All models"; }
+        if (s == "Сравнение моделей") { return "Model comparison"; }
+        if (s == "Сравнение") { return "Compare"; }
+        if (s == "выбрано") { return "selected"; }
+        if (s == "модели не выбраны") { return "no models selected"; }
+        if (s == "Выбрать модели") { return "Select models"; }
+        if (s == "Очистить") { return "Clear"; }
+        if (s == "А лучше") { return "A is better"; }
+        if (s == "В лучше") { return "B is better"; }
+        if (s == "Оба хорошие") { return "Both good"; }
+        if (s == "Оба плохие") { return "Both bad"; }
+        if (s == "Рейтинг") { return "Rating"; }
+        if (s == "Рейтинг моделей по вашим оценкам в сравнении") { return "Model ratings from your comparison verdicts"; }
+        if (s == "Пока нет оценок — сравните две модели и выберите лучшую") { return "No ratings yet — compare two models and pick the better one"; }
+        if (s == "Запрос") { return "Request"; }
+        if (s == "Отправьте запрос, чтобы увидеть ответ") { return "Send a request to see the answer"; }
+        if (s == "Выберите модели и отправьте один запрос — ответы появятся рядом") { return "Select models and send one request — the answers will appear side by side"; }
+        if (s == "Нажмите «Выбрать модели» и отметьте нужные — все ответы придут одновременно") { return "Click \"Select models\" and check the ones you need — all answers arrive at once"; }
+        if (s == "Модели генерируют ответы...") { return "Models are generating answers..."; }
+        if (s == "Вопрос для всех выбранных моделей...") { return "Question for all selected models..."; }
         if (s == "Участники") { return "Members"; }
         if (s == "Участники (подключённые модели)") { return "Members (connected models)"; }
         if (s == "Подключена") { return "Connected"; }
@@ -858,7 +895,9 @@ component DropdownChip inherits Rectangle {
 component ModelChip inherits Rectangle {
     in property <string> model;
     in property <[ModelInfo]> items;
+    in property <[string]> favorites;
     callback select-model(string /* value */);
+    callback toggle-favorite(string /* name */);
     horizontal-stretch: 0;
 
     height: 30px;
@@ -917,7 +956,9 @@ component ModelChip inherits Rectangle {
         x: parent.width - self.width;
         y: -self.height - 6px;
         width: 220px;
-        height: (root.items.length == 0 ? 30px : min(root.items.length, 10) * 30px) + 12px;
+        height: min(380px, 12px
+            + (root.items.length == 0 ? 30px : min(root.items.length, 10) * 30px)
+            + (root.favorites.length == 0 ? 0px : 26px + min(root.favorites.length, 10) * 28px));
 
         Rectangle {
             border-radius: 10px;
@@ -945,6 +986,80 @@ component ModelChip inherits Rectangle {
                         vertical-alignment: center;
                         text: "Модели не подключены";
                         font-size: 11.5px;
+                        color: Theme.text-faint;
+                    }
+                }
+
+                if root.favorites.length > 0: Rectangle {
+                    height: 20px;
+                    Text {
+                        x: 8px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: L10n.tr("Избранные");
+                        font-size: 10px;
+                        font-weight: 700;
+                        color: Theme.text-faint;
+                    }
+                }
+
+                for f in root.favorites : Rectangle {
+                    height: 28px;
+                    border-radius: 7px;
+                    background: fav-area.has-hover ? Theme.badge-bg : transparent;
+                    animate background { duration: 100ms; }
+
+                    fav-area := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.select-model(f);
+                            popup.close();
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        spacing: 6px;
+
+                        Rectangle {
+                            width: 10px;
+                            if root.model == f: Rectangle {
+                                x: (parent.width - 6px) / 2;
+                                y: (parent.height - 6px) / 2;
+                                width: 6px;
+                                height: 6px;
+                                border-radius: 3px;
+                                background: Theme.copper-light;
+                            }
+                        }
+
+                        Text {
+                            text: "★";
+                            font-size: 12px;
+                            vertical-alignment: center;
+                            color: Theme.copper-light;
+                        }
+
+                        Text {
+                            text: f;
+                            font-size: 11.5px;
+                            vertical-alignment: center;
+                            color: root.model == f ? Theme.text : Theme.text-dim;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                if root.favorites.length > 0 && root.items.length > 0: Rectangle {
+                    height: 20px;
+                    Text {
+                        x: 8px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: L10n.tr("Все модели");
+                        font-size: 10px;
+                        font-weight: 700;
                         color: Theme.text-faint;
                     }
                 }
@@ -1004,6 +1119,24 @@ component ModelChip inherits Rectangle {
                                     vertical-alignment: center;
                                     color: Theme.copper-light;
                                 }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 20px;
+                            star-touch := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.toggle-favorite(m.name); }
+                            }
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: m.favorite ? "★" : "☆";
+                                font-size: 13px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                color: m.favorite ? Theme.copper-light : Theme.text-faint;
+                                animate color { duration: 120ms; }
                             }
                         }
                     }
@@ -1330,11 +1463,13 @@ component WelcomeView inherits Rectangle {
     in property <int> current-tab;
     in property <string> selected-model;
     in property <[ModelInfo]> connected-models;
+    in property <[string]> favorite-models;
     in property <string> status;
     in property <[ChatMsg]> chat-history;
     in property <bool> generating: false;
     callback set-tab(int /* index */);
     callback select-model(string /* value */);
+    callback toggle-favorite(string /* name */);
     callback send-message(string /* text */);
     callback download-request(string /* filename */, string /* code */);
     in property <bool> voice-recording: false;
@@ -1621,8 +1756,10 @@ component WelcomeView inherits Rectangle {
                 ModelChip {
                     model: root.selected-model;
                     items: root.connected-models;
+                    favorites: root.favorite-models;
                     y: (parent.height - self.height) / 2;
                     select-model(value) => { root.select-model(value); }
+                    toggle-favorite(name) => { root.toggle-favorite(name); }
                 }
 
                 Rectangle {
@@ -1797,8 +1934,11 @@ component NavItem inherits Rectangle {
 
 component SettingsView inherits Rectangle {
     in property <[ModelInfo]> connected-models;
+    in property <[string]> favorite-models;
+    in property <[RatingEntry]> rating-list;
     in property <string> error;
     in property <string> status;
+    callback toggle-favorite(string /* name */);
     in property <string> page: "models";
     in-out property <int> theme-id;
     in-out property <bool> lang-en;
@@ -1807,6 +1947,7 @@ component SettingsView inherits Rectangle {
     in-out property <bool> feat-projects;
     in-out property <bool> feat-groups;
     in-out property <bool> feat-assistant;
+    in-out property <bool> feat-compare;
     in-out property <string> gen-temperature-text;
     in-out property <bool> gen-streaming;
     in-out property <bool> gen-hashing;
@@ -1886,6 +2027,7 @@ component SettingsView inherits Rectangle {
                 : root.page == "assistant" ? L10n.tr("Ассистент")
                 : root.page == "amp" ? L10n.tr("Усилитель промптов")
                 : root.page == "chatgen" ? L10n.tr("Чат и генерация")
+                : root.page == "rating" ? L10n.tr("Рейтинг")
                 : L10n.tr("Модели");
             font-size: 22px;
             font-weight: 800;
@@ -1903,6 +2045,7 @@ component SettingsView inherits Rectangle {
                 : root.page == "assistant" ? L10n.tr("Настройки системного помощника")
                 : root.page == "amp" ? L10n.tr("Улучшение промптов перед отправкой модели")
                 : root.page == "chatgen" ? L10n.tr("Параметры генерации ответов")
+                : root.page == "rating" ? L10n.tr("Рейтинг моделей по вашим оценкам в сравнении")
                 : L10n.tr("Подключение AI-моделей (OpenAI-совместимый API)");
             font-size: 12.5px;
             color: Theme.text-dim;
@@ -2210,6 +2353,26 @@ component SettingsView inherits Rectangle {
                     ToggleSwitch {
                         y: (parent.height - self.height) / 2;
                         checked <=> root.feat-assistant;
+                        toggled => { root.features-changed(); }
+                    }
+                }
+
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 12px;
+
+                    Text {
+                        text: L10n.tr("Сравнение моделей");
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                        color: Theme.text;
+                    }
+
+                    Rectangle { horizontal-stretch: 1; }
+
+                    ToggleSwitch {
+                        y: (parent.height - self.height) / 2;
+                        checked <=> root.feat-compare;
                         toggled => { root.features-changed(); }
                     }
                 }
@@ -2924,14 +3087,30 @@ component SettingsView inherits Rectangle {
                             Rectangle { horizontal-stretch: 1; }
 
                             Rectangle {
-                                width: 118px;
-                                DropdownChip {
-                                    y: (parent.height - self.height) / 2;
+                                width: 26px;
+                                Rectangle {
+                                    y: (parent.height - 26px) / 2;
                                     width: parent.width;
-                                    height: 30px;
-                                    label: m.power;
-                                    options: ["Большая", "Средняя", "Маленькая"];
-                                    option-picked(p) => { root.set-model-power(i, p); }
+                                    height: 26px;
+                                    border-radius: 7px;
+                                    background: star-touch.has-hover ? Theme.hover-bg : transparent;
+                                    animate background { duration: 120ms; }
+
+                                    star-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.toggle-favorite(m.name); }
+                                    }
+
+                                    Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: m.favorite ? "★" : "☆";
+                                        font-size: 14px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        color: m.favorite ? Theme.copper-light : Theme.text-faint;
+                                        animate color { duration: 120ms; }
+                                    }
                                 }
                             }
 
@@ -3205,6 +3384,69 @@ component SettingsView inherits Rectangle {
         }
 
         // ===== Страница «Ассистент» =====
+        // ===== Страница «Рейтинг» =====
+        if root.page == "rating": Rectangle {
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.stroke-soft;
+            background: Theme.card;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.35);
+            drop-shadow-offset-y: 3px;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 8px;
+
+                if root.rating-list.length == 0: Text {
+                    text: L10n.tr("Пока нет оценок — сравните две модели и выберите лучшую");
+                    font-size: 11.5px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+
+                for r in root.rating-list: Rectangle {
+                    height: 36px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.row-bg;
+
+                    Text {
+                        x: 12px;
+                        width: parent.width - 96px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: r.name;
+                        font-size: 12px;
+                        font-weight: 600;
+                        overflow: elide;
+                        color: Theme.text;
+                    }
+
+                    Rectangle {
+                        x: parent.width - 78px;
+                        y: (parent.height - 24px) / 2;
+                        width: 66px;
+                        height: 24px;
+                        border-radius: 8px;
+                        background: r.rating > 0 ? Theme.copper : (r.rating < 0 ? Theme.del-hover-bg : Theme.row-hover);
+
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                            text: r.rating > 0 ? "+" + r.rating : r.rating;
+                            font-size: 11px;
+                            font-weight: 700;
+                            color: r.rating > 0 ? Theme.copper-btn-text : (r.rating < 0 ? Theme.error : Theme.text-dim);
+                        }
+                    }
+                }
+            }
+        }
+
         if root.page == "assistant": Rectangle {
             border-radius: 14px;
             border-width: 1px;
@@ -3477,6 +3719,757 @@ component SettingsView inherits Rectangle {
                         horizontal-alignment: center;
                         vertical-alignment: center;
                         color: Theme.text;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- Экран сравнения моделей ----------
+
+component CompareColumn inherits Rectangle {
+    in property <CompareModel> model;
+    out property <length> content-h;
+    callback copy-request(string /* text */);
+    callback download-request(string /* filename */, string /* code */);
+
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: root.model.status == 3 ? Theme.error : Theme.stroke-soft;
+    background: Theme.card;
+    clip: true;
+
+    content-h: cc-col.preferred-height;
+
+    cc-col := VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+
+        Text {
+            height: 18px;
+            text: root.model.name;
+            font-size: 12px;
+            font-weight: 700;
+            overflow: elide;
+            color: Theme.copper-light;
+        }
+
+        if root.model.status == 1: HorizontalLayout {
+            alignment: center;
+            TypingBubble { }
+        }
+
+        if root.model.status == 0: Text {
+            vertical-alignment: center;
+            text: root.model.blocks.length == 0 ? L10n.tr("Отправьте запрос, чтобы увидеть ответ") : "";
+            font-size: 11.5px;
+            color: Theme.text-faint;
+            wrap: word-wrap;
+        }
+
+        for b in root.model.blocks: VerticalLayout {
+            spacing: 4px;
+
+            if b.kind == 0 || b.kind == 3: Text {
+                width: min(520px, parent.width);
+                text: b.text;
+                font-size: 12px;
+                color: Theme.text;
+                wrap: word-wrap;
+            }
+
+            if b.kind == 2: Text {
+                width: min(520px, parent.width);
+                text: b.text;
+                font-size: 13.5px;
+                font-weight: 700;
+                color: Theme.copper-light;
+                wrap: word-wrap;
+            }
+
+            if b.kind == 1: CodeBlock {
+                width: min(560px, parent.width);
+                code: b.text;
+                lang: b.lang;
+                filename: b.filename;
+                code-lines: b.code-lines;
+                copy-request(t) => { root.copy-request(t); }
+                download-request(f, c) => { root.download-request(f, c); }
+            }
+        }
+    }
+}
+
+component CompareView inherits Rectangle {
+    in property <[CompareModel]> compare-models;
+    in property <bool> compare-busy: false;
+    in property <string> compare-prompt: "";
+    in property <string> compare-slot0: "";
+    in property <string> compare-slot1: "";
+    in property <int> selected-count: 0;
+    in property <int> verdict: -1;
+    in property <bool> answered: false;
+    callback compare-pick-model(int /* slot 0|1 */, int /* index in compare-models */);
+    callback compare-verdict(int /* 0 = A better, 1 = both good, 2 = both bad, 3 = B better */);
+    callback attach-file() -> string;
+    callback compare-send(string /* text */);
+    callback compare-clear;
+    callback download-request(string /* filename */, string /* code */);
+
+    copy-proxy := TextInput {
+        visible: false;
+        height: 0px;
+        width: 0px;
+    }
+
+    VerticalLayout {
+        spacing: 0;
+        padding-left: 18px;
+        padding-right: 18px;
+        padding-top: 8px;
+        padding-bottom: 4px;
+
+        // Верхняя панель
+        Rectangle {
+            height: 46px;
+
+            Text {
+                x: 150px;
+                y: 2px;
+                width: parent.width - 300px;
+                height: 24px;
+                vertical-alignment: center;
+                horizontal-alignment: center;
+                text: L10n.tr("Сравнение моделей");
+                font-size: 16px;
+                font-weight: 800;
+                overflow: elide;
+                color: @linear-gradient(90deg, Theme.logo-grad-1 0%, Theme.logo-grad-2 100%);
+            }
+            Text {
+                x: 150px;
+                y: 28px;
+                width: parent.width - 300px;
+                height: 14px;
+                horizontal-alignment: center;
+                text: root.selected-count > 0
+                    ? root.selected-count + " " + L10n.tr("выбрано")
+                    : L10n.tr("модели не выбраны");
+                font-size: 10px;
+                color: Theme.text-faint;
+            }
+
+            HorizontalLayout {
+                x: parent.width - 122px;
+                width: 110px;
+                y: (parent.height - 28px) / 2;
+                height: 28px;
+                alignment: end;
+
+                Rectangle {
+                    width: 110px;
+                    height: 28px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: clr-touch.has-hover ? Theme.error : Theme.menu-border;
+                    background: clr-touch.has-hover ? Theme.del-hover-bg : Theme.row-bg;
+                    animate background { duration: 140ms; }
+
+                    clr-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.compare-clear(); }
+                    }
+
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                        text: L10n.tr("Очистить");
+                        font-size: 11px;
+                        font-weight: 600;
+                        color: clr-touch.has-hover ? Theme.error : Theme.text-dim;
+                        animate color { duration: 140ms; }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.stroke-soft; }
+
+        // Область ответов
+        Rectangle {
+            vertical-stretch: 1;
+
+            if root.selected-count == 0: VerticalLayout {
+                spacing: 8px;
+
+                Rectangle { vertical-stretch: 1; }
+                Text {
+                    text: L10n.tr("Сравнение моделей");
+                    font-size: 20px;
+                    font-weight: 800;
+                    horizontal-alignment: center;
+                    color: @linear-gradient(90deg, Theme.welcome-grad-1 0%, Theme.welcome-grad-2 60%, Theme.welcome-grad-3 100%);
+                }
+                Text {
+                    text: L10n.tr("Выберите модели и отправьте один запрос — ответы появятся рядом");
+                    font-size: 12px;
+                    horizontal-alignment: center;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: L10n.tr("Нажмите «Выбрать модели» и отметьте нужные — все ответы придут одновременно");
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    color: Theme.text-faint;
+                    wrap: word-wrap;
+                }
+                Rectangle { vertical-stretch: 1; }
+            }
+
+            if root.selected-count > 0: Flickable {
+                width: 100%;
+                height: 100%;
+                content-width: self.width;
+                content-height: max(self.height, cmp-answers.preferred-height);
+
+                cmp-answers := VerticalLayout {
+                    padding-top: 10px;
+                    padding-bottom: 10px;
+                    spacing: 10px;
+
+                    if root.compare-prompt != "": HorizontalLayout {
+                        alignment: center;
+
+                        Rectangle {
+                            width: min(parent.width - 40px, 640px);
+                            height: prompt-text.preferred-height + 40px;
+                            border-radius: 12px;
+                            border-width: 1px;
+                            border-color: Theme.user-border;
+                            background: @linear-gradient(160deg, Theme.user-grad-1 0%, Theme.user-grad-2 100%);
+
+                            VerticalLayout {
+                                padding: 10px;
+                                padding-left: 12px;
+                                padding-right: 12px;
+                                spacing: 2px;
+
+                                Text {
+                                    text: L10n.tr("Запрос");
+                                    font-size: 10px;
+                                    font-weight: 700;
+                                    color: Theme.user-text;
+                                    opacity: 0.7;
+                                }
+                                prompt-text := Text {
+                                    text: root.compare-prompt;
+                                    font-size: 12.5px;
+                                    color: Theme.user-text;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        vertical-stretch: 0;
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        for m[i] in root.compare-models: Rectangle {
+                            width: m.selected ? min((parent.width - (root.selected-count - 1) * 10px) / root.selected-count, 520px) : 0;
+                            height: cc.content-h;
+                            visible: m.selected;
+                            vertical-stretch: 0;
+
+                            cc := CompareColumn {
+                                width: 100%;
+                                height: 100%;
+                                model: m;
+                                copy-request(t) => {
+                                    copy-proxy.text = t;
+                                    copy-proxy.select-all();
+                                    copy-proxy.copy();
+                                }
+                                download-request(f, c) => { root.download-request(f, c); }
+                            }
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+        }
+
+        // Выбор лучшего ответа
+        HorizontalLayout {
+            padding-top: 8px;
+            padding-bottom: 2px;
+            alignment: center;
+            spacing: 8px;
+            visible: root.answered && !root.compare-busy && root.verdict < 0
+                && root.compare-slot0 != "" && root.compare-slot1 != "";
+
+            Rectangle {
+                width: 118px;
+                height: 30px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.verdict == 0 ? Theme.copper : (v0-touch.has-hover ? Theme.copper : Theme.menu-border);
+                background: root.verdict == 0 ? Theme.copper : (v0-touch.has-hover ? Theme.row-hover : Theme.row-bg);
+                animate background { duration: 140ms; }
+
+                v0-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.compare-verdict(0); }
+                }
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: "←  " + L10n.tr("А лучше");
+                    font-size: 11px;
+                    font-weight: 600;
+                    overflow: elide;
+                    color: root.verdict == 0 ? Theme.copper-btn-text : (v0-touch.has-hover ? Theme.text : Theme.text-dim);
+                    animate color { duration: 140ms; }
+                }
+            }
+
+            Rectangle {
+                width: 132px;
+                height: 30px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.verdict == 1 ? Theme.copper : (v1-touch.has-hover ? Theme.copper : Theme.menu-border);
+                background: root.verdict == 1 ? Theme.copper : (v1-touch.has-hover ? Theme.row-hover : Theme.row-bg);
+                animate background { duration: 140ms; }
+
+                v1-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.compare-verdict(1); }
+                }
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: L10n.tr("Оба хорошие");
+                    font-size: 11px;
+                    font-weight: 600;
+                    overflow: elide;
+                    color: root.verdict == 1 ? Theme.copper-btn-text : (v1-touch.has-hover ? Theme.text : Theme.text-dim);
+                    animate color { duration: 140ms; }
+                }
+            }
+
+            Rectangle {
+                width: 132px;
+                height: 30px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.verdict == 2 ? Theme.copper : (v2-touch.has-hover ? Theme.copper : Theme.menu-border);
+                background: root.verdict == 2 ? Theme.copper : (v2-touch.has-hover ? Theme.row-hover : Theme.row-bg);
+                animate background { duration: 140ms; }
+
+                v2-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.compare-verdict(2); }
+                }
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: L10n.tr("Оба плохие");
+                    font-size: 11px;
+                    font-weight: 600;
+                    overflow: elide;
+                    color: root.verdict == 2 ? Theme.copper-btn-text : (v2-touch.has-hover ? Theme.text : Theme.text-dim);
+                    animate color { duration: 140ms; }
+                }
+            }
+
+            Rectangle {
+                width: 118px;
+                height: 30px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.verdict == 3 ? Theme.copper : (v3-touch.has-hover ? Theme.copper : Theme.menu-border);
+                background: root.verdict == 3 ? Theme.copper : (v3-touch.has-hover ? Theme.row-hover : Theme.row-bg);
+                animate background { duration: 140ms; }
+
+                v3-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.compare-verdict(3); }
+                }
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: L10n.tr("В лучше") + "  →";
+                    font-size: 11px;
+                    font-weight: 600;
+                    overflow: elide;
+                    color: root.verdict == 3 ? Theme.copper-btn-text : (v3-touch.has-hover ? Theme.text : Theme.text-dim);
+                    animate color { duration: 140ms; }
+                }
+            }
+        }
+
+        // Поле ввода
+        Rectangle {
+            height: 52px;
+
+            Rectangle {
+                y: 8px;
+                height: 40px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: cinput.has-focus ? Theme.copper : Theme.stroke;
+                background: @linear-gradient(180deg, Theme.input-grad-1 0%, Theme.input-grad-2 100%);
+                animate border-color { duration: 120ms; }
+
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 8px;
+                    spacing: 8px;
+
+                    IconButton {
+                        icon-type: 0;
+                        size: 32px;
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            cinput.text = cinput.text + root.attach-file();
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        clip: true;
+
+                        cinput := TextInput {
+                            width: parent.width;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            font-size: 12.5px;
+                            color: Theme.text;
+                            single-line: true;
+                            enabled: !root.compare-busy;
+                            accepted => {
+                                root.compare-send(cinput.text);
+                                cinput.text = "";
+                            }
+                        }
+
+                        if cinput.text == "" && !cinput.has-focus: Text {
+                            y: (parent.height - self.preferred-height) / 2;
+                            text: root.compare-busy ? L10n.tr("Модели генерируют ответы...") : L10n.tr("Вопрос для всех выбранных моделей...");
+                            font-size: 12.5px;
+                            color: Theme.text-faint;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 120px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: dd0-touch.has-hover ? Theme.copper : Theme.menu-border;
+                        background: dd0-touch.has-hover ? Theme.row-hover : Theme.row-bg;
+                        animate background { duration: 140ms; }
+
+                        dd0-touch := TouchArea {
+                            mouse-cursor: root.compare-slot0 == "" ? pointer : default;
+                            clicked => { if (root.compare-slot0 == "") { picker0.show(); } }
+                        }
+
+                        Text {
+                            x: 8px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: root.compare-slot0 == "" ? L10n.tr("Модель") : root.compare-slot0;
+                            font-size: 11px;
+                            font-weight: 600;
+                            overflow: elide;
+                            color: root.compare-slot0 == "" ? Theme.text-faint : (dd0-touch.has-hover ? Theme.text : Theme.text-dim);
+                            animate color { duration: 140ms; }
+                        }
+
+                        Text {
+                            x: parent.width - 15px;
+                            width: 10px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: "▾";
+                            font-size: 9px;
+                            color: Theme.text-faint;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 120px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: dd1-touch.has-hover ? Theme.copper : Theme.menu-border;
+                        background: dd1-touch.has-hover ? Theme.row-hover : Theme.row-bg;
+                        animate background { duration: 140ms; }
+
+                        dd1-touch := TouchArea {
+                            mouse-cursor: root.compare-slot1 == "" ? pointer : default;
+                            clicked => { if (root.compare-slot1 == "") { picker1.show(); } }
+                        }
+
+                        Text {
+                            x: 8px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: root.compare-slot1 == "" ? L10n.tr("Модель") : root.compare-slot1;
+                            font-size: 11px;
+                            font-weight: 600;
+                            overflow: elide;
+                            color: root.compare-slot1 == "" ? Theme.text-faint : (dd1-touch.has-hover ? Theme.text : Theme.text-dim);
+                            animate color { duration: 140ms; }
+                        }
+
+                        Text {
+                            x: parent.width - 15px;
+                            width: 10px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: "▾";
+                            font-size: 9px;
+                            color: Theme.text-faint;
+                        }
+                    }
+
+                    CopperButton {
+                        width: 110px;
+                        height: 28px;
+                        y: (parent.height - self.height) / 2;
+                        label: L10n.tr("Отправить");
+                        clicked => {
+                            root.compare-send(cinput.text);
+                            cinput.text = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    picker0 := PopupWindow {
+        width: 260px;
+        height: min(360px, 42px + (root.compare-models.length - (root.compare-slot1 != "" ? 1 : 0)) * 34px);
+        x: parent.width - 268px;
+        y: parent.height - self.height - 56px;
+
+        Rectangle {
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.stroke;
+            background: Theme.chip-bg;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.55);
+            clip: true;
+
+            Flickable {
+                width: 100%;
+                height: 100%;
+                content-width: self.width;
+                content-height: pick-col0.preferred-height;
+
+                pick-col0 := VerticalLayout {
+                    padding: 6px;
+                    spacing: 2px;
+
+                    if root.compare-models.length == 0: Rectangle {
+                        height: 30px;
+                        Text {
+                            x: 8px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: L10n.tr("Модели не подключены");
+                            font-size: 11.5px;
+                            color: Theme.text-faint;
+                        }
+                    }
+
+                    for m[i] in root.compare-models: Rectangle {
+                        height: 30px;
+                        visible: m.name != root.compare-slot1;
+                        border-radius: 7px;
+                        background: pick-row0.has-hover ? Theme.badge-bg : transparent;
+                        animate background { duration: 100ms; }
+
+                        pick-row0 := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.compare-pick-model(0, i);
+                                picker0.close();
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 8px;
+
+                            Rectangle {
+                                width: 16px;
+                                height: 16px;
+                                y: (parent.height - 16px) / 2;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: m.name == root.compare-slot0 ? Theme.copper : Theme.stroke;
+                                background: m.name == root.compare-slot0 ? Theme.copper : transparent;
+
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: "✓";
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    color: Theme.copper-btn-text;
+                                    visible: m.name == root.compare-slot0;
+                                }
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: m.name;
+                                font-size: 11.5px;
+                                vertical-alignment: center;
+                                color: m.name == root.compare-slot0 ? Theme.text : Theme.text-dim;
+                                overflow: elide;
+                            }
+
+                            if m.local: Text {
+                                text: L10n.tr("локальная");
+                                font-size: 9.5px;
+                                vertical-alignment: center;
+                                color: Theme.copper-light;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    picker1 := PopupWindow {
+        width: 260px;
+        height: min(360px, 42px + (root.compare-models.length - (root.compare-slot0 != "" ? 1 : 0)) * 34px);
+        x: parent.width - 140px;
+        y: parent.height - self.height - 56px;
+
+        Rectangle {
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: Theme.stroke;
+            background: Theme.chip-bg;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.55);
+            clip: true;
+
+            Flickable {
+                width: 100%;
+                height: 100%;
+                content-width: self.width;
+                content-height: pick-col1.preferred-height;
+
+                pick-col1 := VerticalLayout {
+                    padding: 6px;
+                    spacing: 2px;
+
+                    if root.compare-models.length == 0: Rectangle {
+                        height: 30px;
+                        Text {
+                            x: 8px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            text: L10n.tr("Модели не подключены");
+                            font-size: 11.5px;
+                            color: Theme.text-faint;
+                        }
+                    }
+
+                    for m[i] in root.compare-models: Rectangle {
+                        height: 30px;
+                        visible: m.name != root.compare-slot0;
+                        border-radius: 7px;
+                        background: pick-row1.has-hover ? Theme.badge-bg : transparent;
+                        animate background { duration: 100ms; }
+
+                        pick-row1 := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.compare-pick-model(1, i);
+                                picker1.close();
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 8px;
+
+                            Rectangle {
+                                width: 16px;
+                                height: 16px;
+                                y: (parent.height - 16px) / 2;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: m.name == root.compare-slot1 ? Theme.copper : Theme.stroke;
+                                background: m.name == root.compare-slot1 ? Theme.copper : transparent;
+
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: "✓";
+                                    font-size: 11px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                    color: Theme.copper-btn-text;
+                                    visible: m.name == root.compare-slot1;
+                                }
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: m.name;
+                                font-size: 11.5px;
+                                vertical-alignment: center;
+                                color: m.name == root.compare-slot1 ? Theme.text : Theme.text-dim;
+                                overflow: elide;
+                            }
+
+                            if m.local: Text {
+                                text: L10n.tr("локальная");
+                                font-size: 9.5px;
+                                vertical-alignment: center;
+                                color: Theme.copper-light;
+                            }
+                        }
                     }
                 }
             }
@@ -3951,6 +4944,7 @@ export component AppWindow inherits Window {
     in-out property <bool> feat-projects: true;
     in-out property <bool> feat-groups: true;
     in-out property <bool> feat-assistant: true;
+    in-out property <bool> feat-compare: true;
     in-out property <string> gen-temperature-text: "0.7";
     in-out property <bool> gen-streaming: false;
     in-out property <bool> gen-hashing: false;
@@ -3979,6 +4973,20 @@ export component AppWindow inherits Window {
     in-out property <[AttachInfo]> attachments;
     in-out property <int> assistant-index: -1;
     in-out property <bool> assistant-active: false;
+    in-out property <[string]> favorite-models;
+    in-out property <bool> compare-mode: false;
+    in-out property <[CompareModel]> compare-models;
+    in-out property <bool> compare-busy: false;
+    in-out property <string> compare-prompt: "";
+    in-out property <int> compare-selected-count: 0;
+    in-out property <string> compare-slot0: "";
+    in-out property <string> compare-slot1: "";
+    in-out property <int> compare-verdict: -1;
+    in-out property <bool> compare-answered: false;
+    callback compare-set-verdict(int /* 0 = A better, 1 = both good, 2 = both bad, 3 = B better */);
+    in-out property <int> active-compare-index: -1;
+    in-out property <[SidebarItem]> compare-chats;
+    in-out property <[RatingEntry]> rating-list;
     in-out property <bool> group-mode: false;
     in-out property <int> active-group-index: -1;
     in-out property <[GroupMsg]> group-history;
@@ -3992,6 +5000,12 @@ export component AppWindow inherits Window {
     in-out property <[GroupCheckModel]> group-check-models;
 
     callback send-message(string /* text */);
+    callback toggle-favorite(string /* name */);
+    callback compare-pick-model(int /* slot 0|1 */, int /* index in compare-models */);
+    callback pick-attach-file() -> string;
+    callback compare-send(string /* text */);
+    callback compare-clear;
+    callback delete-compare-chat(int /* index in compare-chats */);
     callback add-model(string /* name */, string /* id */, string /* url */, string /* key */, string /* power */);
     callback assistant-model-changed(string /* name */);
     callback refresh-models(string /* url */, string /* key */);
@@ -4004,7 +5018,7 @@ export component AppWindow inherits Window {
     callback change-model-key(int /* index */, int /* key index */, string /* key */);
     callback download-file(string /* filename */, string /* code */);
     callback new-chat;
-    callback sidebar-click(int /* kind: 0 project, 1 project chat, 2 root chat, 5 assistant, 7 group */, int /* index */);
+    callback sidebar-click(int /* kind: 0 project, 1 project chat, 2 root chat, 5 assistant, 7 group, 8 compare header/new, 9 compare chat */, int /* index */);
     callback delete-chat(int /* kind: 1 project chat, 2 root chat */, int /* index */);
     callback delete-project(int /* project index */);
     callback open-group-wizard;
@@ -4430,6 +5444,119 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+
+                            // ===== Секция «Сравнение» =====
+                            if root.feat-compare: VerticalLayout {
+                                spacing: 2px;
+
+                                Rectangle {
+                                    height: 26px;
+                                    border-radius: 8px;
+                                    background: cmp-head-touch.has-hover ? Theme.row-hover : transparent;
+                                    animate background { duration: 140ms; }
+
+                                    cmp-head-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.sidebar-click(8, -1); }
+                                    }
+
+                                    Text {
+                                        x: 10px;
+                                        width: parent.width - 36px;
+                                        height: parent.height;
+                                        vertical-alignment: center;
+                                        text: L10n.tr("Сравнение");
+                                        font-size: 11px;
+                                        font-weight: 700;
+                                        overflow: elide;
+                                        color: Theme.text-faint;
+                                    }
+
+                                    Rectangle {
+                                        x: parent.width - 24px;
+                                        y: (parent.height - 18px) / 2;
+                                        width: 18px;
+                                        height: 18px;
+                                        border-radius: 5px;
+                                        background: cmp-plus-touch.has-hover ? Theme.chip-hover : transparent;
+                                        visible: cmp-head-touch.has-hover || cmp-plus-touch.has-hover;
+                                        animate background { duration: 140ms; }
+
+                                        cmp-plus-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.sidebar-click(8, -1); }
+                                        }
+
+                                        Text {
+                                            width: 100%;
+                                            height: 100%;
+                                            text: "+";
+                                            font-size: 12px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            color: cmp-plus-touch.has-hover ? Theme.copper-light : Theme.text-dim;
+                                            animate color { duration: 140ms; }
+                                        }
+                                    }
+                                }
+
+                                for c[i] in root.compare-chats: Rectangle {
+                                    height: 30px;
+                                    border-radius: 8px;
+                                    border-width: 1px;
+                                    border-color: root.compare-mode && c.index == root.active-compare-index
+                                        ? Theme.user-border
+                                        : (c-touch.has-hover ? Theme.hover-bg : transparent);
+                                    background: root.compare-mode && c.index == root.active-compare-index
+                                        ? Theme.row-active
+                                        : (c-touch.has-hover ? Theme.row-hover : transparent);
+                                    animate background { duration: 140ms; }
+
+                                    c-touch := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.sidebar-click(9, c.index); }
+                                    }
+
+                                    Text {
+                                        x: 10px;
+                                        width: parent.width - 34px;
+                                        height: parent.height;
+                                        vertical-alignment: center;
+                                        text: c.title == "" ? L10n.tr("Новый чат") : c.title;
+                                        font-size: 11px;
+                                        overflow: elide;
+                                        color: root.compare-mode && c.index == root.active-compare-index
+                                            ? Theme.text
+                                            : Theme.text-dim;
+                                    }
+
+                                    Rectangle {
+                                        x: parent.width - 24px;
+                                        y: (parent.height - 18px) / 2;
+                                        width: 18px;
+                                        height: 18px;
+                                        border-radius: 5px;
+                                        background: c-del-touch.has-hover ? Theme.del-hover-bg : transparent;
+                                        visible: c-touch.has-hover || c-del-touch.has-hover;
+                                        animate background { duration: 140ms; }
+
+                                        c-del-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.delete-compare-chat(c.index); }
+                                        }
+
+                                        XIcon {
+                                            width: 10px;
+                                            height: 10px;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            icon-color: c-del-touch.has-hover ? Theme.error : Theme.text-dim;
+                                            animate icon-color { duration: 140ms; }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -4546,6 +5673,12 @@ export component AppWindow inherits Window {
                     }
                     NavItem {
                         vertical-stretch: 0;
+                        label: L10n.tr("Рейтинг");
+                        active: root.settings-page == "rating";
+                        open => { root.settings-page = "rating"; }
+                    }
+                    NavItem {
+                        vertical-stretch: 0;
                         label: L10n.tr("Системный промпт");
                         active: root.settings-page == "prompt";
                         open => { root.settings-page = "prompt"; }
@@ -4611,16 +5744,18 @@ export component AppWindow inherits Window {
             wv := WelcomeView {
                 width: 100%;
                 height: 100%;
-                visible: !root.settings-open && !root.group-mode;
+                visible: !root.settings-open && !root.group-mode && !root.compare-mode;
                 theme-id: root.theme-id;
                 current-tab: root.current-tab;
                 set-tab(index) => { root.set-tab(index); }
                 selected-model: root.selected-model;
                 connected-models: root.connected-models;
+                favorite-models: root.favorite-models;
                 status: root.status;
                 chat-history: root.chat-history;
                 generating: root.generating;
                 select-model(value) => { root.selected-model = value; }
+                toggle-favorite(name) => { root.toggle-favorite(name); }
                 send-message(text) => { root.send-message(text); }
                 download-request(f, c) => { root.download-file(f, c); }
                 voice-recording: root.voice-recording;
@@ -4629,6 +5764,26 @@ export component AppWindow inherits Window {
                 attach-file => { root.attach-file(); }
                 toggle-voice => { root.toggle-voice(); }
                 remove-attachment(i) => { root.remove-attachment(i); }
+            }
+
+            cv := CompareView {
+                width: 100%;
+                height: 100%;
+                visible: root.compare-mode && !root.settings-open;
+                compare-models: root.compare-models;
+                compare-busy: root.compare-busy;
+                compare-prompt: root.compare-prompt;
+                compare-slot0: root.compare-slot0;
+                compare-slot1: root.compare-slot1;
+                selected-count: root.compare-selected-count;
+                verdict: root.compare-verdict;
+                answered: root.compare-answered;
+                compare-pick-model(slot, i) => { root.compare-pick-model(slot, i); }
+                compare-verdict(v) => { root.compare-set-verdict(v); }
+                attach-file() => { root.pick-attach-file(); }
+                compare-send(text) => { root.compare-send(text); }
+                compare-clear => { root.compare-clear(); }
+                download-request(f, c) => { root.download-file(f, c); }
             }
 
             gv := GroupView {
@@ -4650,8 +5805,11 @@ export component AppWindow inherits Window {
                 height: 100%;
                 page: root.settings-page;
                 connected-models: root.connected-models;
+                favorite-models: root.favorite-models;
+                rating-list: root.rating-list;
                 error: root.settings-error;
                 status: root.settings-status;
+                toggle-favorite(name) => { root.toggle-favorite(name); }
                 theme-id <=> root.theme-id;
                 lang-en <=> root.lang-en;
                 opt-auto-scroll <=> root.opt-auto-scroll;
@@ -4659,6 +5817,7 @@ export component AppWindow inherits Window {
                 feat-projects <=> root.feat-projects;
                 feat-groups <=> root.feat-groups;
                 feat-assistant <=> root.feat-assistant;
+                feat-compare <=> root.feat-compare;
                 gen-temperature-text <=> root.gen-temperature-text;
                 gen-streaming <=> root.gen-streaming;
                 gen-hashing <=> root.gen-hashing;
