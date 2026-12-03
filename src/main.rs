@@ -4289,13 +4289,6 @@ fn main() -> Result<(), slint::PlatformError> {
             ui.set_status(trs("Файл слишком большой (максимум 512 КБ)", "File is too large (max 512 KB)").into());
             return;
         }
-        let content = match std::fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => {
-                ui.set_status(trs("Не удалось прочитать файл как текст", "Cannot read the file as text").into());
-                return;
-            }
-        };
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -4304,16 +4297,39 @@ fn main() -> Result<(), slint::PlatformError> {
             .extension()
             .map(|e| e.to_string_lossy().to_string())
             .unwrap_or_default();
+        let size_kb = (meta.len() / 1024).max(1);
         let mut draft = ui.get_draft_text().to_string();
         if !draft.is_empty() {
             draft.push_str("\n\n");
         }
-        draft.push_str(&format!("[Файл: {name}]\n```{ext}\n{content}\n```"));
-        ui.set_draft_text(draft.into());
-        let size_kb = meta.len() / 1024;
-        ui.set_status(
-            trf("Файл добавлен: {} ({} КБ)", "File attached: {} ({} KB)", &[&name, &size_kb]).into(),
-        );
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                draft.push_str(&format!("[Файл: {name}]\n```{ext}\n{content}\n```"));
+                ui.set_draft_text(draft.into());
+                ui.set_status(
+                    trf(
+                        "Файл добавлен: {} ({} КБ)",
+                        "File attached: {} ({} KB)",
+                        &[&name, &size_kb],
+                    )
+                    .into(),
+                );
+            }
+            Err(_) => {
+                draft.push_str(&format!(
+                    "[Файл: {name} — бинарный, {size_kb} КБ, содержимое не вставлено]"
+                ));
+                ui.set_draft_text(draft.into());
+                ui.set_status(
+                    trf(
+                        "Файл бинарный — вставлен только заголовок: {} ({} КБ)",
+                        "Binary file — only the header was inserted: {} ({} KB)",
+                        &[&name, &size_kb],
+                    )
+                    .into(),
+                );
+            }
+        }
     });
 
     let ui_weak = ui.as_weak();
