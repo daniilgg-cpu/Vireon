@@ -295,6 +295,10 @@ export global L10n {
         if (s == "модели не выбраны") { return "no models selected"; }
         if (s == "Выбрать модели") { return "Select models"; }
         if (s == "Очистить") { return "Clear"; }
+        if (s == "А лучше") { return "A is better"; }
+        if (s == "В лучше") { return "B is better"; }
+        if (s == "Оба хорошие") { return "Both good"; }
+        if (s == "Оба плохие") { return "Both bad"; }
         if (s == "Запрос") { return "Request"; }
         if (s == "Отправьте запрос, чтобы увидеть ответ") { return "Send a request to see the answer"; }
         if (s == "Выберите модели и отправьте один запрос — ответы появятся рядом") { return "Select models and send one request — the answers will appear side by side"; }
@@ -3509,7 +3513,10 @@ component CompareView inherits Rectangle {
     in property <string> compare-slot0: "";
     in property <string> compare-slot1: "";
     in property <int> selected-count: 0;
+    in property <int> verdict: -1;
+    in property <bool> answered: false;
     callback compare-pick-model(int /* slot 0|1 */, int /* index in compare-models */);
+    callback compare-verdict(int /* 0 = A better, 1 = both good, 2 = both bad, 3 = B better */);
     callback attach-file() -> string;
     callback compare-send(string /* text */);
     callback compare-clear;
@@ -3700,6 +3707,128 @@ component CompareView inherits Rectangle {
 
                         Rectangle { horizontal-stretch: 1; }
                     }
+                }
+            }
+        }
+
+        // Выбор лучшего ответа
+        HorizontalLayout {
+            padding-top: 8px;
+            padding-bottom: 2px;
+            alignment: center;
+            spacing: 8px;
+            visible: root.answered && !root.compare-busy
+                && root.compare-slot0 != "" && root.compare-slot1 != "";
+
+            Rectangle {
+                width: 118px;
+                height: 30px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.verdict == 0 ? Theme.copper : (v0-touch.has-hover ? Theme.copper : Theme.menu-border);
+                background: root.verdict == 0 ? Theme.copper : (v0-touch.has-hover ? Theme.row-hover : Theme.row-bg);
+                animate background { duration: 140ms; }
+
+                v0-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.compare-verdict(0); }
+                }
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: "←  " + L10n.tr("А лучше");
+                    font-size: 11px;
+                    font-weight: 600;
+                    overflow: elide;
+                    color: root.verdict == 0 ? Theme.copper-btn-text : (v0-touch.has-hover ? Theme.text : Theme.text-dim);
+                    animate color { duration: 140ms; }
+                }
+            }
+
+            Rectangle {
+                width: 132px;
+                height: 30px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.verdict == 1 ? Theme.copper : (v1-touch.has-hover ? Theme.copper : Theme.menu-border);
+                background: root.verdict == 1 ? Theme.copper : (v1-touch.has-hover ? Theme.row-hover : Theme.row-bg);
+                animate background { duration: 140ms; }
+
+                v1-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.compare-verdict(1); }
+                }
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: L10n.tr("Оба хорошие");
+                    font-size: 11px;
+                    font-weight: 600;
+                    overflow: elide;
+                    color: root.verdict == 1 ? Theme.copper-btn-text : (v1-touch.has-hover ? Theme.text : Theme.text-dim);
+                    animate color { duration: 140ms; }
+                }
+            }
+
+            Rectangle {
+                width: 132px;
+                height: 30px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.verdict == 2 ? Theme.copper : (v2-touch.has-hover ? Theme.copper : Theme.menu-border);
+                background: root.verdict == 2 ? Theme.copper : (v2-touch.has-hover ? Theme.row-hover : Theme.row-bg);
+                animate background { duration: 140ms; }
+
+                v2-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.compare-verdict(2); }
+                }
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: L10n.tr("Оба плохие");
+                    font-size: 11px;
+                    font-weight: 600;
+                    overflow: elide;
+                    color: root.verdict == 2 ? Theme.copper-btn-text : (v2-touch.has-hover ? Theme.text : Theme.text-dim);
+                    animate color { duration: 140ms; }
+                }
+            }
+
+            Rectangle {
+                width: 118px;
+                height: 30px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: root.verdict == 3 ? Theme.copper : (v3-touch.has-hover ? Theme.copper : Theme.menu-border);
+                background: root.verdict == 3 ? Theme.copper : (v3-touch.has-hover ? Theme.row-hover : Theme.row-bg);
+                animate background { duration: 140ms; }
+
+                v3-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.compare-verdict(3); }
+                }
+
+                Text {
+                    width: 100%;
+                    height: 100%;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    text: L10n.tr("В лучше") + "  →";
+                    font-size: 11px;
+                    font-weight: 600;
+                    overflow: elide;
+                    color: root.verdict == 3 ? Theme.copper-btn-text : (v3-touch.has-hover ? Theme.text : Theme.text-dim);
+                    animate color { duration: 140ms; }
                 }
             }
         }
@@ -4551,6 +4680,9 @@ export component AppWindow inherits Window {
     in-out property <int> compare-selected-count: 0;
     in-out property <string> compare-slot0: "";
     in-out property <string> compare-slot1: "";
+    in-out property <int> compare-verdict: -1;
+    in-out property <bool> compare-answered: false;
+    callback compare-set-verdict(int /* 0 = A better, 1 = both good, 2 = both bad, 3 = B better */);
     in-out property <int> active-compare-index: -1;
     in-out property <[SidebarItem]> compare-chats;
     in-out property <bool> group-mode: false;
@@ -5326,7 +5458,10 @@ export component AppWindow inherits Window {
                 compare-slot0: root.compare-slot0;
                 compare-slot1: root.compare-slot1;
                 selected-count: root.compare-selected-count;
+                verdict: root.compare-verdict;
+                answered: root.compare-answered;
                 compare-pick-model(slot, i) => { root.compare-pick-model(slot, i); }
+                compare-verdict(v) => { root.compare-set-verdict(v); }
                 attach-file() => { root.pick-attach-file(); }
                 compare-send(text) => { root.compare-send(text); }
                 compare-clear => { root.compare-clear(); }
