@@ -2369,6 +2369,7 @@ struct AppSettings {
     model_prompts: std::collections::BTreeMap<String, PromptEntry>,
     models: Vec<StoredModel>,
     favorites: Vec<String>,
+    ratings: std::collections::BTreeMap<String, i32>,
 }
 
 impl Default for AppSettings {
@@ -2398,6 +2399,7 @@ impl Default for AppSettings {
             model_prompts: std::collections::BTreeMap::new(),
             models: Vec::new(),
             favorites: Vec::new(),
+            ratings: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -2654,6 +2656,18 @@ fn sort_models_by_favorite(models: &VecModel<ModelInfo>) {
     models.set_vec(rows);
 }
 
+fn refresh_ratings(ui: &AppWindow, models: &VecModel<ModelInfo>, settings: &AppSettings) {
+    let mut rows: Vec<RatingEntry> = models
+        .iter()
+        .map(|m| RatingEntry {
+            name: m.name.clone(),
+            rating: settings.ratings.get(m.name.as_str()).copied().unwrap_or(0),
+        })
+        .collect();
+    rows.sort_by(|a, b| b.rating.cmp(&a.rating));
+    ui.set_rating_list(ModelRc::from(Rc::new(VecModel::from(rows))));
+}
+
 fn refresh_favorites(ui: &AppWindow, models: &VecModel<ModelInfo>, settings: &AppSettings) {
     let known: Vec<String> = models.iter().map(|m| m.name.to_string()).collect();
     let rows: Vec<slint::SharedString> = settings
@@ -2709,6 +2723,7 @@ fn save_settings(s: &AppSettings) {
             }))
             .collect::<Vec<serde_json::Value>>(),
         "favorites": s.favorites,
+        "ratings": s.ratings,
     });
     let _ = std::fs::write(&path, doc.to_string());
 }
@@ -2894,6 +2909,15 @@ fn load_settings() -> AppSettings {
             .map(|a| {
                 a.iter()
                     .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ratings: doc
+            .get("ratings")
+            .and_then(|t| t.as_object())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_i64().map(|n| (k.clone(), n as i32)))
                     .collect()
             })
             .unwrap_or_default(),
@@ -3492,6 +3516,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_amp_visible(s.amp_visible);
         ui.set_amp_stream(s.amp_streaming);
         refresh_favorites(&ui, &models, &s);
+        refresh_ratings(&ui, &models, &s);
         ui.set_compare_models(ModelRc::from(Rc::new(VecModel::<CompareModel>::default())));
     }
     if !ui.get_opt_open_last() {
@@ -4704,9 +4729,14 @@ fn main() -> Result<(), slint::PlatformError> {
     let ui_weak = ui.as_weak();
     let compares_verdict = compares.clone();
     let active_compare_verdict = active_compare.clone();
+    let settings_verdict = app_settings.clone();
+    let models_verdict = models.clone();
     ui.on_compare_set_verdict(move |verdict| {
         let ui = ui_weak.upgrade().unwrap();
-        if ui.get_compare_busy() || !(0..=3).contains(&verdict) {
+        if ui.get_compare_busy()
+            || !ui.get_compare_answered()
+            || !(0..=3).contains(&verdict)
+        {
             return;
         }
         let prev = ui.get_compare_verdict();
@@ -4720,6 +4750,38 @@ fn main() -> Result<(), slint::PlatformError> {
                 save_compares(&cs);
             }
         }
+        let name_a = ui.get_compare_slot0().to_string();
+        let name_b = ui.get_compare_slot1().to_string();
+        if name_a.is_empty()
+            || name_b.is_empty()
+            || name_a == name_b
+        {
+            return;
+        }
+        let undo = match prev {
+            0 => (-1, 1),
+            1 => (-1, -1),
+            2 => (1, 1),
+            3 => (1, -1),
+            _ => (0, 0),
+        };
+        let apply = match next {
+            0 => (1, -1),
+            1 => (1, 1),
+            2 => (-1, -1),
+            3 => (-1, 1),
+            _ => (0, 0),
+        };
+        let d0 = undo.0 + apply.0;
+        let d1 = undo.1 + apply.1;
+        if d0 == 0 && d1 == 0 {
+            return;
+        }
+        let mut st = settings_verdict.lock().unwrap();
+        *st.ratings.entry(name_a).or_insert(0) += d0;
+        *st.ratings.entry(name_b).or_insert(0) += d1;
+        save_settings(&st);
+        refresh_ratings(&ui, &models_verdict, &st);
     });
 
     let ui_weak = ui.as_weak();

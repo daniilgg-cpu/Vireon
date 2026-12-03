@@ -54,6 +54,11 @@ export struct SidebarItem {
     active: bool,
 }
 
+export struct RatingEntry {
+    name: string,
+    rating: int,
+}
+
 export struct GroupMemberInfo {
     id: string,
     name: string,
@@ -299,6 +304,9 @@ export global L10n {
         if (s == "В лучше") { return "B is better"; }
         if (s == "Оба хорошие") { return "Both good"; }
         if (s == "Оба плохие") { return "Both bad"; }
+        if (s == "Рейтинг") { return "Rating"; }
+        if (s == "Рейтинг моделей по вашим оценкам в сравнении") { return "Model ratings from your comparison verdicts"; }
+        if (s == "Пока нет оценок — сравните две модели и выберите лучшую") { return "No ratings yet — compare two models and pick the better one"; }
         if (s == "Запрос") { return "Request"; }
         if (s == "Отправьте запрос, чтобы увидеть ответ") { return "Send a request to see the answer"; }
         if (s == "Выберите модели и отправьте один запрос — ответы появятся рядом") { return "Select models and send one request — the answers will appear side by side"; }
@@ -1766,6 +1774,7 @@ component NavItem inherits Rectangle {
 component SettingsView inherits Rectangle {
     in property <[ModelInfo]> connected-models;
     in property <[string]> favorite-models;
+    in property <[RatingEntry]> rating-list;
     in property <string> error;
     in property <string> status;
     callback toggle-favorite(string /* name */);
@@ -1854,6 +1863,7 @@ component SettingsView inherits Rectangle {
                 : root.page == "assistant" ? L10n.tr("Ассистент")
                 : root.page == "amp" ? L10n.tr("Усилитель промптов")
                 : root.page == "chatgen" ? L10n.tr("Чат и генерация")
+                : root.page == "rating" ? L10n.tr("Рейтинг")
                 : L10n.tr("Модели");
             font-size: 22px;
             font-weight: 800;
@@ -1871,6 +1881,7 @@ component SettingsView inherits Rectangle {
                 : root.page == "assistant" ? L10n.tr("Настройки системного помощника")
                 : root.page == "amp" ? L10n.tr("Улучшение промптов перед отправкой модели")
                 : root.page == "chatgen" ? L10n.tr("Параметры генерации ответов")
+                : root.page == "rating" ? L10n.tr("Рейтинг моделей по вашим оценкам в сравнении")
                 : L10n.tr("Подключение AI-моделей (OpenAI-совместимый API)");
             font-size: 12.5px;
             color: Theme.text-dim;
@@ -3152,6 +3163,69 @@ component SettingsView inherits Rectangle {
         }
 
         // ===== Страница «Ассистент» =====
+        // ===== Страница «Рейтинг» =====
+        if root.page == "rating": Rectangle {
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.stroke-soft;
+            background: Theme.card;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.35);
+            drop-shadow-offset-y: 3px;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 8px;
+
+                if root.rating-list.length == 0: Text {
+                    text: L10n.tr("Пока нет оценок — сравните две модели и выберите лучшую");
+                    font-size: 11.5px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+
+                for r in root.rating-list: Rectangle {
+                    height: 36px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.row-bg;
+
+                    Text {
+                        x: 12px;
+                        width: parent.width - 96px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: r.name;
+                        font-size: 12px;
+                        font-weight: 600;
+                        overflow: elide;
+                        color: Theme.text;
+                    }
+
+                    Rectangle {
+                        x: parent.width - 78px;
+                        y: (parent.height - 24px) / 2;
+                        width: 66px;
+                        height: 24px;
+                        border-radius: 8px;
+                        background: r.rating > 0 ? Theme.copper : (r.rating < 0 ? Theme.del-hover-bg : Theme.row-hover);
+
+                        Text {
+                            width: 100%;
+                            height: 100%;
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                            text: r.rating > 0 ? "+" + r.rating : r.rating;
+                            font-size: 11px;
+                            font-weight: 700;
+                            color: r.rating > 0 ? Theme.copper-btn-text : (r.rating < 0 ? Theme.error : Theme.text-dim);
+                        }
+                    }
+                }
+            }
+        }
+
         if root.page == "assistant": Rectangle {
             border-radius: 14px;
             border-width: 1px;
@@ -4685,6 +4759,7 @@ export component AppWindow inherits Window {
     callback compare-set-verdict(int /* 0 = A better, 1 = both good, 2 = both bad, 3 = B better */);
     in-out property <int> active-compare-index: -1;
     in-out property <[SidebarItem]> compare-chats;
+    in-out property <[RatingEntry]> rating-list;
     in-out property <bool> group-mode: false;
     in-out property <int> active-group-index: -1;
     in-out property <[GroupMsg]> group-history;
@@ -5367,6 +5442,12 @@ export component AppWindow inherits Window {
                     }
                     NavItem {
                         vertical-stretch: 0;
+                        label: L10n.tr("Рейтинг");
+                        active: root.settings-page == "rating";
+                        open => { root.settings-page = "rating"; }
+                    }
+                    NavItem {
+                        vertical-stretch: 0;
                         label: L10n.tr("Системный промпт");
                         active: root.settings-page == "prompt";
                         open => { root.settings-page = "prompt"; }
@@ -5488,6 +5569,7 @@ export component AppWindow inherits Window {
                 page: root.settings-page;
                 connected-models: root.connected-models;
                 favorite-models: root.favorite-models;
+                rating-list: root.rating-list;
                 error: root.settings-error;
                 status: root.settings-status;
                 toggle-favorite(name) => { root.toggle-favorite(name); }
