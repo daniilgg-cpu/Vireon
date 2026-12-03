@@ -59,6 +59,18 @@ export struct RatingEntry {
     rating: int,
 }
 
+export struct CatalogEntry {
+    name: string,
+    description: string,
+    sizes: string,
+    pulls: string,
+}
+
+export struct InstalledModel {
+    name: string,
+    size: string,
+}
+
 export struct GroupMemberInfo {
     id: string,
     name: string,
@@ -167,6 +179,24 @@ export global L10n {
         if (s == "Новый чат") { return "New chat"; }
         if (s == "Настройки") { return "Settings"; }
         if (s == "К чатам") { return "Back to chats"; }
+        if (s == "Локальные модели") { return "Local models"; }
+        if (s == "Модели, установленные в Ollama, и каталог для скачивания новых") { return "Models installed in Ollama and a catalog to download new ones"; }
+        if (s == "Адрес Ollama") { return "Ollama address"; }
+        if (s == "http://localhost:11434") { return "http://localhost:11434"; }
+        if (s == "Обновить") { return "Refresh"; }
+        if (s == "Установлено") { return "Installed"; }
+        if (s == "Пока ничего не установлено — установите модель из каталога ниже") { return "Nothing installed yet — install a model from the catalog below"; }
+        if (s == "Удалить") { return "Delete"; }
+        if (s == "Каталог ollama.com") { return "ollama.com catalog"; }
+        if (s == "Поиск моделей...") { return "Search models..."; }
+        if (s == "Найти") { return "Search"; }
+        if (s == "Загрузка каталога...") { return "Loading catalog..."; }
+        if (s == "Каталог не загружен — нажмите «Найти» для поиска или обновите") { return "Catalog not loaded — press “Search” or refresh"; }
+        if (s == "Ничего не найдено") { return "Nothing found"; }
+        if (s == "Установить") { return "Install"; }
+        if (s == "Установка") { return "Installing"; }
+        if (s == "Загрузка модели...") { return "Downloading model..."; }
+        if (s == "моделей") { return "models"; }
         if (s == "Общее") { return "General"; }
         if (s == "Тема оформления") { return "Theme"; }
         if (s == "Язык интерфейса") { return "Language"; }
@@ -1936,6 +1966,8 @@ component SettingsView inherits Rectangle {
     in property <[ModelInfo]> connected-models;
     in property <[string]> favorite-models;
     in property <[RatingEntry]> rating-list;
+    in property <[InstalledModel]> installed-list;
+    in property <[CatalogEntry]> catalog-list;
     in property <string> error;
     in property <string> status;
     callback toggle-favorite(string /* name */);
@@ -1971,6 +2003,19 @@ component SettingsView inherits Rectangle {
     in-out property <bool> amp-visible: false;
     in-out property <bool> amp-stream: false;
     in-out property <string> voice-model: "";
+    in-out property <string> local-ollama-url;
+    in-out property <string> local-search;
+    in-out property <string> local-error;
+    in-out property <bool> local-busy: false;
+    in-out property <bool> pull-active: false;
+    in-out property <string> pull-model: "";
+    in-out property <string> pull-status: "";
+    in-out property <float> pull-percent: 0.0;
+    callback local-open();
+    callback local-refresh();
+    callback local-search-catalog();
+    callback local-pull(string /* model */);
+    callback local-remove(string /* name */);
     callback add-model(string /* name */, string /* id */, string /* url */, string /* key */, string /* power */);
     callback assistant-model-changed(string /* name */);
     callback voice-changed(string /* model */);
@@ -2028,6 +2073,7 @@ component SettingsView inherits Rectangle {
                 : root.page == "amp" ? L10n.tr("Усилитель промптов")
                 : root.page == "chatgen" ? L10n.tr("Чат и генерация")
                 : root.page == "rating" ? L10n.tr("Рейтинг")
+                : root.page == "localmodels" ? L10n.tr("Локальные модели")
                 : L10n.tr("Модели");
             font-size: 22px;
             font-weight: 800;
@@ -2046,6 +2092,7 @@ component SettingsView inherits Rectangle {
                 : root.page == "amp" ? L10n.tr("Улучшение промптов перед отправкой модели")
                 : root.page == "chatgen" ? L10n.tr("Параметры генерации ответов")
                 : root.page == "rating" ? L10n.tr("Рейтинг моделей по вашим оценкам в сравнении")
+                : root.page == "localmodels" ? L10n.tr("Модели, установленные в Ollama, и каталог для скачивания новых")
                 : L10n.tr("Подключение AI-моделей (OpenAI-совместимый API)");
             font-size: 12.5px;
             color: Theme.text-dim;
@@ -3441,6 +3488,267 @@ component SettingsView inherits Rectangle {
                             font-size: 11px;
                             font-weight: 700;
                             color: r.rating > 0 ? Theme.copper-btn-text : (r.rating < 0 ? Theme.error : Theme.text-dim);
+                        }
+                    }
+                }
+            }
+        }
+
+        // ===== Страница «Локальные модели» =====
+        if root.page == "localmodels": Rectangle {
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.stroke-soft;
+            background: Theme.card;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.35);
+            drop-shadow-offset-y: 3px;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+
+                Text {
+                    text: L10n.tr("Адрес Ollama");
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.copper-light;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    FieldInput {
+                        horizontal-stretch: 1;
+                        placeholder: L10n.tr("http://localhost:11434");
+                        text <=> root.local-ollama-url;
+                    }
+
+                    CopperButton {
+                        label: L10n.tr("Обновить");
+                        clicked => { root.local-refresh(); }
+                    }
+                }
+
+                if root.local-error != "": Text {
+                    text: root.local-error;
+                    font-size: 11px;
+                    color: Theme.error;
+                    wrap: word-wrap;
+                }
+
+                Rectangle { height: 4px; }
+
+                Text {
+                    text: L10n.tr("Установлено");
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.copper-light;
+                }
+
+                if root.installed-list.length == 0: Text {
+                    text: L10n.tr("Пока ничего не установлено — установите модель из каталога ниже");
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+
+                for m in root.installed-list: Rectangle {
+                    height: 36px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.row-bg;
+
+                    Text {
+                        x: 12px;
+                        width: parent.width - 190px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        text: m.name;
+                        font-size: 12px;
+                        font-weight: 600;
+                        overflow: elide;
+                        color: Theme.text;
+                    }
+
+                    Text {
+                        x: parent.width - 175px;
+                        width: 100px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        text: m.size;
+                        font-size: 10.5px;
+                        color: Theme.text-dim;
+                    }
+
+                    lm-del := TouchArea {
+                        x: parent.width - 60px;
+                        width: 24px;
+                        height: 24px;
+                        y: (parent.height - 24px) / 2;
+                        mouse-cursor: pointer;
+                        clicked => { root.local-remove(m.name); }
+                    }
+
+                    Text {
+                        x: parent.width - 60px;
+                        width: 24px;
+                        height: 24px;
+                        y: (parent.height - 24px) / 2;
+                        vertical-alignment: center;
+                        horizontal-alignment: center;
+                        text: "\u{2715}";
+                        font-size: 11px;
+                        color: lm-del.has-hover ? Theme.error : Theme.text-dim;
+                        animate color { duration: 140ms; }
+                    }
+                }
+
+                Rectangle { height: 4px; }
+
+                Text {
+                    text: L10n.tr("Каталог ollama.com");
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.copper-light;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+
+                    FieldInput {
+                        horizontal-stretch: 1;
+                        placeholder: L10n.tr("Поиск моделей...");
+                        text <=> root.local-search;
+                    }
+
+                    CopperButton {
+                        label: L10n.tr("Найти");
+                        clicked => { root.local-search-catalog(); }
+                    }
+                }
+
+                if root.local-busy: Text {
+                    text: L10n.tr("Загрузка каталога...");
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                }
+
+                if !root.local-busy && root.catalog-list.length == 0: Text {
+                    text: L10n.tr("Каталог не загружен — нажмите «Найти» для поиска или обновите");
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+
+                if !root.local-busy && root.catalog-list.length == 1 && root.catalog-list[0].name == "": Text {
+                    text: L10n.tr("Ничего не найдено");
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                }
+
+                for c in root.catalog-list: Rectangle {
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.row-bg;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 4px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                vertical-alignment: center;
+                                text: c.name;
+                                font-size: 12.5px;
+                                font-weight: 700;
+                                color: Theme.copper-light;
+                            }
+                            if c.pulls != "": Text {
+                                vertical-alignment: center;
+                                text: "\u{2193} " + c.pulls;
+                                font-size: 10.5px;
+                                color: Theme.text-faint;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            CopperButton {
+                                label: L10n.tr("Установить");
+                                clicked => { root.local-pull(c.name); }
+                            }
+                        }
+
+                        if c.description != "": Text {
+                            text: c.description;
+                            font-size: 10.5px;
+                            color: Theme.text-dim;
+                            wrap: word-wrap;
+                            overflow: elide;
+                        }
+
+                        if c.sizes != "": Text {
+                            text: c.sizes;
+                            font-size: 10px;
+                            color: Theme.text-faint;
+                            overflow: elide;
+                        }
+                    }
+                }
+
+                if root.pull-active: Rectangle {
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: Theme.copper;
+                    background: Theme.row-bg;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: L10n.tr("Установка") + ": " + root.pull-model;
+                                font-size: 11.5px;
+                                font-weight: 700;
+                                color: Theme.copper-light;
+                                overflow: elide;
+                                width: parent.width - 60px;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            if root.pull-percent >= 0: Text {
+                                text: Math.round(root.pull-percent) + "%";
+                                font-size: 11px;
+                                font-weight: 700;
+                                color: Theme.text;
+                            }
+                        }
+
+                        Rectangle {
+                            height: 6px;
+                            border-radius: 3px;
+                            background: Theme.stroke-soft;
+
+                            Rectangle {
+                                x: 0;
+                                y: 0;
+                                height: parent.height;
+                                width: parent.width * Math.max(root.pull-percent, 0) / 100;
+                                border-radius: 3px;
+                                background: Theme.copper;
+                            }
+                        }
+
+                        Text {
+                            text: root.pull-status;
+                            font-size: 10.5px;
+                            color: Theme.text-dim;
+                            overflow: elide;
                         }
                     }
                 }
@@ -4987,6 +5295,21 @@ export component AppWindow inherits Window {
     in-out property <int> active-compare-index: -1;
     in-out property <[SidebarItem]> compare-chats;
     in-out property <[RatingEntry]> rating-list;
+    in-out property <[InstalledModel]> installed-list;
+    in-out property <[CatalogEntry]> catalog-list;
+    in-out property <string> local-ollama-url: "http://localhost:11434";
+    in-out property <string> local-search: "";
+    in-out property <string> local-error: "";
+    in-out property <bool> local-busy: false;
+    in-out property <bool> pull-active: false;
+    in-out property <string> pull-model: "";
+    in-out property <string> pull-status: "";
+    in-out property <float> pull-percent: 0.0;
+    callback local-open();
+    callback local-refresh();
+    callback local-search-catalog();
+    callback local-pull(string);
+    callback local-remove(string);
     in-out property <bool> group-mode: false;
     in-out property <int> active-group-index: -1;
     in-out property <[GroupMsg]> group-history;
@@ -5682,6 +6005,12 @@ export component AppWindow inherits Window {
                     }
                     NavItem {
                         vertical-stretch: 0;
+                        label: L10n.tr("Локальные модели");
+                        active: root.settings-page == "localmodels";
+                        open => { root.settings-page = "localmodels"; root.local-open(); }
+                    }
+                    NavItem {
+                        vertical-stretch: 0;
                         label: L10n.tr("Рейтинг");
                         active: root.settings-page == "rating";
                         open => { root.settings-page = "rating"; }
@@ -5816,6 +6145,21 @@ export component AppWindow inherits Window {
                 connected-models: root.connected-models;
                 favorite-models: root.favorite-models;
                 rating-list: root.rating-list;
+                installed-list <=> root.installed-list;
+                catalog-list <=> root.catalog-list;
+                local-ollama-url <=> root.local-ollama-url;
+                local-search <=> root.local-search;
+                local-error <=> root.local-error;
+                local-busy <=> root.local-busy;
+                pull-active <=> root.pull-active;
+                pull-model <=> root.pull-model;
+                pull-status <=> root.pull-status;
+                pull-percent <=> root.pull-percent;
+                local-open() => { root.local-open(); }
+                local-refresh() => { root.local-refresh(); }
+                local-search-catalog() => { root.local-search-catalog(); }
+                local-pull(name) => { root.local-pull(name); }
+                local-remove(name) => { root.local-remove(name); }
                 error: root.settings-error;
                 status: root.settings-status;
                 toggle-favorite(name) => { root.toggle-favorite(name); }

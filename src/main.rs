@@ -1,7 +1,7 @@
 slint::include_modules!();
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use std::io::{BufRead, Read, Write};
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
@@ -2104,6 +2104,215 @@ fn is_local_url(url: &str) -> bool {
     host.ends_with(".local") || host.ends_with(".lan")
 }
 
+fn ollama_base(url: &str) -> String {
+    let mut u = url.trim().trim_end_matches('/').to_string();
+    if u.is_empty() {
+        u = "http://localhost:11434".to_string();
+    }
+    if !u.contains("://") {
+        u = format!("http://{u}");
+    }
+    u
+}
+
+fn fetch_ollama_tags(base: &str) -> Result<Vec<InstalledModel>, String> {
+    let resp = ureq::get(&format!("{base}/api/tags"))
+        .timeout(Duration::from_secs(10))
+        .call()
+        .map_err(|e| format!("Ollama недоступен: {e}"))?;
+    let doc: serde_json::Value = resp
+        .into_json()
+        .map_err(|e| format!("Некорректный ответ Ollama: {e}"))?;
+    let mut out = Vec::new();
+    if let Some(arr) = doc.get("models").and_then(|m| m.as_array()) {
+        for m in arr {
+            let name = m
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let size = m.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            out.push(InstalledModel {
+                name: name.into(),
+                size: if size > 0 {
+                    human_size(size).into()
+                } else {
+                    "".into()
+                },
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn ollama_delete(base: &str, name: &str) -> Result<(), String> {
+    ureq::delete(&format!("{base}/api/delete"))
+        .timeout(Duration::from_secs(15))
+        .send_json(serde_json::json!({ "name": name }))
+        .map_err(|e| format!("Не удалось удалить модель: {e}"))?;
+    Ok(())
+}
+
+fn ollama_pull(
+    base: &str,
+    model: &str,
+    progress: &mut dyn FnMut(&str, f32),
+) -> Result<(), String> {
+    let resp = ureq::post(&format!("{base}/api/pull"))
+        .timeout(Duration::from_secs(600))
+        .send_json(serde_json::json!({ "model": model, "stream": true }))
+        .map_err(|e| format!("Не удалось начать загрузку: {e}"))?;
+    let reader = std::io::BufReader::new(resp.into_reader());
+    for line in std::io::BufRead::lines(reader) {
+        let line = line.map_err(|e| format!("Обрыв соединения с Ollama: {e}"))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let doc: serde_json::Value = serde_json::from_str(&line)
+            .map_err(|_| format!("Некорректный ответ Ollama: {line}"))?;
+        if let Some(err) = doc.get("error").and_then(|v| v.as_str()) {
+            return Err(err.to_string());
+        }
+        let status = doc
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let total = doc.get("total").and_then(|v| v.as_u64());
+        let completed = doc.get("completed").and_then(|v| v.as_u64());
+        let percent = match (total, completed) {
+            (Some(t), Some(c)) if t > 0 => (c as f32 / t as f32) * 100.0,
+            _ => -1.0,
+        };
+        if status == "success" {
+            progress("Завершено", 100.0);
+            return Ok(());
+        }
+        progress(&status, percent);
+    }
+    Ok(())
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn html_decode(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&#x27;", "'")
+        .replace("&#39;", "'")
+        .replace("&quot;", "\"")
+        .replace("&nbsp;", " ")
+}
+
+fn html_text_after(html: &str, marker: &str) -> Option<String> {
+    let p = html.find(marker)?;
+    let rest = &html[p + marker.len()..];
+    let gt = rest.find('>')?;
+    let after = &rest[gt + 1..];
+    let lt = after.find('<')?;
+    let text = after[..lt].trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(html_decode(text))
+    }
+}
+
+fn html_texts_all(html: &str, marker: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(p) = rest.find(marker) {
+        let after = &rest[p + marker.len()..];
+        let Some(gt) = after.find('>') else {
+            break;
+        };
+        let after = &after[gt + 1..];
+        let Some(lt) = after.find('<') else {
+            break;
+        };
+        let text = after[..lt].trim();
+        if !text.is_empty() {
+            out.push(html_decode(text));
+        }
+        rest = &after[lt..];
+    }
+    out
+}
+
+fn parse_catalog(html: &str) -> Vec<CatalogEntry> {
+    let mut out = Vec::new();
+    let mut rest = html;
+    while let Some(p) = rest.find("<li ") {
+        let end = rest[p..].find("</li>").map(|e| p + e).unwrap_or(rest.len());
+        let li = &rest[p..end];
+        if let Some(q) = li.find("href=\"/library/") {
+            let seg = &li[q + 15..];
+            let name = seg.split('"').next().unwrap_or("").to_string();
+            if !name.is_empty() {
+                let description =
+                    html_text_after(li, "max-w-lg break-words").unwrap_or_default();
+                let sizes = html_texts_all(li, "text-blue-600 sm:text-[13px]\">").join(" \u{b7} ");
+                let pulls = li
+                    .find("Pulls</span>")
+                    .and_then(|pp| {
+                        let before = &li[..pp];
+                        let q2 = before.rfind("<span >")?;
+                        let r2 = &before[q2 + 7..];
+                        let lt = r2.find('<')?;
+                        Some(r2[..lt].trim().to_string())
+                    })
+                    .unwrap_or_default();
+                out.push(CatalogEntry {
+                    name: name.into(),
+                    description: description.into(),
+                    sizes: sizes.into(),
+                    pulls: pulls.into(),
+                });
+            }
+        }
+        if end >= rest.len() {
+            break;
+        }
+        rest = &rest[end..];
+    }
+    out
+}
+
+fn fetch_catalog(query: &str) -> Result<Vec<CatalogEntry>, String> {
+    let url = if query.trim().is_empty() {
+        "https://ollama.com/library".to_string()
+    } else {
+        format!(
+            "https://ollama.com/search?q={}",
+            percent_encode(query.trim())
+        )
+    };
+    let resp = ureq::get(&url)
+        .set("User-Agent", "Mozilla/5.0 (Vireon)")
+        .timeout(Duration::from_secs(20))
+        .call()
+        .map_err(|e| format!("Не удалось открыть каталог ollama.com: {e}"))?;
+    let html = resp
+        .into_string()
+        .map_err(|e| format!("Не удалось прочитать каталог: {e}"))?;
+    Ok(parse_catalog(&html))
+}
+
 fn refresh_sidebar(
     ui: &AppWindow,
     projects: &[Project],
@@ -2878,6 +3087,7 @@ struct AppSettings {
     amp_visible: bool,
     amp_streaming: bool,
     voice_model: String,
+    ollama_url: String,
     sys_default: PromptEntry,
     model_prompts: std::collections::BTreeMap<String, PromptEntry>,
     models: Vec<StoredModel>,
@@ -2906,6 +3116,7 @@ impl Default for AppSettings {
             amp_visible: false,
             amp_streaming: false,
             voice_model: "whisper-1".to_string(),
+            ollama_url: "http://localhost:11434".to_string(),
             sys_default: PromptEntry {
                 enabled: false,
                 text: String::new(),
@@ -3260,6 +3471,7 @@ fn save_settings(s: &AppSettings) {
         "amp_visible": s.amp_visible,
         "amp_streaming": s.amp_streaming,
         "voice_model": s.voice_model,
+        "ollama_url": s.ollama_url,
         "sys_default": prompts(&s.sys_default),
         "model_prompts": s
             .model_prompts
@@ -3469,6 +3681,20 @@ fn load_settings() -> AppSettings {
                 "whisper-1".to_string()
             } else {
                 m
+            }
+        },
+        ollama_url: {
+            let u = doc
+                .get("ollama_url")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches('/')
+                .to_string();
+            if u.is_empty() {
+                "http://localhost:11434".to_string()
+            } else {
+                u
             }
         },
         sys_default: load_prompt(doc.get("sys_default")),
@@ -5354,6 +5580,166 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             });
+        });
+    });
+
+    let ui_local = ui.as_weak();
+    let settings_local = app_settings.clone();
+    ui.on_local_open(move || {
+        let ui = ui_local.upgrade().unwrap();
+        let url = settings_local.lock().unwrap().ollama_url.clone();
+        ui.set_local_ollama_url(url.into());
+        ui.invoke_local_refresh();
+        ui.invoke_local_search_catalog();
+    });
+
+    let ui_local = ui.as_weak();
+    let settings_local = app_settings.clone();
+    ui.on_local_refresh(move || {
+        let ui = ui_local.upgrade().unwrap();
+        let base = ollama_base(&ui.get_local_ollama_url());
+        {
+            let mut st = settings_local.lock().unwrap();
+            if st.ollama_url != base {
+                st.ollama_url = base.clone();
+                save_settings(&st);
+            }
+        }
+        ui.set_local_error("".into());
+        let ui_weak = ui.as_weak();
+        thread::spawn(move || {
+            let result = fetch_ollama_tags(&base);
+            slint::invoke_from_event_loop(move || {
+                let ui = ui_weak.upgrade().unwrap();
+                match result {
+                    Ok(list) => {
+                        ui.set_installed_list(Rc::new(VecModel::from(list)).into());
+                        ui.set_local_error("".into());
+                    }
+                    Err(e) => {
+                        ui.set_installed_list(Rc::new(VecModel::<InstalledModel>::from(vec![])).into());
+                        ui.set_local_error(e.into());
+                    }
+                }
+            })
+            .ok();
+        });
+    });
+
+    let ui_local = ui.as_weak();
+    ui.on_local_search_catalog(move || {
+        let ui = ui_local.upgrade().unwrap();
+        let query = ui.get_local_search().to_string();
+        ui.set_local_busy(true);
+        let ui_weak = ui.as_weak();
+        thread::spawn(move || {
+            let result = fetch_catalog(&query);
+            slint::invoke_from_event_loop(move || {
+                let ui = ui_weak.upgrade().unwrap();
+                match result {
+                    Ok(list) => {
+                        if list.is_empty() {
+                            ui.set_catalog_list(
+                                Rc::new(VecModel::from(vec![CatalogEntry {
+                                    name: "".into(),
+                                    description: "".into(),
+                                    sizes: "".into(),
+                                    pulls: "".into(),
+                                }]))
+                                .into(),
+                            );
+                        } else {
+                            ui.set_catalog_list(Rc::new(VecModel::from(list)).into());
+                        }
+                    }
+                    Err(e) => {
+                        ui.set_catalog_list(Rc::new(VecModel::<CatalogEntry>::from(vec![])).into());
+                        ui.set_local_error(e.into());
+                    }
+                }
+                ui.set_local_busy(false);
+            })
+            .ok();
+        });
+    });
+
+    let ui_local = ui.as_weak();
+    let settings_pull = app_settings.clone();
+    ui.on_local_pull(move |model| {
+        let ui = ui_local.upgrade().unwrap();
+        if ui.get_pull_active() {
+            return;
+        }
+        let model = model.trim().to_string();
+        if model.is_empty() {
+            return;
+        }
+        let base = ollama_base(&settings_pull.lock().unwrap().ollama_url);
+        ui.set_pull_active(true);
+        ui.set_pull_model(model.clone().into());
+        ui.set_pull_status(trs("Подготовка...", "Preparing...").into());
+        ui.set_pull_percent(0.0);
+        let ui_weak = ui.as_weak();
+        thread::spawn(move || {
+            let last = Arc::new(Mutex::new((String::new(), -1i32)));
+            let result = ollama_pull(&base, &model, &mut |status: &str, percent: f32| {
+                let mut last = last.lock().unwrap();
+                let pct = percent.round() as i32;
+                if *status != last.0 || pct != last.1 {
+                    *last = (status.to_string(), pct);
+                    let status = status.to_string();
+                    let ui_weak = ui_weak.clone();
+                    slint::invoke_from_event_loop(move || {
+                        let ui = ui_weak.upgrade().unwrap();
+                        ui.set_pull_status(status.into());
+                        ui.set_pull_percent(percent);
+                    })
+                    .ok();
+                }
+            });
+            slint::invoke_from_event_loop(move || {
+                let ui = ui_weak.upgrade().unwrap();
+                ui.set_pull_active(false);
+                match result {
+                    Ok(()) => {
+                        ui.set_pull_status(trs("Готово", "Done").into());
+                        ui.set_pull_percent(100.0);
+                        ui.invoke_local_refresh();
+                    }
+                    Err(e) => {
+                        ui.set_pull_status("".into());
+                        ui.set_pull_percent(0.0);
+                        ui.set_local_error(e.into());
+                    }
+                }
+            })
+            .ok();
+        });
+    });
+
+    let ui_local = ui.as_weak();
+    let settings_del = app_settings.clone();
+    ui.on_local_remove(move |name| {
+        let ui = ui_local.upgrade().unwrap();
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let base = ollama_base(&settings_del.lock().unwrap().ollama_url);
+        let ui_weak = ui.as_weak();
+        thread::spawn(move || {
+            let result = ollama_delete(&base, &name).and_then(|_| fetch_ollama_tags(&base));
+            slint::invoke_from_event_loop(move || {
+                let ui = ui_weak.upgrade().unwrap();
+                match result {
+                    Ok(list) => {
+                        ui.set_installed_list(Rc::new(VecModel::from(list)).into());
+                        ui.set_local_error("".into());
+                    }
+                    Err(e) => ui.set_local_error(e.into()),
+                }
+            })
+            .ok();
         });
     });
 
