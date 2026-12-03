@@ -798,6 +798,36 @@ fn ask_dir_path() -> Option<PathBuf> {
     None
 }
 
+fn ask_open_file_path() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("zenity")
+        .args(["--file-selection", "--title=Прикрепить файл"])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+            return None;
+        }
+    }
+    if let Ok(out) = Command::new("kdialog")
+        .args([
+            "--getopenfilename",
+            std::env::var("HOME").unwrap_or_default().as_str(),
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    None
+}
+
 fn ask_save_path(fname: &str) -> Option<PathBuf> {
     let suggested = downloads_dir().join(fname);
     if let Ok(out) = Command::new("zenity")
@@ -2458,7 +2488,7 @@ fn sync_compare_models(ui: &AppWindow, models: &VecModel<ModelInfo>) {
     let count = rows.iter().filter(|r| r.selected).count();
     vm.set_vec(rows);
     ui.set_compare_selected_count(count as i32);
-    update_compare_chip(ui);
+    update_compare_slots(ui);
 }
 
 fn compare_title_from(prompt: &str) -> String {
@@ -2469,7 +2499,7 @@ fn compare_title_from(prompt: &str) -> String {
     t
 }
 
-fn update_compare_chip(ui: &AppWindow) {
+fn update_compare_slots(ui: &AppWindow) {
     let rc = ui.get_compare_models();
     let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
         return;
@@ -2479,7 +2509,8 @@ fn update_compare_chip(ui: &AppWindow) {
         .filter(|r| r.selected)
         .map(|r| r.name.to_string())
         .collect();
-    ui.set_compare_chip(names.join(" / ").into());
+    ui.set_compare_slot0(names.first().cloned().unwrap_or_default().into());
+    ui.set_compare_slot1(names.get(1).cloned().unwrap_or_default().into());
 }
 
 fn capture_compare_ui(ui: &AppWindow) -> (String, Vec<(String, i32, String)>) {
@@ -2543,7 +2574,7 @@ fn load_compare_into_ui(ui: &AppWindow, chat: &CompareChat, models: &VecModel<Mo
     ui.set_compare_prompt(chat.prompt.clone().into());
     let count = vm.iter().filter(|r| r.selected).count();
     ui.set_compare_selected_count(count as i32);
-    update_compare_chip(ui);
+    update_compare_slots(ui);
 }
 
 fn refresh_compare_list(ui: &AppWindow, chats: &[CompareChat]) {
@@ -2575,7 +2606,7 @@ fn reset_compare_view(ui: &AppWindow) {
     }
     ui.set_compare_prompt("".into());
     ui.set_compare_selected_count(0);
-    update_compare_chip(ui);
+    update_compare_slots(ui);
 }
 
 fn sort_models_by_favorite(models: &VecModel<ModelInfo>) {
@@ -3852,6 +3883,33 @@ fn main() -> Result<(), slint::PlatformError> {
         .map(|p| p.display().to_string())
         .unwrap_or_default()
         .into());
+    ui.on_pick_attach_file(move || {
+        let Some(path) = ask_open_file_path() else {
+            return "".into();
+        };
+        const MAX_ATTACH: u64 = 200 * 1024;
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_ATTACH {
+            return trf(
+                "\n\n[Файл «{}» слишком большой — максимум 200 КБ]",
+                "\n\n[File \"{}\" is too large — 200 KB max]",
+                &[&name],
+            )
+            .into();
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(content) => trf(
+                "\n\n[Файл: {}]\n{}",
+                "\n\n[File: {}]\n{}",
+                &[&name, &content],
+            )
+            .into(),
+            Err(_) => trs("\n\n[Не удалось прочитать файл]", "\n\n[Could not read the file]").into(),
+        }
+    });
     ui.on_wizard_advance(move || {
         let ui = ui_weak.upgrade().unwrap();
         let step = ui.get_wizard_step();
@@ -4402,7 +4460,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let ui_weak = ui.as_weak();
-    ui.on_compare_toggle_model(move |index| {
+    ui.on_compare_pick_model(move |slot, index| {
         let ui = ui_weak.upgrade().unwrap();
         if ui.get_compare_busy() {
             return;
@@ -4414,12 +4472,42 @@ fn main() -> Result<(), slint::PlatformError> {
         if index < 0 || index as usize >= vm.row_count() {
             return;
         }
-        let mut row = vm.row_data(index as usize).unwrap();
-        row.selected = !row.selected;
-        vm.set_row_data(index as usize, row);
+        let picked = vm
+            .row_data(index as usize)
+            .map(|r| r.name.to_string())
+            .unwrap_or_default();
+        let selected: Vec<String> = vm
+            .iter()
+            .filter(|r| r.selected)
+            .map(|r| r.name.to_string())
+            .collect();
+        let mut first = selected.first().cloned().unwrap_or_default();
+        let mut second = selected.get(1).cloned().unwrap_or_default();
+        if slot == 0 {
+            first = picked.clone();
+            if second == picked {
+                second.clear();
+            }
+        } else {
+            second = picked.clone();
+            if first == picked {
+                first.clear();
+            }
+        }
+        for i in 0..vm.row_count() {
+            if let Some(mut row) = vm.row_data(i) {
+                let name = row.name.to_string();
+                let now = name == first || name == second;
+                if row.selected != now {
+                    row.selected = now;
+                    vm.set_row_data(i, row);
+                }
+            }
+        }
+        ui.set_compare_slot0(first.into());
+        ui.set_compare_slot1(second.into());
         let count = vm.iter().filter(|r| r.selected).count();
         ui.set_compare_selected_count(count as i32);
-        update_compare_chip(&ui);
     });
 
     let ui_weak = ui.as_weak();
