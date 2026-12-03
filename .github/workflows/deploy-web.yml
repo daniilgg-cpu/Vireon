@@ -2,7 +2,7 @@ name: Web build and deploy
 
 on:
   push:
-    branches: [main, Web]
+    branches: [main, Web, vibe/web-wasm-fd1892]
   workflow_dispatch:
 
 permissions:
