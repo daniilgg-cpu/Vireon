@@ -1,10 +1,11 @@
 slint::include_modules!();
 
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use std::io::BufRead;
+use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -100,14 +101,29 @@ fn chat_request_body(
     cfg: &ModelCfg,
     messages: &[(String, String)],
     stream: bool,
+    images: &[(String, String)],
 ) -> serde_json::Value {
     let t = gen_temperature();
+    let mut msgs_json: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
+        .collect();
+    if !images.is_empty() {
+        if let Some(last) = msgs_json.iter_mut().rev().find(|m| m["role"] == "user") {
+            let text = last["content"].as_str().unwrap_or_default().to_string();
+            let mut parts = vec![serde_json::json!({"type": "text", "text": text})];
+            for (mime, b64) in images {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": {"url": format!("data:{mime};base64,{b64}")}
+                }));
+            }
+            last["content"] = serde_json::Value::Array(parts);
+        }
+    }
     let mut body = serde_json::json!({
         "model": cfg.id,
-        "messages": messages
-            .iter()
-            .map(|(role, content)| serde_json::json!({"role": role, "content": content}))
-            .collect::<Vec<_>>(),
+        "messages": msgs_json,
         "stream": stream
     });
     if t > 0.0 {
@@ -130,9 +146,13 @@ fn request_error(e: ureq::Error) -> String {
     }
 }
 
-fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String, String> {
+fn request_chat(
+    cfg: &ModelCfg,
+    messages: &[(String, String)],
+    images: &[(String, String)],
+) -> Result<String, String> {
     let hashing = GEN_HASHING.load(std::sync::atomic::Ordering::SeqCst);
-    let key = if hashing {
+    let key = if hashing && images.is_empty() {
         Some(cache_key(cfg, messages, gen_temperature()))
     } else {
         None
@@ -151,7 +171,7 @@ fn request_chat(cfg: &ModelCfg, messages: &[(String, String)]) -> Result<String,
         req = req.set("Authorization", &format!("Bearer {}", cfg.key));
     }
     let resp = req
-        .send_json(chat_request_body(cfg, messages, false))
+        .send_json(chat_request_body(cfg, messages, false, images))
         .map_err(request_error)?;
     let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
     let answer = v["choices"][0]["message"]["content"]
@@ -168,6 +188,7 @@ fn post_chat(
     cfg: &ModelCfg,
     messages: &[(String, String)],
     stream: bool,
+    images: &[(String, String)],
 ) -> Result<ureq::Response, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_read(Duration::from_secs(120))
@@ -177,7 +198,7 @@ fn post_chat(
     if !cfg.key.is_empty() {
         req = req.set("Authorization", &format!("Bearer {}", cfg.key));
     }
-    req.send_json(chat_request_body(cfg, messages, stream))
+    req.send_json(chat_request_body(cfg, messages, stream, images))
         .map_err(request_error)
 }
 
@@ -217,12 +238,13 @@ fn read_sse_lines(
 fn request_chat_stream(
     cfg: &ModelCfg,
     messages: &[(String, String)],
+    images: &[(String, String)],
     acc: &std::sync::Mutex<String>,
     send_idx: usize,
     ui_weak: &slint::Weak<AppWindow>,
     rendered: &Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<String, String> {
-    let resp = post_chat(cfg, messages, true)?;
+    let resp = post_chat(cfg, messages, true, images)?;
     let reader = std::io::BufReader::new(resp.into_reader());
     read_sse_lines(reader, acc, || {
         let full = acc.lock().unwrap().clone();
@@ -265,7 +287,7 @@ fn request_amp_stream(
     send_idx: usize,
     show: bool,
 ) -> Result<String, String> {
-    let resp = post_chat(cfg, messages, true)?;
+    let resp = post_chat(cfg, messages, true, &[])?;
     let reader = std::io::BufReader::new(resp.into_reader());
     read_sse_lines(reader, acc, || {
         if !show {
@@ -318,10 +340,11 @@ fn rotate_step(keys_len: usize, current: usize) -> usize {
 fn request_chat_keys(
     cfg: &ModelCfg,
     messages: &[(String, String)],
+    images: &[(String, String)],
     on_switch: KeySwitch,
 ) -> Result<String, String> {
     if cfg.keys.len() <= 1 {
-        return request_chat(cfg, messages);
+        return request_chat(cfg, messages, images);
     }
     let start = cfg.key_idx.min(cfg.keys.len() - 1);
     let mut idx = start;
@@ -333,7 +356,7 @@ fn request_chat_keys(
         let mut c = cfg.clone();
         c.key_idx = idx;
         c.key = cfg.keys[idx].clone();
-        match request_chat(&c, messages) {
+        match request_chat(&c, messages, images) {
             Ok(a) => return Ok(a),
             Err(e) => {
                 last_err = e;
@@ -347,6 +370,7 @@ fn request_chat_keys(
 fn request_chat_stream_keys(
     cfg: &ModelCfg,
     messages: &[(String, String)],
+    images: &[(String, String)],
     acc: &std::sync::Mutex<String>,
     send_idx: usize,
     ui_weak: &slint::Weak<AppWindow>,
@@ -354,7 +378,7 @@ fn request_chat_stream_keys(
     on_switch: KeySwitch,
 ) -> Result<String, String> {
     if cfg.keys.len() <= 1 {
-        return request_chat_stream(cfg, messages, acc, send_idx, ui_weak, rendered);
+        return request_chat_stream(cfg, messages, images, acc, send_idx, ui_weak, rendered);
     }
     let start = cfg.key_idx.min(cfg.keys.len() - 1);
     let mut idx = start;
@@ -366,7 +390,7 @@ fn request_chat_stream_keys(
         let mut c = cfg.clone();
         c.key_idx = idx;
         c.key = cfg.keys[idx].clone();
-        match request_chat_stream(&c, messages, acc, send_idx, ui_weak, rendered) {
+        match request_chat_stream(&c, messages, images, acc, send_idx, ui_weak, rendered) {
             Ok(a) => return Ok(a),
             Err(e) => {
                 if !acc.lock().unwrap().trim().is_empty() {
@@ -526,6 +550,25 @@ fn push_text_blocks(s: &str, out: &mut Vec<Block>) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             flush_para(&mut para, out);
+            continue;
+        }
+        if trimmed.starts_with("[📎 ") && trimmed.ends_with(']') {
+            flush_para(&mut para, out);
+            let inner = &trimmed["[📎 ".len()..trimmed.len() - 1];
+            let (name, meta) = match inner.rfind(" (") {
+                Some(pos) => (
+                    inner[..pos].to_string(),
+                    inner[pos + 2..].trim_end_matches(')').to_string(),
+                ),
+                None => (inner.to_string(), String::new()),
+            };
+            out.push(Block {
+                kind: 4,
+                text: name.into(),
+                lang: "".into(),
+                filename: meta.into(),
+                code_lines: empty_code_lines(),
+            });
             continue;
         }
         let after = trimmed.trim_start_matches('#');
@@ -798,6 +841,36 @@ fn ask_dir_path() -> Option<PathBuf> {
     None
 }
 
+fn ask_open_file_path() -> Option<PathBuf> {
+    if let Ok(out) = Command::new("zenity")
+        .args(["--file-selection", "--title=Прикрепить файл"])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+            return None;
+        }
+    }
+    if let Ok(out) = Command::new("kdialog")
+        .args([
+            "--getopenfilename",
+            std::env::var("HOME").unwrap_or_default().as_str(),
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    None
+}
+
 fn ask_save_path(fname: &str) -> Option<PathBuf> {
     let suggested = downloads_dir().join(fname);
     if let Ok(out) = Command::new("zenity")
@@ -855,6 +928,451 @@ fn ask_save_path(fname: &str) -> Option<PathBuf> {
     Some(target)
 }
 
+fn normalize_audio_endpoint(url: &str) -> String {
+    let mut u = url.trim().to_string();
+    if !u.starts_with("http://") && !u.starts_with("https://") {
+        u = format!("http://{u}");
+    }
+    let mut u = u.trim_end_matches('/').to_string();
+    if u.ends_with("/chat/completions") {
+        u = u.trim_end_matches("/chat/completions").to_string();
+    }
+    if u.ends_with("/audio/transcriptions") {
+        u
+    } else if u.ends_with("/v1") {
+        format!("{u}/audio/transcriptions")
+    } else {
+        format!("{u}/v1/audio/transcriptions")
+    }
+}
+
+fn request_transcription(
+    endpoint: &str,
+    key: &str,
+    stt_model: &str,
+    wav_path: &std::path::Path,
+) -> Result<String, String> {
+    let data = std::fs::read(wav_path).map_err(|e| e.to_string())?;
+    if data.is_empty() {
+        return Err(trs("Пустая аудиозапись", "Empty audio recording"));
+    }
+    let boundary = "----VireonVoice7f3a9c2b";
+    let mut body: Vec<u8> = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{}\r\n",
+            stt_model.trim()
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let mut req = ureq::post(endpoint)
+        .timeout(Duration::from_secs(120))
+        .set(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        );
+    if !key.trim().is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", key.trim()));
+    }
+    let resp = req.send(&body[..]).map_err(|e| match e {
+        ureq::Error::Status(code, resp) => {
+            let text = resp.into_string().unwrap_or_default();
+            let msg = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|doc| {
+                    doc.get("error").map(|err| match err {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => other
+                            .get("message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or(text);
+            if msg.is_empty() {
+                format!("HTTP {code}")
+            } else {
+                format!("HTTP {code}: {msg}")
+            }
+        }
+        e => e.to_string(),
+    })?;
+    let text = resp.into_string().map_err(|e| e.to_string())?;
+    let doc = serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|_| trs("Некорректный ответ сервера", "Invalid server response"))?;
+    if let Some(err) = doc.get("error") {
+        let msg = match err {
+            serde_json::Value::String(s) => s.clone(),
+            other => other
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .to_string(),
+        };
+        if !msg.is_empty() {
+            return Err(msg);
+        }
+    }
+    let out = doc
+        .get("text")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if out.is_empty() {
+        return Err(trs("Речь не распознана", "No speech recognized"));
+    }
+    Ok(out)
+}
+
+fn mono_resample(samples: &[f32], channels: usize, rate: u32) -> Vec<f32> {
+    let channels = channels.max(1);
+    let mono: Vec<f32> = samples
+        .chunks(channels)
+        .map(|ch| ch.iter().sum::<f32>() / channels as f32)
+        .collect();
+    if rate == 16000 || rate == 0 {
+        return mono;
+    }
+    let step = rate as f32 / 16000.0;
+    let mut out = Vec::new();
+    let mut t = 0.0f32;
+    while (t as usize) < mono.len() {
+        let i = t as usize;
+        let frac = t - i as f32;
+        let a = mono[i];
+        let b = mono.get(i + 1).copied().unwrap_or(a);
+        out.push(a + (b - a) * frac);
+        t += step;
+    }
+    out
+}
+
+fn write_wav(path: &std::path::Path, samples: &[f32], rate: u32) -> std::io::Result<()> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut bytes: Vec<u8> = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(path, bytes)
+}
+
+const WHISPER_MODEL_URL: &str =
+    "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin";
+
+fn whisper_model_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(d).join("vireon"));
+    }
+    if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(h).join(".local/share/vireon"));
+    }
+    if let Some(a) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(a).join("vireon"));
+    }
+    None
+}
+
+fn ensure_whisper_model(progress: &mut dyn FnMut(String)) -> Result<PathBuf, String> {
+    let dir = whisper_model_dir().ok_or_else(|| {
+        trs(
+            "Не найден каталог данных пользователя",
+            "User data directory not found",
+        )
+        .to_string()
+    })?;
+    let path = dir.join("ggml-base.bin");
+    if std::fs::metadata(&path)
+        .map(|m| m.len() > 10_000_000)
+        .unwrap_or(false)
+    {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    progress(
+        trs(
+            "Скачивание модели распознавания (base, ~148 МБ)…",
+            "Downloading the recognition model (base, ~148 MB)…",
+        )
+        .to_string(),
+    );
+    let tmp = dir.join("ggml-base.bin.part");
+    let resp = ureq::get(WHISPER_MODEL_URL)
+        .timeout(Duration::from_secs(600))
+        .call()
+        .map_err(|e| e.to_string())?;
+    let mut reader = resp.into_reader();
+    let mut file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 65536];
+    let mut total = 0u64;
+    let mut next = 32u64;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                total += n as u64;
+                if total >= next * 1024 * 1024 {
+                    next += 32;
+                    progress(format!(
+                        "Скачивание модели… {} МБ",
+                        total / 1024 / 1024
+                    ));
+                }
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.to_string());
+            }
+        }
+    }
+    drop(file);
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+fn transcribe_local(model_path: &std::path::Path, samples: &[f32]) -> Result<String, String> {
+    let ctx = whisper_rs::WhisperContext::new_with_params(
+        model_path,
+        whisper_rs::WhisperContextParameters::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    let mut state = ctx.create_state().map_err(|e| e.to_string())?;
+    let mut params =
+        whisper_rs::FullParams::new(whisper_rs::SamplingStrategy::Greedy { best_of: 1 });
+    params.set_language(Some("auto"));
+    params.set_print_progress(false);
+    params.set_print_special(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    state.full(params, samples).map_err(|e| e.to_string())?;
+    let mut out = String::new();
+    for seg in state.as_iter() {
+        if let Ok(t) = seg.to_str_lossy() {
+            out.push_str(t.trim());
+            out.push(' ');
+        }
+    }
+    let out = out.trim().to_string();
+    if out.is_empty() {
+        return Err(trs("Речь не распознана", "No speech recognized").to_string());
+    }
+    Ok(out)
+}
+
+struct VoiceRec {
+    stream: cpal::Stream,
+    stop: Arc<AtomicBool>,
+}
+
+fn voice_state() -> &'static Mutex<Option<VoiceRec>> {
+    static V: std::sync::OnceLock<Mutex<Option<VoiceRec>>> = std::sync::OnceLock::new();
+    V.get_or_init(|| Mutex::new(None))
+}
+
+fn start_voice_recording() -> Result<(cpal::Stream, Arc<Mutex<Vec<f32>>>, u32, usize), String> {
+    use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| trs("Микрофон не найден", "No microphone found").to_string())?;
+    let config = device.default_input_config().map_err(|e| e.to_string())?;
+    let rate = config.sample_rate();
+    let channels = config.channels() as usize;
+    let samples = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let err_fn = |_: cpal::Error| {};
+    let format = config.sample_format();
+    let stream_cfg: cpal::StreamConfig = config.into();
+    let stream = match format {
+        cpal::SampleFormat::F32 => {
+            let buf = samples.clone();
+            device.build_input_stream(
+                stream_cfg.clone(),
+                move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                    buf.lock().unwrap().extend_from_slice(data);
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::I16 => {
+            let buf = samples.clone();
+            device.build_input_stream(
+                stream_cfg.clone(),
+                move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                    buf.lock().unwrap().extend(data.iter().map(|&v| v as f32 / 32768.0));
+                },
+                err_fn,
+                None,
+            )
+        }
+        cpal::SampleFormat::U16 => {
+            let buf = samples.clone();
+            device.build_input_stream(
+                stream_cfg.clone(),
+                move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                    buf.lock()
+                        .unwrap()
+                        .extend(data.iter().map(|&v| (v as f32 - 32768.0) / 32768.0));
+                },
+                err_fn,
+                None,
+            )
+        }
+        other => return Err(format!("{other:?}")),
+    }
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok((stream, samples, rate, channels))
+}
+
+fn ask_open_paths() -> Vec<PathBuf> {
+    if let Ok(out) = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--multiple",
+            "--separator=|",
+            "--title=Выбрать файлы",
+        ])
+        .output()
+    {
+        if out.status.success() {
+            let paths = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            return paths
+                .split('|')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .collect();
+        }
+        return Vec::new();
+    }
+    if let Ok(out) = Command::new("kdialog")
+        .args(["--getopenfilename", ".", "*", "--multiple", "--separate-output"])
+        .output()
+    {
+        if out.status.success() {
+            return String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+struct AttachedFile {
+    name: String,
+    meta: String,
+    text: Option<String>,
+    mime: Option<String>,
+    data: Vec<u8>,
+}
+
+fn attachments() -> &'static Mutex<Vec<AttachedFile>> {
+    static V: std::sync::OnceLock<Mutex<Vec<AttachedFile>>> = std::sync::OnceLock::new();
+    V.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn refresh_attachments(ui: &AppWindow) {
+    let items: Vec<AttachInfo> = attachments()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|f| AttachInfo {
+            name: f.name.clone().into(),
+            meta: f.meta.clone().into(),
+        })
+        .collect();
+    ui.set_attachments(ModelRc::from(Rc::new(VecModel::from(items))));
+}
+
+fn human_size(len: u64) -> String {
+    let kb = (len / 1024).max(1);
+    if kb >= 1024 {
+        let mb = format!("{:.1}", kb as f64 / 1024.0).replace('.', ",");
+        trf("{} МБ", "{} MB", &[&mb])
+    } else {
+        trf("{} КБ", "{} KB", &[&kb])
+    }
+}
+
+fn is_image_ext(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            T[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn inject_attachments(msgs: &mut [(String, String)], texts: &[String]) {
+    if texts.is_empty() {
+        return;
+    }
+    if let Some(pos) = msgs.iter().rposition(|(r, _)| r == "user") {
+        let extra = texts
+            .iter()
+            .map(|t| format!("\n\n{t}"))
+            .collect::<String>();
+        msgs[pos].1.push_str(&extra);
+    }
+}
+
 const ASSISTANT_MARK: &str = "__assistant__";
 const ASSISTANT_TITLE: &str = "Ассистент";
 const ASSISTANT_PROMPT: &str = include_str!("../prompts/assistant.md");
@@ -895,6 +1413,16 @@ struct GroupChat {
     prompt: String,
     members: Vec<GroupMember>,
     messages: Vec<GroupMsgData>,
+}
+
+#[derive(Clone)]
+struct CompareChat {
+    id: String,
+    title: String,
+    prompt: String,
+    models: Vec<String>,
+    answers: Vec<(String, i32, String)>,
+    verdict: i32,
 }
 
 fn now_secs() -> u64 {
@@ -1288,6 +1816,90 @@ fn load_groups() -> Vec<GroupChat> {
     parse_groups_doc(&doc)
 }
 
+fn compares_file() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home).join(".local/share/vireon");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join("compares.json"))
+}
+
+fn build_compares_doc(chats: &[CompareChat]) -> serde_json::Value {
+    serde_json::json!({
+        "compares": chats
+            .iter()
+            .map(|c| serde_json::json!({
+                "id": c.id,
+                "title": c.title,
+                "prompt": c.prompt,
+                "models": c.models,
+                "answers": c.answers.iter().map(|a| serde_json::json!({
+                    "model": a.0,
+                    "status": a.1,
+                    "text": a.2,
+                })).collect::<Vec<serde_json::Value>>(),
+                "verdict": c.verdict,
+            }))
+            .collect::<Vec<serde_json::Value>>()
+    })
+}
+
+fn parse_compares_doc(doc: &serde_json::Value) -> Vec<CompareChat> {
+    let empty: Vec<serde_json::Value> = Vec::new();
+    let mut out = Vec::new();
+    for c in doc.get("compares").and_then(|c| c.as_array()).unwrap_or(&empty) {
+        let mut answers = Vec::new();
+        for a in c.get("answers").and_then(|a| a.as_array()).unwrap_or(&empty) {
+            let model = a.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            if model.is_empty() {
+                continue;
+            }
+            answers.push((
+                model,
+                a.get("status").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+                a.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            ));
+        }
+        let models: Vec<String> = c
+            .get("models")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(CompareChat {
+            id: c.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            title: c.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            prompt: c.get("prompt").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            models,
+            answers,
+            verdict: c.get("verdict").and_then(|v| v.as_i64()).unwrap_or(-1) as i32,
+        });
+    }
+    out
+}
+
+fn save_compares(chats: &[CompareChat]) {
+    let Some(path) = compares_file() else {
+        return;
+    };
+    let _ = std::fs::write(&path, build_compares_doc(chats).to_string());
+}
+
+fn load_compares() -> Vec<CompareChat> {
+    let Some(path) = compares_file() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    parse_compares_doc(&doc)
+}
+
 #[derive(Clone)]
 struct ChatSession {
     title: String,
@@ -1480,13 +2092,14 @@ fn refresh_sidebar(
     group_mode: bool,
 ) {
     let mut items: Vec<SidebarItem> = Vec::new();
+    let compare_mode = ui.get_compare_mode();
     // Системный чат «Ассистент» — вне плоского списка, над разделом «Проекты»
     let mut assistant_index: i32 = -1;
     let mut assistant_active = false;
     for (si, s) in sessions.iter().enumerate() {
         if s.project == ASSISTANT_MARK {
             assistant_index = si as i32;
-            assistant_active = si == active_chat;
+            assistant_active = si == active_chat && !compare_mode;
             break;
         }
     }
@@ -1498,10 +2111,11 @@ fn refresh_sidebar(
         if !feat_projects {
             break;
         }
-        let proj_active = sessions
-            .get(active_chat)
-            .map(|s| s.project == p.name)
-            .unwrap_or(false);
+        let proj_active = !compare_mode
+            && sessions
+                .get(active_chat)
+                .map(|s| s.project == p.name)
+                .unwrap_or(false);
         items.push(SidebarItem {
             kind: 0,
             title: p.name.clone().into(),
@@ -1515,7 +2129,7 @@ fn refresh_sidebar(
                         kind: 1,
                         title: s.title.clone().into(),
                         index: si as i32,
-                        active: (si == active_chat).into(),
+                        active: (si == active_chat && !compare_mode).into(),
                     });
                 }
             }
@@ -1534,7 +2148,7 @@ fn refresh_sidebar(
                 kind: 2,
                 title: s.title.clone().into(),
                 index: si as i32,
-                active: (si == active_chat).into(),
+                active: (si == active_chat && !compare_mode).into(),
             });
         }
     }
@@ -1827,6 +2441,7 @@ fn group_run_round(
         let result = request_chat_keys(
             cfg,
             &with_system_prompt(&history_snapshot, Some(&sys_prompt)),
+            &[],
             &mut on_switch,
         );
         match result {
@@ -1945,6 +2560,7 @@ fn group_run_offer_votes(
         if let Ok(answer) = request_chat_keys(
             cfg,
             &with_system_prompt(&hist, Some(&sys)),
+            &[],
             &mut on_switch,
         ) {
             match parse_vote(&answer) {
@@ -2229,6 +2845,7 @@ struct AppSettings {
     feat_projects: bool,
     feat_groups: bool,
     feat_assistant: bool,
+    feat_compare: bool,
     gen_temperature: f32,
     gen_streaming: bool,
     gen_hashing: bool,
@@ -2238,9 +2855,12 @@ struct AppSettings {
     amp_prompt: String,
     amp_visible: bool,
     amp_streaming: bool,
+    voice_model: String,
     sys_default: PromptEntry,
     model_prompts: std::collections::BTreeMap<String, PromptEntry>,
     models: Vec<StoredModel>,
+    favorites: Vec<String>,
+    ratings: std::collections::BTreeMap<String, i32>,
 }
 
 impl Default for AppSettings {
@@ -2253,6 +2873,7 @@ impl Default for AppSettings {
             feat_projects: true,
             feat_groups: true,
             feat_assistant: true,
+            feat_compare: true,
             gen_temperature: 0.7,
             gen_streaming: false,
             gen_hashing: false,
@@ -2262,12 +2883,15 @@ impl Default for AppSettings {
             amp_prompt: AMP_PROMPT.to_string(),
             amp_visible: false,
             amp_streaming: false,
+            voice_model: "whisper-1".to_string(),
             sys_default: PromptEntry {
                 enabled: false,
                 text: String::new(),
             },
             model_prompts: std::collections::BTreeMap::new(),
             models: Vec::new(),
+            favorites: Vec::new(),
+            ratings: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -2335,6 +2959,261 @@ fn cache_store(key: &str, answer: &str) {
     let _ = std::fs::write(&path, serde_json::Value::Object(doc).to_string());
 }
 
+fn empty_blocks() -> ModelRc<Block> {
+    ModelRc::from(Rc::new(VecModel::from(Vec::<Block>::new())))
+}
+
+fn sync_compare_models(ui: &AppWindow, models: &VecModel<ModelInfo>) {
+    let rc = ui.get_compare_models();
+    let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+        return;
+    };
+    let mut rows: Vec<CompareModel> = vm.iter().collect();
+    rows.retain(|r| models.iter().any(|m| m.name == r.name));
+    for m in models.iter() {
+        if !rows.iter().any(|r| r.name == m.name) {
+            rows.push(CompareModel {
+                name: m.name.clone(),
+                local: m.local,
+                selected: false,
+                status: 0,
+                text: "".into(),
+                blocks: empty_blocks(),
+            });
+        }
+    }
+    let count = rows.iter().filter(|r| r.selected).count();
+    vm.set_vec(rows);
+    ui.set_compare_selected_count(count as i32);
+    update_compare_slots(ui);
+}
+
+fn compare_title_from(prompt: &str) -> String {
+    let mut t = prompt.lines().next().unwrap_or("").trim().to_string();
+    if t.chars().count() > 40 {
+        t = t.chars().take(40).collect::<String>() + "…";
+    }
+    t
+}
+
+fn update_compare_slots(ui: &AppWindow) {
+    let rc = ui.get_compare_models();
+    let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+        return;
+    };
+    let names: Vec<String> = vm
+        .iter()
+        .filter(|r| r.selected)
+        .map(|r| r.name.to_string())
+        .collect();
+    ui.set_compare_slot0(names.first().cloned().unwrap_or_default().into());
+    ui.set_compare_slot1(names.get(1).cloned().unwrap_or_default().into());
+}
+
+fn reorder_compare_models(ui: &AppWindow) {
+    let rc = ui.get_compare_models();
+    let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+        return;
+    };
+    let rows: Vec<CompareModel> = vm.iter().collect();
+    if rows.is_empty() {
+        return;
+    }
+    let slot0 = ui.get_compare_slot0().to_string();
+    let slot1 = ui.get_compare_slot1().to_string();
+    let take =
+        |name: &str, rest: &mut Vec<CompareModel>| -> Option<CompareModel> {
+            if name.is_empty() {
+                return None;
+            }
+            rest.iter()
+                .position(|r| r.name == name)
+                .map(|pos| rest.remove(pos))
+        };
+    let mut ordered: Vec<CompareModel> = Vec::with_capacity(rows.len());
+    let mut rest = rows;
+    if let Some(r) = take(&slot0, &mut rest) {
+        ordered.push(r);
+    }
+    if let Some(r) = take(&slot1, &mut rest) {
+        ordered.push(r);
+    }
+    ordered.extend(rest);
+    let same = ordered.len() == vm.row_count()
+        && ordered
+            .iter()
+            .zip(vm.iter())
+            .all(|(a, b)| a.name == b.name);
+    if !same {
+        vm.set_vec(ordered);
+    }
+}
+
+fn capture_compare_ui(ui: &AppWindow) -> (String, Vec<(String, i32, String)>) {
+    let rc = ui.get_compare_models();
+    let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+        return (String::new(), Vec::new());
+    };
+    let mut answers = Vec::new();
+    for r in vm.iter() {
+        if !r.selected {
+            continue;
+        }
+        let status = if r.status == 1 { 0 } else { r.status };
+        answers.push((r.name.to_string(), status, r.text.to_string()));
+    }
+    (ui.get_compare_prompt().to_string(), answers)
+}
+
+fn store_compare_state(chat: &mut CompareChat, ui: &AppWindow) {
+    let (prompt, answers) = capture_compare_ui(ui);
+    chat.prompt = prompt.clone();
+    chat.answers = answers;
+    chat.models = chat.answers.iter().map(|a| a.0.clone()).collect();
+    if chat.title.is_empty() {
+        let t = compare_title_from(&prompt);
+        if !t.is_empty() {
+            chat.title = t;
+        }
+    }
+}
+
+fn compare_all_answered(ui: &AppWindow) -> bool {
+    let rc = ui.get_compare_models();
+    let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+        return false;
+    };
+    let mut any = false;
+    for i in 0..vm.row_count() {
+        if let Some(row) = vm.row_data(i) {
+            if !row.selected {
+                continue;
+            }
+            any = true;
+            if row.status != 2 && row.status != 3 {
+                return false;
+            }
+        }
+    }
+    any
+}
+
+fn load_compare_into_ui(ui: &AppWindow, chat: &CompareChat, models: &VecModel<ModelInfo>) {
+    sync_compare_models(ui, models);
+    let rc = ui.get_compare_models();
+    let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+        return;
+    };
+    for i in 0..vm.row_count() {
+        if let Some(mut row) = vm.row_data(i) {
+            let name = row.name.to_string();
+            row.selected = chat.models.iter().any(|m| m == &name);
+            match chat.answers.iter().find(|a| a.0 == name) {
+                Some((_, status, text)) => {
+                    row.status = *status;
+                    row.text = text.clone().into();
+                    row.blocks = if text.trim().is_empty() {
+                        empty_blocks()
+                    } else {
+                        parse_markdown(text)
+                    };
+                }
+                None => {
+                    row.status = 0;
+                    row.text = "".into();
+                    row.blocks = empty_blocks();
+                }
+            }
+            vm.set_row_data(i, row);
+        }
+    }
+    ui.set_compare_prompt(chat.prompt.clone().into());
+    ui.set_compare_verdict(chat.verdict);
+    let count = vm.iter().filter(|r| r.selected).count();
+    ui.set_compare_selected_count(count as i32);
+    let slot0 = chat.models.first().cloned().unwrap_or_default();
+    let slot1 = chat.models.get(1).cloned().unwrap_or_default();
+    ui.set_compare_slot0(slot0.into());
+    ui.set_compare_slot1(slot1.into());
+    reorder_compare_models(ui);
+    let answered = !chat.answers.is_empty()
+        && chat.answers.iter().all(|a| a.1 == 2 || a.1 == 3)
+        && chat.models.iter().all(|m| {
+            chat.answers
+                .iter()
+                .any(|a| &a.0 == m && (a.1 == 2 || a.1 == 3))
+        });
+    ui.set_compare_answered(answered);
+}
+
+fn refresh_compare_list(ui: &AppWindow, chats: &[CompareChat]) {
+    let rows: Vec<SidebarItem> = chats
+        .iter()
+        .enumerate()
+        .map(|(i, c)| SidebarItem {
+            kind: 9,
+            title: c.title.clone().into(),
+            index: i as i32,
+            active: false.into(),
+        })
+        .collect();
+    ui.set_compare_chats(ModelRc::from(Rc::new(VecModel::from(rows))));
+}
+
+fn reset_compare_view(ui: &AppWindow) {
+    let rc = ui.get_compare_models();
+    if let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() {
+        for i in 0..vm.row_count() {
+            if let Some(mut row) = vm.row_data(i) {
+                row.selected = false;
+                row.status = 0;
+                row.text = "".into();
+                row.blocks = empty_blocks();
+                vm.set_row_data(i, row);
+            }
+        }
+    }
+    ui.set_compare_prompt("".into());
+    ui.set_compare_selected_count(0);
+    ui.set_compare_verdict(-1);
+    ui.set_compare_answered(false);
+    update_compare_slots(ui);
+}
+
+fn sort_models_by_favorite(models: &VecModel<ModelInfo>) {
+    let rows: Vec<ModelInfo> = models.iter().collect();
+    let sorted = rows.windows(2).all(|w| w[0].favorite || !w[1].favorite);
+    if sorted {
+        return;
+    }
+    let mut rows = rows;
+    rows.sort_by_key(|m| !m.favorite);
+    models.set_vec(rows);
+}
+
+fn refresh_ratings(ui: &AppWindow, models: &VecModel<ModelInfo>, settings: &AppSettings) {
+    let mut rows: Vec<RatingEntry> = models
+        .iter()
+        .map(|m| RatingEntry {
+            name: m.name.clone(),
+            rating: settings.ratings.get(m.name.as_str()).copied().unwrap_or(0),
+        })
+        .collect();
+    rows.sort_by(|a, b| b.rating.cmp(&a.rating));
+    ui.set_rating_list(ModelRc::from(Rc::new(VecModel::from(rows))));
+}
+
+fn refresh_favorites(ui: &AppWindow, models: &VecModel<ModelInfo>, settings: &AppSettings) {
+    let known: Vec<String> = models.iter().map(|m| m.name.to_string()).collect();
+    let rows: Vec<slint::SharedString> = settings
+        .favorites
+        .iter()
+        .filter(|n| known.iter().any(|k| k == *n))
+        .map(|n| n.clone().into())
+        .collect();
+    ui.set_favorite_models(ModelRc::from(Rc::new(VecModel::from(rows))));
+}
+
 fn save_settings(s: &AppSettings) {
     let Some(path) = settings_file() else {
         return;
@@ -2348,6 +3227,7 @@ fn save_settings(s: &AppSettings) {
         "feat_projects": s.feat_projects,
         "feat_groups": s.feat_groups,
         "feat_assistant": s.feat_assistant,
+        "feat_compare": s.feat_compare,
         "gen_temperature": s.gen_temperature,
         "gen_streaming": s.gen_streaming,
         "gen_hashing": s.gen_hashing,
@@ -2357,6 +3237,7 @@ fn save_settings(s: &AppSettings) {
         "amp_prompt": s.amp_prompt,
         "amp_visible": s.amp_visible,
         "amp_streaming": s.amp_streaming,
+        "voice_model": s.voice_model,
         "sys_default": prompts(&s.sys_default),
         "model_prompts": s
             .model_prompts
@@ -2377,6 +3258,8 @@ fn save_settings(s: &AppSettings) {
                 "manual": m.manual,
             }))
             .collect::<Vec<serde_json::Value>>(),
+        "favorites": s.favorites,
+        "ratings": s.ratings,
     });
     let _ = std::fs::write(&path, doc.to_string());
 }
@@ -2510,6 +3393,10 @@ fn load_settings() -> AppSettings {
             .get("feat_assistant")
             .and_then(|t| t.as_bool())
             .unwrap_or(true),
+        feat_compare: doc
+            .get("feat_compare")
+            .and_then(|t| t.as_bool())
+            .unwrap_or(true),
         gen_temperature: doc
             .get("gen_temperature")
             .and_then(|t| t.as_f64())
@@ -2549,9 +3436,40 @@ fn load_settings() -> AppSettings {
         },
         amp_visible: doc.get("amp_visible").and_then(|t| t.as_bool()).unwrap_or(false),
         amp_streaming: doc.get("amp_streaming").and_then(|t| t.as_bool()).unwrap_or(false),
+        voice_model: {
+            let m = doc
+                .get("voice_model")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if m.is_empty() {
+                "whisper-1".to_string()
+            } else {
+                m
+            }
+        },
         sys_default: load_prompt(doc.get("sys_default")),
         model_prompts: prompts,
         models,
+        favorites: doc
+            .get("favorites")
+            .and_then(|t| t.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        ratings: doc
+            .get("ratings")
+            .and_then(|t| t.as_object())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_i64().map(|n| (k.clone(), n as i32)))
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -2605,10 +3523,11 @@ fn assistant_snapshot(s: &AppSettings) -> String {
         if s.lang_en { "английский" } else { "русский" }
     ));
     out.push_str(&format!(
-        "- Функции: Проекты — {}, Групповые чаты — {}, Ассистент — {};\n",
+        "- Функции: Проекты — {}, Групповые чаты — {}, Ассистент — {}, Сравнение моделей — {};\n",
         on_off(s.feat_projects),
         on_off(s.feat_groups),
-        on_off(s.feat_assistant)
+        on_off(s.feat_assistant),
+        on_off(s.feat_compare)
     ));
     out.push_str(&format!(
         "- Генерация: температура {}, потоковая печать — {}, хеширование — {};\n",
@@ -3031,6 +3950,29 @@ fn empty_code_lines() -> ModelRc<CodeLine> {
     ModelRc::from(Rc::new(VecModel::from(Vec::<CodeLine>::new())))
 }
 
+fn user_msg_blocks(text: &str, files: &[AttachedFile]) -> ModelRc<Block> {
+    let mut blocks: Vec<Block> = files
+        .iter()
+        .map(|f| Block {
+            kind: 4,
+            text: f.name.clone().into(),
+            lang: "".into(),
+            filename: f.meta.clone().into(),
+            code_lines: empty_code_lines(),
+        })
+        .collect();
+    if !text.trim().is_empty() {
+        blocks.push(Block {
+            kind: 0,
+            text: text.into(),
+            lang: "".into(),
+            filename: "".into(),
+            code_lines: empty_code_lines(),
+        });
+    }
+    ModelRc::from(Rc::new(VecModel::from(blocks)))
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let ui = AppWindow::new()?;
 
@@ -3042,6 +3984,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let loaded_groups = load_groups();
     let groups = Arc::new(Mutex::new(loaded_groups));
     let active_group = Rc::new(std::cell::Cell::new(-1i32));
+    let compares = Arc::new(Mutex::new(load_compares()));
+    let active_compare = Rc::new(std::cell::Cell::new(-1i32));
     let group_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let group_chat_model = Rc::new(VecModel::<GroupMsg>::default());
     ui.set_group_history(ModelRc::from(group_chat_model.clone()));
@@ -3093,6 +4037,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_feat_projects(s.feat_projects);
         ui.set_feat_groups(s.feat_groups);
         ui.set_feat_assistant(s.feat_assistant);
+        ui.set_feat_compare(s.feat_compare);
         ui.set_gen_temperature_text(format!("{}", s.gen_temperature).into());
         ui.set_gen_streaming(s.gen_streaming);
         ui.set_gen_hashing(s.gen_hashing);
@@ -3117,8 +4062,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     .get(&m.name)
                     .map(|p| p.enabled && !p.text.trim().is_empty())
                     .unwrap_or(false),
+                favorite: s.favorites.iter().any(|f| f == &m.name),
             });
         }
+        sort_models_by_favorite(&models);
         if let Some(first) = models.iter().next() {
             ui.set_selected_model(first.name.clone());
         }
@@ -3140,6 +4087,10 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_amp_prompt(s.amp_prompt.clone().into());
         ui.set_amp_visible(s.amp_visible);
         ui.set_amp_stream(s.amp_streaming);
+        ui.set_voice_model(s.voice_model.clone().into());
+        refresh_favorites(&ui, &models, &s);
+        refresh_ratings(&ui, &models, &s);
+        ui.set_compare_models(ModelRc::from(Rc::new(VecModel::<CompareModel>::default())));
     }
     if !ui.get_opt_open_last() {
         sessions.lock().unwrap().push(ChatSession {
@@ -3163,6 +4114,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.get_active_group_index(),
         ui.get_group_mode(),
     );
+    refresh_compare_list(&ui, &compares.lock().unwrap());
 
     let ui_weak = ui.as_weak();
     let sessions_new = sessions.clone();
@@ -3174,6 +4126,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui = ui_weak.upgrade().unwrap();
         active_group_new.set(-1);
         ui.set_group_mode(false);
+        ui.set_compare_mode(false);
         ui.set_active_group_index(-1);
         sessions_new.lock().unwrap().push(ChatSession {
             title: String::new(),
@@ -3200,6 +4153,8 @@ fn main() -> Result<(), slint::PlatformError> {
     let groups_click = groups.clone();
     let active_group_click = active_group.clone();
     let models_click = models.clone();
+    let compares_click = compares.clone();
+    let active_compare_click = active_compare.clone();
     ui.on_sidebar_click(move |kind, index| {
         if kind == 6 {
             let ui = ui_weak.upgrade().unwrap();
@@ -3232,6 +4187,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let ui = ui_weak.upgrade().unwrap();
             active_group_click.set(index as i32);
             ui.set_group_mode(true);
+            ui.set_compare_mode(false);
             ui.set_active_group_index(index as i32);
             load_group_into_ui(&ui, &g);
             refresh_sidebar(
@@ -3242,6 +4198,58 @@ fn main() -> Result<(), slint::PlatformError> {
                 &groups_click.lock().unwrap(),
                 index as i32,
                 true,
+            );
+            return;
+        }
+        if kind == 8 || kind == 9 {
+            let ui = ui_weak.upgrade().unwrap();
+            sync_compare_models(&ui, &models_click);
+            let target = {
+                let mut cs = compares_click.lock().unwrap();
+                let ai = active_compare_click.get();
+                if ai >= 0 {
+                    if let Some(chat) = cs.get_mut(ai as usize) {
+                        store_compare_state(chat, &ui);
+                    }
+                }
+                let target = if kind == 8 {
+                    let (prompt, answers) = capture_compare_ui(&ui);
+                    let selected: Vec<String> = answers.iter().map(|a| a.0.clone()).collect();
+                    cs.push(CompareChat {
+                        id: group_uid("c"),
+                        title: String::new(),
+                        prompt,
+                        models: selected,
+                        answers,
+                        verdict: -1,
+                    });
+                    cs.len() - 1
+                } else {
+                    if index < 0 || index as usize >= cs.len() {
+                        return;
+                    }
+                    index as usize
+                };
+                active_compare_click.set(target as i32);
+                ui.set_active_compare_index(target as i32);
+                save_compares(&cs);
+                refresh_compare_list(&ui, &cs);
+                target
+            };
+            let chat = compares_click.lock().unwrap()[target].clone();
+            load_compare_into_ui(&ui, &chat, &models_click);
+            ui.set_compare_mode(true);
+            ui.set_group_mode(false);
+            ui.set_active_group_index(-1);
+            active_group_sel.set(-1);
+            refresh_sidebar(
+                &ui,
+                &projects_sel.lock().unwrap(),
+                &sessions_sel.lock().unwrap(),
+                active_sel.get(),
+                &groups_click.lock().unwrap(),
+                -1,
+                false,
             );
             return;
         }
@@ -3282,6 +4290,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui = ui_weak.upgrade().unwrap();
         active_group_sel.set(-1);
         ui.set_group_mode(false);
+        ui.set_compare_mode(false);
         ui.set_active_group_index(-1);
         active_sel.set(index);
         ui.set_generating(false);
@@ -3507,6 +4516,33 @@ fn main() -> Result<(), slint::PlatformError> {
         .map(|p| p.display().to_string())
         .unwrap_or_default()
         .into());
+    ui.on_pick_attach_file(move || {
+        let Some(path) = ask_open_file_path() else {
+            return "".into();
+        };
+        const MAX_ATTACH: u64 = 200 * 1024;
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > MAX_ATTACH {
+            return trf(
+                "\n\n[Файл «{}» слишком большой — максимум 200 КБ]",
+                "\n\n[File \"{}\" is too large — 200 KB max]",
+                &[&name],
+            )
+            .into();
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(content) => trf(
+                "\n\n[Файл: {}]\n{}",
+                "\n\n[File: {}]\n{}",
+                &[&name, &content],
+            )
+            .into(),
+            Err(_) => trs("\n\n[Не удалось прочитать файл]", "\n\n[Could not read the file]").into(),
+        }
+    });
     ui.on_wizard_advance(move || {
         let ui = ui_weak.upgrade().unwrap();
         let step = ui.get_wizard_step();
@@ -3612,6 +4648,7 @@ fn main() -> Result<(), slint::PlatformError> {
             manual: true,
             local: is_local_url(&url),
             prompt_set: false,
+            favorite: false,
         });
         ui.set_selected_model(name.into());
         {
@@ -3619,6 +4656,7 @@ fn main() -> Result<(), slint::PlatformError> {
             sync_models_settings(&models_add, &mut st);
             save_settings(&st);
         }
+        sync_compare_models(&ui, &models_add);
     });
 
     let models_power = models.clone();
@@ -3667,9 +4705,12 @@ fn main() -> Result<(), slint::PlatformError> {
         {
             let mut s = settings_remove.lock().unwrap();
             s.model_prompts.remove(removed.name.as_str());
+            s.favorites.retain(|f| f != &removed.name.to_string());
             sync_models_settings(&models_remove, &mut s);
             save_settings(&s);
+            refresh_favorites(&ui, &models_remove, &s);
         }
+        sync_compare_models(&ui, &models_remove);
         if ui.get_selected_model() == removed.name {
             let next = vec_model
                 .iter()
@@ -3764,6 +4805,9 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(p) = st.model_prompts.remove(old_name.as_str()) {
                 st.model_prompts.insert(name.clone(), p);
             }
+            if let Some(pos) = st.favorites.iter().position(|f| f == &old_name) {
+                st.favorites[pos] = name.clone();
+            }
             drop(st);
             {
                 let mut gs = groups_edit.lock().unwrap();
@@ -3786,6 +4830,8 @@ fn main() -> Result<(), slint::PlatformError> {
             sync_models_settings(&models_save, &mut st);
             save_settings(&st);
         }
+        refresh_favorites(&ui, &models_save, &settings_save.lock().unwrap());
+        sync_compare_models(&ui, &models_save);
         ui.set_model_edit_error("".into());
         ui.set_model_edit_open(false);
     });
@@ -3903,6 +4949,290 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let ui_weak = ui.as_weak();
+    ui.on_attach_file(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let paths = ask_open_paths();
+        if paths.is_empty() {
+            ui.set_status(trs("Выбор файла отменён", "File selection cancelled").into());
+            return;
+        }
+        let mut added = 0usize;
+        for path in paths {
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    ui.set_status(
+                        trf(
+                            "Не удалось прочитать файл: {}",
+                            "Cannot read file: {}",
+                            &[&e.to_string()],
+                        )
+                        .into(),
+                    );
+                    continue;
+                }
+            };
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let size_str = human_size(meta.len());
+            if let Some(mime) = is_image_ext(&ext) {
+                if meta.len() > 20 * 1024 * 1024 {
+                    ui.set_status(
+                        trf(
+                            "Изображение {} слишком большое (максимум 20 МБ)",
+                            "Image {} is too large (max 20 MB)",
+                            &[&name],
+                        )
+                        .into(),
+                    );
+                    continue;
+                }
+                match std::fs::read(&path) {
+                    Ok(data) => {
+                        let kind = mime.split('/').nth(1).unwrap_or(mime);
+                        attachments().lock().unwrap().push(AttachedFile {
+                            name: name.clone(),
+                            meta: format!("{}, {}", kind, size_str),
+                            text: None,
+                            mime: Some(mime.to_string()),
+                            data,
+                        });
+                        added += 1;
+                    }
+                    Err(e) => {
+                        ui.set_status(
+                            trf(
+                                "Не удалось прочитать файл: {}",
+                                "Cannot read file: {}",
+                                &[&e.to_string()],
+                            )
+                            .into(),
+                        );
+                    }
+                }
+            } else {
+                if meta.len() > 10 * 1024 * 1024 {
+                    ui.set_status(
+                        trf(
+                            "Файл {} слишком большой (максимум 10 МБ)",
+                            "File {} is too large (max 10 MB)",
+                            &[&name],
+                        )
+                        .into(),
+                    );
+                    continue;
+                }
+                match std::fs::read_to_string(&path) {
+                    Ok(content) => {
+                        let text = format!("[Файл: {name}]\n```{ext}\n{content}\n```");
+                        attachments().lock().unwrap().push(AttachedFile {
+                            name: name.clone(),
+                            meta: size_str.clone(),
+                            text: Some(text),
+                            mime: None,
+                            data: Vec::new(),
+                        });
+                        added += 1;
+                    }
+                    Err(_) => {
+                        attachments().lock().unwrap().push(AttachedFile {
+                            name: name.clone(),
+                            meta: trf("бинарный, {}", "binary, {}", &[&size_str])
+                                .to_string(),
+                            text: Some(format!(
+                                "[Файл: {name} — бинарный, {size_str}, содержимое не вставлено]"
+                            )),
+                            mime: None,
+                            data: Vec::new(),
+                        });
+                        added += 1;
+                    }
+                }
+            }
+        }
+        refresh_attachments(&ui);
+        if added > 0 {
+            ui.set_status(
+                trf(
+                    "Вложений добавлено: {}",
+                    "Attachments added: {}",
+                    &[&added],
+                )
+                .into(),
+            );
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_remove_attachment(move |index| {
+        let ui = ui_weak.upgrade().unwrap();
+        let idx = index as usize;
+        let mut files = attachments().lock().unwrap();
+        if idx < files.len() {
+            files.remove(idx);
+        }
+        drop(files);
+        refresh_attachments(&ui);
+    });
+
+    let ui_weak = ui.as_weak();
+    let models_voice = models.clone();
+    let settings_voice = app_settings.clone();
+    ui.on_toggle_voice(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let mut guard = voice_state().lock().unwrap();
+        if let Some(rec) = guard.take() {
+            rec.stop.store(true, Ordering::Relaxed);
+            drop(rec.stream);
+            return;
+        }
+        let selected = ui.get_selected_model().to_string();
+        let Some(m) = models_voice.iter().find(|m| m.name.as_str() == selected) else {
+            ui.set_status(
+                trs("Модель не подключена — добавьте её в настройках", "No model connected — add one in Settings").into(),
+            );
+            return;
+        };
+        let cfg = ModelCfg::from_info(&m);
+        let endpoint = normalize_audio_endpoint(&cfg.url);
+        let key = cfg.key.clone();
+        let stt_model = settings_voice.lock().unwrap().voice_model.clone();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let wav_path = std::env::temp_dir().join(format!("vireon_voice_{ts}.wav"));
+        let _ = std::fs::remove_file(&wav_path);
+        match start_voice_recording() {
+            Ok((stream, samples, rate, channels)) => {
+                let stop = Arc::new(AtomicBool::new(false));
+                *guard = Some(VoiceRec {
+                    stream,
+                    stop: stop.clone(),
+                });
+                drop(guard);
+                ui.set_voice_recording(true);
+                ui.set_status(
+                    trs(
+                        "🎙 Запись голоса… Нажмите на микрофон ещё раз для остановки",
+                        "🎙 Recording… Tap the mic again to stop",
+                    )
+                    .into(),
+                );
+                let ui_weak_v = ui_weak.clone();
+                thread::spawn(move || {
+                    let mut timed_out = true;
+                    for _ in 0..240 {
+                        thread::sleep(Duration::from_millis(500));
+                        if stop.load(Ordering::Relaxed) {
+                            timed_out = false;
+                            break;
+                        }
+                    }
+                    if timed_out {
+                        if let Some(rec) = voice_state().lock().unwrap().take() {
+                            rec.stop.store(true, Ordering::Relaxed);
+                            drop(rec.stream);
+                        }
+                    }
+                    let raw = samples.lock().unwrap().clone();
+                    let mono = mono_resample(&raw, channels, rate);
+                    let recognized: Result<String, String> = if mono.len() < 1600 {
+                        Err(trs(
+                            "Запись слишком короткая — скажите чуть больше",
+                            "Recording is too short — say a bit more",
+                        )
+                        .to_string())
+                    } else {
+                        let _ = write_wav(&wav_path, &mono, 16000);
+                        let ui_weak_s = ui_weak_v.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(ui) = ui_weak_s.upgrade() {
+                                ui.set_status(
+                                    trs("Распознавание голоса…", "Transcribing voice…").into(),
+                                );
+                            }
+                        });
+                        match ensure_whisper_model(&mut |msg| {
+                            let ui_weak_p = ui_weak_v.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(ui) = ui_weak_p.upgrade() {
+                                    ui.set_status(msg.into());
+                                }
+                            });
+                        })
+                        .and_then(|model_path| transcribe_local(&model_path, &mono))
+                        {
+                            Ok(text) => Ok(text),
+                            Err(local_err) => {
+                                match request_transcription(&endpoint, &key, &stt_model, &wav_path)
+                                {
+                                    Ok(text) => Ok(text),
+                                    Err(api_err) => {
+                                        Err(format!("{local_err} · API: {api_err}"))
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    let _ = std::fs::remove_file(&wav_path);
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_weak_v.upgrade() {
+                            ui.set_voice_recording(false);
+                            match recognized {
+                                Ok(text) => {
+                                    let mut draft = ui.get_draft_text().to_string();
+                                    if !draft.is_empty() {
+                                        draft.push_str("\n\n");
+                                    }
+                                    draft.push_str(&text);
+                                    ui.set_draft_text(draft.into());
+                                    ui.set_status(
+                                        if timed_out {
+                                            trs(
+                                                "Голос распознан (лимит 2 мин) — текст в поле ввода",
+                                                "Voice recognized (2 min limit) — text is in the input",
+                                            )
+                                            .into()
+                                        } else {
+                                            trs(
+                                                "Голос распознан — текст в поле ввода",
+                                                "Voice recognized — text is in the input",
+                                            )
+                                            .into()
+                                        },
+                                    );
+                                }
+                                Err(e) => {
+                                    ui.set_status(
+                                        trf("Ошибка распознавания: {}", "Transcription error: {}", &[&e]).into(),
+                                    );
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+            Err(e) => {
+                ui.set_status(
+                    trf(
+                        "Не удалось начать запись: {}",
+                        "Cannot start recording: {}",
+                        &[&e],
+                    )
+                    .into(),
+                );
+            }
+        }
+    });
+
+    let ui_weak = ui.as_weak();
     let models_refresh = models.clone();
     let settings_refresh = app_settings.clone();
     ui.on_refresh_models(move |url_in, key_in| {
@@ -3964,6 +5294,12 @@ fn main() -> Result<(), slint::PlatformError> {
                                         .get(id.as_str())
                                         .map(|p| p.enabled && !p.text.trim().is_empty())
                                         .unwrap_or(false),
+                                    favorite: settings_models
+                                        .lock()
+                                        .unwrap()
+                                        .favorites
+                                        .iter()
+                                        .any(|f| f == id.as_str()),
                                 });
                             }
                             let added = rows.len() - manual.len();
@@ -3973,6 +5309,8 @@ fn main() -> Result<(), slint::PlatformError> {
                                 sync_models_settings(&vec_model, &mut st);
                                 save_settings(&st);
                             }
+                            refresh_favorites(&ui, &vec_model, &settings_models.lock().unwrap());
+                            sync_compare_models(&ui, &vec_model);
                             ui.set_settings_status(
                                 trf(
                                     "Найдено моделей: {} (всего: {})",
@@ -3995,6 +5333,341 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             });
         });
+    });
+
+    let ui_weak = ui.as_weak();
+    let models_fav = models.clone();
+    let settings_fav = app_settings.clone();
+    ui.on_toggle_favorite(move |name| {
+        let ui = ui_weak.upgrade().unwrap();
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        {
+            let mut st = settings_fav.lock().unwrap();
+            if let Some(pos) = st.favorites.iter().position(|f| f == &name) {
+                st.favorites.remove(pos);
+            } else if models_fav.iter().any(|m| m.name.as_str() == name) {
+                st.favorites.push(name.clone());
+            } else {
+                return;
+            }
+            save_settings(&st);
+        }
+        {
+            let st = settings_fav.lock().unwrap();
+            refresh_favorites(&ui, &models_fav, &st);
+            let favs = st.favorites.clone();
+            drop(st);
+            let model_rc = ModelRc::from(models_fav.clone());
+            if let Some(vm) = model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>() {
+                for i in 0..vm.row_count() {
+                    if let Some(mut row) = vm.row_data(i) {
+                        let now = favs.iter().any(|f| f == &row.name.to_string());
+                        if row.favorite != now {
+                            row.favorite = now;
+                            vm.set_row_data(i, row);
+                        }
+                    }
+                }
+                sort_models_by_favorite(vm);
+            }
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_compare_pick_model(move |slot, index| {
+        let ui = ui_weak.upgrade().unwrap();
+        if ui.get_compare_busy() {
+            return;
+        }
+        let rc = ui.get_compare_models();
+        let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+            return;
+        };
+        if index < 0 || index as usize >= vm.row_count() {
+            return;
+        }
+        let picked = vm
+            .row_data(index as usize)
+            .map(|r| r.name.to_string())
+            .unwrap_or_default();
+        let selected: Vec<String> = vm
+            .iter()
+            .filter(|r| r.selected)
+            .map(|r| r.name.to_string())
+            .collect();
+        let mut first = selected.first().cloned().unwrap_or_default();
+        let mut second = selected.get(1).cloned().unwrap_or_default();
+        if slot == 0 {
+            first = picked.clone();
+            if second == picked {
+                second.clear();
+            }
+        } else {
+            second = picked.clone();
+            if first == picked {
+                first.clear();
+            }
+        }
+        for i in 0..vm.row_count() {
+            if let Some(mut row) = vm.row_data(i) {
+                let name = row.name.to_string();
+                let now = name == first || name == second;
+                if row.selected != now {
+                    row.selected = now;
+                    vm.set_row_data(i, row);
+                }
+            }
+        }
+        ui.set_compare_slot0(first.into());
+        ui.set_compare_slot1(second.into());
+        let count = vm.iter().filter(|r| r.selected).count();
+        ui.set_compare_selected_count(count as i32);
+        reorder_compare_models(&ui);
+    });
+
+    let ui_weak = ui.as_weak();
+    let models_cmp_send = models.clone();
+    let settings_cmp_send = app_settings.clone();
+    let compares_cmp_send = compares.clone();
+    let active_compare_send = active_compare.clone();
+    ui.on_compare_send(move |text| {
+        let ui = ui_weak.upgrade().unwrap();
+        let text = text.trim().to_string();
+        if text.is_empty() || ui.get_compare_busy() {
+            return;
+        }
+        let rc = ui.get_compare_models();
+        let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+            return;
+        };
+        let mut targets: Vec<(usize, ModelCfg)> = Vec::new();
+        for i in 0..vm.row_count() {
+            if let Some(row) = vm.row_data(i) {
+                if !row.selected {
+                    continue;
+                }
+                if let Some(m) = models_cmp_send.iter().find(|m| m.name == row.name) {
+                    targets.push((i, ModelCfg::from_info(&m)));
+                }
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        for i in 0..vm.row_count() {
+            if let Some(mut row) = vm.row_data(i) {
+                if row.selected {
+                    row.status = 1;
+                    row.blocks = empty_blocks();
+                    vm.set_row_data(i, row);
+                }
+            }
+        }
+        ui.set_compare_prompt(text.clone().into());
+        ui.set_compare_busy(true);
+        ui.set_status("".into());
+        ui.set_compare_verdict(-1);
+        ui.set_compare_answered(false);
+        let chat_idx = ui.get_active_compare_index();
+        {
+            let mut cs = compares_cmp_send.lock().unwrap();
+            let ai = active_compare_send.get();
+            if ai >= 0 {
+                if let Some(chat) = cs.get_mut(ai as usize) {
+                    chat.prompt = text.clone();
+                    if chat.title.is_empty() {
+                        let t = compare_title_from(&text);
+                        if !t.is_empty() {
+                            chat.title = t;
+                        }
+                    }
+                    chat.models = targets.iter().map(|(_, c)| c.name.clone()).collect();
+                    chat.answers = Vec::new();
+                    chat.verdict = -1;
+                    save_compares(&cs);
+                    refresh_compare_list(&ui, &cs);
+                }
+            }
+        }
+        let total = targets.len();
+        let done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for (idx, cfg) in targets {
+            let ui_w = ui_weak.clone();
+            let done_c = done.clone();
+            let compares_res = compares_cmp_send.clone();
+            let sysp = system_prompt_for(&settings_cmp_send.lock().unwrap(), &cfg.name);
+            let msgs = with_system_prompt(&[("user".to_string(), text.clone())], sysp.as_deref());
+            thread::spawn(move || {
+                let result = request_chat_keys(&cfg, &msgs, &[], &mut |_, _| {});
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(ui) = ui_w.upgrade() else { return };
+                    let rc = ui.get_compare_models();
+                    let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+                        return;
+                    };
+                    if let Some(mut row) = vm.row_data(idx) {
+                        let (status, answer_text) = match &result {
+                            Ok(answer) => (2, answer.clone()),
+                            Err(e) => (
+                                3,
+                                format!(
+                                    "{} {}",
+                                    trs("Ошибка запроса:", "Request error:"),
+                                    e
+                                ),
+                            ),
+                        };
+                        let row_name = row.name.to_string();
+                        row.status = status;
+                        row.text = answer_text.clone().into();
+                        row.blocks = parse_markdown(&answer_text);
+                        vm.set_row_data(idx, row);
+                        if chat_idx >= 0 {
+                            let mut cs = compares_res.lock().unwrap();
+                            if let Some(chat) = cs.get_mut(chat_idx as usize) {
+                                if let Some(pos) = chat.answers.iter().position(|a| a.0 == row_name) {
+                                    chat.answers[pos] = (row_name, status, answer_text);
+                                } else {
+                                    chat.answers.push((row_name, status, answer_text));
+                                }
+                                save_compares(&cs);
+                            }
+                        }
+                    }
+                    let d = done_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    if d >= total {
+                        ui.set_compare_busy(false);
+                        let ans = compare_all_answered(&ui);
+                        ui.set_compare_answered(ans);
+                    }
+                });
+            });
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    let compares_clear = compares.clone();
+    let active_compare_clear = active_compare.clone();
+    ui.on_compare_clear(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        if ui.get_compare_busy() {
+            return;
+        }
+        let rc = ui.get_compare_models();
+        let Some(vm) = rc.as_any().downcast_ref::<VecModel<CompareModel>>() else {
+            return;
+        };
+        for i in 0..vm.row_count() {
+            if let Some(mut row) = vm.row_data(i) {
+                row.status = 0;
+                row.text = "".into();
+                row.blocks = empty_blocks();
+                vm.set_row_data(i, row);
+            }
+        }
+        ui.set_compare_prompt("".into());
+        ui.set_compare_verdict(-1);
+        ui.set_compare_answered(false);
+        let ai = active_compare_clear.get();
+        if ai >= 0 {
+            let mut cs = compares_clear.lock().unwrap();
+            if let Some(chat) = cs.get_mut(ai as usize) {
+                chat.prompt = String::new();
+                chat.answers = Vec::new();
+                chat.verdict = -1;
+                save_compares(&cs);
+                refresh_compare_list(&ui, &cs);
+            }
+        }
+    });
+
+    let ui_weak = ui.as_weak();
+    let compares_verdict = compares.clone();
+    let active_compare_verdict = active_compare.clone();
+    let settings_verdict = app_settings.clone();
+    let models_verdict = models.clone();
+    ui.on_compare_set_verdict(move |verdict| {
+        let ui = ui_weak.upgrade().unwrap();
+        if ui.get_compare_busy()
+            || !ui.get_compare_answered()
+            || !(0..=3).contains(&verdict)
+        {
+            return;
+        }
+        let prev = ui.get_compare_verdict();
+        let next = if prev == verdict { -1 } else { verdict };
+        ui.set_compare_verdict(next);
+        let ai = active_compare_verdict.get();
+        if ai >= 0 {
+            let mut cs = compares_verdict.lock().unwrap();
+            if let Some(chat) = cs.get_mut(ai as usize) {
+                chat.verdict = next;
+                save_compares(&cs);
+            }
+        }
+        let name_a = ui.get_compare_slot0().to_string();
+        let name_b = ui.get_compare_slot1().to_string();
+        if name_a.is_empty()
+            || name_b.is_empty()
+            || name_a == name_b
+        {
+            return;
+        }
+        let undo = match prev {
+            0 => (-1, 1),
+            1 => (-1, -1),
+            2 => (1, 1),
+            3 => (1, -1),
+            _ => (0, 0),
+        };
+        let apply = match next {
+            0 => (1, -1),
+            1 => (1, 1),
+            2 => (-1, -1),
+            3 => (-1, 1),
+            _ => (0, 0),
+        };
+        let d0 = undo.0 + apply.0;
+        let d1 = undo.1 + apply.1;
+        if d0 == 0 && d1 == 0 {
+            return;
+        }
+        let mut st = settings_verdict.lock().unwrap();
+        *st.ratings.entry(name_a).or_insert(0) += d0;
+        *st.ratings.entry(name_b).or_insert(0) += d1;
+        save_settings(&st);
+        refresh_ratings(&ui, &models_verdict, &st);
+    });
+
+    let ui_weak = ui.as_weak();
+    let compares_delc = compares.clone();
+    let active_compare_delc = active_compare.clone();
+    ui.on_delete_compare_chat(move |index| {
+        if index < 0 {
+            return;
+        }
+        let ui = ui_weak.upgrade().unwrap();
+        let index = index as usize;
+        let mut cs = compares_delc.lock().unwrap();
+        if index >= cs.len() {
+            return;
+        }
+        cs.remove(index);
+        let ai = active_compare_delc.get();
+        if ai == index as i32 {
+            active_compare_delc.set(-1);
+            ui.set_active_compare_index(-1);
+            ui.set_compare_mode(false);
+            reset_compare_view(&ui);
+        } else if ai > index as i32 {
+            active_compare_delc.set(ai - 1);
+            ui.set_active_compare_index(ai - 1);
+        }
+        save_compares(&cs);
+        refresh_compare_list(&ui, &cs);
     });
 
     let ui_weak = ui.as_weak();
@@ -4025,6 +5698,24 @@ fn main() -> Result<(), slint::PlatformError> {
         if send_idx >= sessions_send.lock().unwrap().len() {
             return;
         }
+        let files: Vec<AttachedFile> = std::mem::take(&mut *attachments().lock().unwrap());
+        refresh_attachments(&ui);
+        let mut display = text.clone();
+        if !files.is_empty() {
+            let marks = files
+                .iter()
+                .map(|f| format!("[📎 {} ({})]", f.name, f.meta))
+                .collect::<Vec<_>>()
+                .join("\n");
+            display.push_str("\n\n");
+            display.push_str(&marks);
+        }
+        let file_texts: Vec<String> = files.iter().filter_map(|f| f.text.clone()).collect();
+        let images: Vec<(String, String)> = files
+            .iter()
+            .filter(|f| f.mime.is_some())
+            .map(|f| (f.mime.clone().unwrap(), base64_encode(&f.data)))
+            .collect();
         let is_assistant = sessions_send.lock().unwrap()[send_idx].project == ASSISTANT_MARK;
         let cfg = if is_assistant {
             let am = settings_send.lock().unwrap().assistant_model.clone();
@@ -4045,17 +5736,11 @@ fn main() -> Result<(), slint::PlatformError> {
             if store[send_idx].title.is_empty() {
                 store[send_idx].title = chat_title_from(&text);
             }
-            store[send_idx].messages.push(("user".into(), text.clone()));
+            store[send_idx].messages.push(("user".into(), display.clone()));
         }
         chat_send.push(ChatMsg {
             role: "user".into(),
-            blocks: ModelRc::from(Rc::new(VecModel::from(vec![Block {
-                kind: 0,
-                text: text.clone().into(),
-                lang: "".into(),
-                filename: "".into(),
-                code_lines: empty_code_lines(),
-            }]))),
+            blocks: user_msg_blocks(&text, &files),
         });
         refresh_sidebar(&ui, &projects_send.lock().unwrap(), &sessions_send.lock().unwrap(), send_idx, &groups_send.lock().unwrap(), active_group_send.get(), ui.get_group_mode());
         save_sessions(&sessions_send.lock().unwrap(), &projects_send.lock().unwrap(), send_idx);
@@ -4151,7 +5836,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                         }
                     } else {
-                        request_chat(&amp_cfg, &amp_msgs)
+                        request_chat(&amp_cfg, &amp_msgs, &[])
                     };
                     if let Ok(enhanced) = enhanced {
                         let enhanced = enhanced.trim().to_string();
@@ -4208,11 +5893,13 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             }
+            inject_attachments(&mut msgs, &file_texts);
             let result = if use_streaming {
                 let acc = Arc::new(std::sync::Mutex::new(String::new()));
                 match request_chat_stream_keys(
                     &cfg,
                     &msgs,
+                    &images,
                     &acc,
                     send_idx,
                     &ui_weak2,
@@ -4230,7 +5917,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             } else {
-                request_chat_keys(&cfg, &msgs, &mut on_switch)
+                request_chat_keys(&cfg, &msgs, &images, &mut on_switch)
             };
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = ui_weak2.upgrade() {
@@ -4326,6 +6013,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let active_feat = active.clone();
     let groups_feat = groups.clone();
     let active_group_feat = active_group.clone();
+    let active_compare_feat = active_compare.clone();
     ui.on_features_changed(move || {
         let ui = ui_weak.upgrade().unwrap();
         {
@@ -4333,12 +6021,18 @@ fn main() -> Result<(), slint::PlatformError> {
             s.feat_projects = ui.get_feat_projects();
             s.feat_groups = ui.get_feat_groups();
             s.feat_assistant = ui.get_feat_assistant();
+            s.feat_compare = ui.get_feat_compare();
             save_settings(&s);
         }
         if !ui.get_feat_groups() && ui.get_group_mode() {
             active_group_feat.set(-1);
             ui.set_group_mode(false);
             ui.set_active_group_index(-1);
+        }
+        if !ui.get_feat_compare() && ui.get_compare_mode() {
+            active_compare_feat.set(-1);
+            ui.set_compare_mode(false);
+            ui.set_active_compare_index(-1);
         }
         enforce_features(&ui, &sessions_feat, &active_feat);
         refresh_sidebar(
@@ -4384,6 +6078,16 @@ fn main() -> Result<(), slint::PlatformError> {
         s.amp_prompt = prompt.to_string();
         s.amp_visible = visible;
         s.amp_streaming = stream;
+        save_settings(&s);
+    });
+
+    let settings_voice = app_settings.clone();
+    ui.on_voice_changed(move |model| {
+        let mut s = settings_voice.lock().unwrap();
+        s.voice_model = model.trim().to_string();
+        if s.voice_model.is_empty() {
+            s.voice_model = "whisper-1".to_string();
+        }
         save_settings(&s);
     });
 
@@ -4864,11 +6568,11 @@ mod tests {
             keys: Vec::new(),
             key_idx: 0,
         };
-        let body = chat_request_body(&cfg, &[("user".to_string(), "hi".to_string())], false);
+        let body = chat_request_body(&cfg, &[("user".to_string(), "hi".to_string())], false, &[]);
         assert_eq!(body["temperature"], 0.5);
         assert_eq!(body["stream"], false);
         set_gen_options(0.0, false);
-        let body = chat_request_body(&cfg, &[("user".to_string(), "hi".to_string())], false);
+        let body = chat_request_body(&cfg, &[("user".to_string(), "hi".to_string())], false, &[]);
         assert!(body.get("temperature").is_none());
         set_gen_options(0.7, false);
     }
@@ -4999,6 +6703,7 @@ mod tests {
             manual: true,
             local: false,
             prompt_set: false,
+            favorite: false,
         };
         let cfg = ModelCfg::from_info(&info);
         assert_eq!(cfg.key, "k2");
@@ -5019,6 +6724,7 @@ mod tests {
             manual: true,
             local: false,
             prompt_set: false,
+            favorite: false,
         };
         let cfg = ModelCfg::from_info(&info);
         assert_eq!(cfg.key, "k1");
@@ -5035,6 +6741,7 @@ mod tests {
             manual: true,
             local: false,
             prompt_set: false,
+            favorite: false,
         };
         let cfg = ModelCfg::from_info(&info);
         assert_eq!(cfg.key, "legacy");
