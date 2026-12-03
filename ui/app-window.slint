@@ -5191,7 +5191,7 @@ export component AppWindow inherits Window {
                         font-size: 11px;
                         font-weight: 700;
                         overflow: elide;
-                        color: Theme.text-faint;
+                        color: Theme.copper;
                     }
 
                     Rectangle {
@@ -5303,7 +5303,9 @@ export component AppWindow inherits Window {
                                     font-size: 11px;
                                     font-weight: it.kind == 0 || it.kind == 3 || it.kind == 6 ? 700 : 400;
                                     overflow: elide;
-                                    color: it.active && it.kind != 0 && it.kind != 3 && it.kind != 6 ? Theme.text : Theme.text-dim;
+                                    color: it.kind == 0 || it.kind == 3 || it.kind == 6
+                                        ? Theme.copper
+                                        : (it.active ? Theme.text : Theme.text-dim);
                                 }
 
                                 // «+» у проекта — новый чат внутри проекта
@@ -5476,7 +5478,7 @@ export component AppWindow inherits Window {
                                         font-size: 11px;
                                         font-weight: 700;
                                         overflow: elide;
-                                        color: Theme.text-faint;
+                                        color: Theme.copper;
                                     }
 
                                     Rectangle {
