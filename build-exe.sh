@@ -38,8 +38,8 @@ EOF
 fi
 
 if [ ! -x "$BIN" ]; then
-    echo "==> Сборка: cargo build --release --target $TARGET (первый раз — долго)"
-    cargo build --release --target "$TARGET"
+    echo "==> Сборка: cargo build --release --target $TARGET --no-default-features (первый раз — долго)"
+    cargo build --release --target "$TARGET" --no-default-features
 else
     echo "==> Готовый $BIN найден. Пересобрать заново: rm -rf target/$TARGET && ./build-exe.sh"
 fi
