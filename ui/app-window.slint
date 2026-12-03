@@ -5249,8 +5249,13 @@ export component AppWindow inherits Window {
                             spacing: 2px;
 
                             for it[i] in root.sidebar-items: Rectangle {
-                                height: it.kind == 0 || it.kind == 3 || it.kind == 6 ? 26px : 30px;
-                                border-radius: 8px;
+                                height: it.kind == 0 || it.kind == 3 || it.kind == 6 ? 40px : 30px;
+
+                                Rectangle {
+                                    y: parent.height - self.height;
+                                    width: 100%;
+                                    height: it.kind == 0 || it.kind == 3 || it.kind == 6 ? 26px : 30px;
+                                    border-radius: 8px;
                                 border-width: 1px;
                                 border-color: it.active && it.kind != 0 && it.kind != 3 && it.kind != 6
                                     ? Theme.user-border
@@ -5443,11 +5448,13 @@ export component AppWindow inherits Window {
                                         animate icon-color { duration: 140ms; }
                                     }
                                 }
+                                }
                             }
 
                             // ===== Секция «Сравнение» =====
                             if root.feat-compare: VerticalLayout {
                                 spacing: 2px;
+                                padding-top: 14px;
 
                                 Rectangle {
                                     height: 26px;
