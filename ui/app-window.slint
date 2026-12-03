@@ -3725,30 +3725,12 @@ component CompareView inherits Rectangle {
                     padding-right: 8px;
                     spacing: 8px;
 
-                    Rectangle {
-                        width: 28px;
-                        height: 28px;
-                        border-radius: 9px;
-                        border-width: 1px;
-                        border-color: attach-touch.has-hover ? Theme.copper : Theme.menu-border;
-                        background: attach-touch.has-hover ? Theme.row-hover : Theme.row-bg;
-                        animate background { duration: 140ms; }
-
-                        attach-touch := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => {
-                                cinput.text = cinput.text + root.attach-file();
-                            }
-                        }
-
-                        Text {
-                            width: 100%;
-                            height: 100%;
-                            text: "📎";
-                            font-size: 13px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                            opacity: attach-touch.has-hover ? 1 : 0.75;
+                    IconButton {
+                        icon-type: 0;
+                        size: 32px;
+                        y: (parent.height - self.height) / 2;
+                        clicked => {
+                            cinput.text = cinput.text + root.attach-file();
                         }
                     }
 
@@ -3781,6 +3763,7 @@ component CompareView inherits Rectangle {
                     Rectangle {
                         width: 120px;
                         height: 28px;
+                        y: (parent.height - self.height) / 2;
                         border-radius: 9px;
                         border-width: 1px;
                         border-color: dd0-touch.has-hover ? Theme.copper : Theme.menu-border;
@@ -3819,6 +3802,7 @@ component CompareView inherits Rectangle {
                     Rectangle {
                         width: 120px;
                         height: 28px;
+                        y: (parent.height - self.height) / 2;
                         border-radius: 9px;
                         border-width: 1px;
                         border-color: dd1-touch.has-hover ? Theme.copper : Theme.menu-border;
