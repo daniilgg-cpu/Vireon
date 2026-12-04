@@ -15,6 +15,13 @@ export struct ModelInfo {
     favorite: bool,
 }
 
+export struct OllamaModel {
+    name: string,
+    desc: string,
+    size: string,
+    installed: bool,
+}
+
 export struct CodeSpan {
     text: string,
     kind: int,
@@ -173,6 +180,19 @@ export global L10n {
         if (s == "Поведение приложения") { return "App behavior"; }
         if (s == "Модели") { return "Models"; }
         if (s == "Подключённые") { return "Connected"; }
+        if (s == "Локальные модели") { return "Local models"; }
+        if (s == "Модели на вашем компьютере и серверах в локальной сети") { return "Models on your computer and LAN servers"; }
+        if (s == "Подключённые локальные модели") { return "Connected local models"; }
+        if (s == "Локальные модели не подключены") { return "No local models connected"; }
+        if (s == "Скачать модель из Ollama") { return "Download a model from Ollama"; }
+        if (s == "Меню моделей откроется из вашего сервера Ollama — выберите модель и она скачается и подключится автоматически") { return "The model menu opens from your Ollama server — pick a model and it will be downloaded and connected automatically"; }
+        if (s == "Адрес Ollama (напр. http://localhost:11434)") { return "Ollama address (e.g. http://localhost:11434)"; }
+        if (s == "Открыть меню моделей") { return "Open model menu"; }
+        if (s == "Меню моделей Ollama") { return "Ollama model menu"; }
+        if (s == "Установлена") { return "Installed"; }
+        if (s == "Скачать") { return "Download"; }
+        if (s == "Загрузка...") { return "Downloading..."; }
+        if (s == "Имя модели вручную (напр. llama3.2:3b)") { return "Model name manually (e.g. llama3.2:3b)"; }
         if (s == "ID модели") { return "Model ID"; }
         if (s == "ID модели (как на сервере, напр. qwen2.5:7b)") { return "Model ID (as on the server, e.g. qwen2.5:7b)"; }
         if (s == "Системный промпт") { return "System prompt"; }
@@ -1971,11 +1991,24 @@ component SettingsView inherits Rectangle {
     in-out property <bool> amp-visible: false;
     in-out property <bool> amp-stream: false;
     in-out property <string> voice-model: "";
+    in-out property <[OllamaModel]> ollama-catalog;
+    in-out property <bool> ollama-dlg-open: false;
+    in-out property <string> ollama-url: "http://localhost:11434";
+    in-out property <string> ollama-custom: "";
+    in-out property <string> ollama-status: "";
+    in-out property <string> ollama-error: "";
+    in-out property <string> ollama-pull-name: "";
+    in-out property <float> ollama-pull-progress: -1.0;
+    in-out property <bool> ollama-busy: false;
+    in-out property <int> local-models-count: 0;
     callback add-model(string /* name */, string /* id */, string /* url */, string /* key */, string /* power */);
     callback assistant-model-changed(string /* name */);
     callback voice-changed(string /* model */);
     callback amp-changed(bool /* enabled */, string /* model */, string /* prompt */, bool /* visible in chat */, bool /* streaming */);
     callback refresh-models(string /* url */, string /* key */);
+    callback ollama-open-dlg;
+    callback ollama-pull(string /* model name */, string /* base url, empty = ollama-url */);
+    callback ollama-close-dlg;
     callback set-model-power(int /* index */, string /* power */);
     callback remove-model(int /* index */);
     callback edit-model(int /* index */);
@@ -2028,6 +2061,7 @@ component SettingsView inherits Rectangle {
                 : root.page == "amp" ? L10n.tr("Усилитель промптов")
                 : root.page == "chatgen" ? L10n.tr("Чат и генерация")
                 : root.page == "rating" ? L10n.tr("Рейтинг")
+                : root.page == "local" ? L10n.tr("Локальные модели")
                 : L10n.tr("Модели");
             font-size: 22px;
             font-weight: 800;
@@ -2046,6 +2080,7 @@ component SettingsView inherits Rectangle {
                 : root.page == "amp" ? L10n.tr("Улучшение промптов перед отправкой модели")
                 : root.page == "chatgen" ? L10n.tr("Параметры генерации ответов")
                 : root.page == "rating" ? L10n.tr("Рейтинг моделей по вашим оценкам в сравнении")
+                : root.page == "local" ? L10n.tr("Модели на вашем компьютере и серверах в локальной сети")
                 : L10n.tr("Подключение AI-моделей (OpenAI-совместимый API)");
             font-size: 12.5px;
             color: Theme.text-dim;
@@ -3184,6 +3219,151 @@ component SettingsView inherits Rectangle {
             }
         }
 
+        // ===== Страница «Локальные модели» =====
+        if root.page == "local": Rectangle {
+            max-height: 620px;
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.stroke-soft;
+            background: Theme.card;
+            drop-shadow-blur: 14px;
+            drop-shadow-color: rgba(0, 0, 0, 0.45);
+            drop-shadow-offset-y: 4px;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 12px;
+
+                Text {
+                    text: L10n.tr("Подключённые локальные модели");
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.copper-light;
+                }
+
+                if root.local-models-count == 0: Rectangle {
+                    height: 46px;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.row-bg;
+                    Text {
+                        text: L10n.tr("Локальные модели не подключены");
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        color: Theme.text-faint;
+                    }
+                }
+
+                for m[i] in root.connected-models: Rectangle {
+                    visible: m.local;
+                    height: 46px;
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.row-bg;
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 10px;
+
+                        Rectangle {
+                            width: 8px;
+                            Rectangle {
+                                x: (parent.width - 8px) / 2;
+                                y: (parent.height - 8px) / 2;
+                                width: 8px;
+                                height: 8px;
+                                border-radius: 4px;
+                                background: Theme.copper-light;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+
+                            Text {
+                                text: m.name;
+                                font-size: 12.5px;
+                                font-weight: 600;
+                                color: Theme.text;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: m.url;
+                                font-size: 10.5px;
+                                color: Theme.text-faint;
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        Rectangle {
+                            width: 26px;
+                            Rectangle {
+                                y: (parent.height - 26px) / 2;
+                                width: parent.width;
+                                height: 26px;
+                                border-radius: 7px;
+                                background: ldel-touch.has-hover ? Theme.del-hover-bg : transparent;
+                                animate background { duration: 120ms; }
+
+                                ldel-touch := TouchArea {
+                                    mouse-cursor: pointer;
+                                    clicked => { root.remove-model(i); }
+                                }
+
+                                XIcon {
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    width: 12px;
+                                    height: 12px;
+                                    icon-color: ldel-touch.has-hover ? Theme.error : Theme.text-faint;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle { height: 1px; background: Theme.stroke-soft; }
+
+                Text {
+                    text: L10n.tr("Скачать модель из Ollama");
+                    font-size: 13px;
+                    font-weight: 700;
+                    color: Theme.copper-light;
+                }
+
+                Text {
+                    text: L10n.tr("Меню моделей откроется из вашего сервера Ollama — выберите модель и она скачается и подключится автоматически");
+                    font-size: 11px;
+                    color: Theme.text-dim;
+                    wrap: word-wrap;
+                }
+
+                FieldInput {
+                    placeholder: L10n.tr("Адрес Ollama (напр. http://localhost:11434)");
+                    text <=> root.ollama-url;
+                }
+
+                Rectangle {
+                    height: 32px;
+                    width: 220px;
+                    CopperButton {
+                        width: parent.width;
+                        height: parent.height;
+                        label: L10n.tr("Открыть меню моделей");
+                        clicked => { root.ollama-open-dlg(); }
+                    }
+                }
+            }
+        }
+
         // ===== Страница «Усилитель промптов» =====
         if root.page == "amp": Rectangle {
             max-height: 460px;
@@ -3720,6 +3900,275 @@ component SettingsView inherits Rectangle {
                         vertical-alignment: center;
                         color: Theme.text;
                     }
+                }
+            }
+        }
+    }
+
+    // ===== Диалог выбора модели Ollama =====
+    if root.ollama-dlg-open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #00000080;
+
+        TouchArea { }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: 470px;
+            height: min(parent.height - 40px, 540px);
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.menu-border;
+            background: Theme.card;
+            clip: true;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: L10n.tr("Меню моделей Ollama");
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Rectangle {
+                        width: 26px;
+                        height: 26px;
+                        border-radius: 7px;
+                        background: oll-close-touch.has-hover ? Theme.del-hover-bg : transparent;
+                        animate background { duration: 120ms; }
+                        oll-close-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.ollama-close-dlg(); }
+                        }
+                        XIcon {
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            width: 12px;
+                            height: 12px;
+                            icon-color: oll-close-touch.has-hover ? Theme.error : Theme.text-faint;
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.ollama-url;
+                    font-size: 11px;
+                    color: Theme.text-faint;
+                }
+
+                Rectangle {
+                    border-radius: 10px;
+                    border-width: 1px;
+                    border-color: Theme.stroke-soft;
+                    background: Theme.row-bg;
+                    vertical-stretch: 1;
+                    min-height: 160px;
+
+                    Flickable {
+                        x: 6px;
+                        width: parent.width - 12px;
+                        y: 6px;
+                        height: parent.height - 12px;
+                        content-width: self.width;
+
+                        VerticalLayout {
+                            spacing: 6px;
+
+                            for c in root.ollama-catalog: Rectangle {
+                                min-height: 54px;
+                                border-radius: 9px;
+                                border-width: 1px;
+                                border-color: Theme.stroke-soft;
+                                background: Theme.chip-bg;
+
+                                HorizontalLayout {
+                                    padding-left: 10px;
+                                    padding-right: 10px;
+                                    padding-top: 7px;
+                                    padding-bottom: 7px;
+                                    spacing: 10px;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 2px;
+
+                                        HorizontalLayout {
+                                            spacing: 6px;
+
+                                            Text {
+                                                text: c.name;
+                                                font-size: 12px;
+                                                font-weight: 600;
+                                                vertical-alignment: center;
+                                                color: Theme.text;
+                                                overflow: elide;
+                                            }
+
+                                            Rectangle {
+                                                width: 64px;
+                                                height: 16px;
+                                                border-radius: 5px;
+                                                background: Theme.badge-bg;
+                                                Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: c.size;
+                                                    font-size: 9.5px;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                    color: Theme.text-dim;
+                                                }
+                                            }
+                                        }
+
+                                        Text {
+                                            text: c.desc;
+                                            font-size: 10.5px;
+                                            color: Theme.text-faint;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    Rectangle { horizontal-stretch: 1; }
+
+                                    if c.installed: Text {
+                                        width: 90px;
+                                        text: L10n.tr("Установлена");
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: right;
+                                        color: Theme.copper-light;
+                                    }
+
+                                    if !c.installed && root.ollama-pull-name != c.name: Rectangle {
+                                        width: 96px;
+                                        height: 28px;
+                                        border-radius: 8px;
+                                        background: @linear-gradient(180deg, Theme.btn-grad-1 0%, Theme.btn-grad-2 100%);
+
+                                        oll-pull-touch := TouchArea {
+                                            mouse-cursor: pointer;
+                                            enabled: !root.ollama-busy;
+                                            clicked => { root.ollama-pull(c.name, ""); }
+                                        }
+
+                                        Text {
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text: L10n.tr("Скачать");
+                                            font-size: 11.5px;
+                                            font-weight: 700;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                            color: Theme.copper-btn-text;
+                                        }
+                                    }
+
+                                    if root.ollama-pull-name == c.name: Text {
+                                        width: 96px;
+                                        text: L10n.tr("Загрузка...");
+                                        font-size: 11px;
+                                        vertical-alignment: center;
+                                        horizontal-alignment: right;
+                                        color: Theme.copper-light;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.ollama-pull-name != "": Rectangle {
+                    height: 6px;
+                    border-radius: 3px;
+                    background: Theme.stroke-soft;
+                    clip: true;
+
+                    if root.ollama-pull-progress >= 0: Rectangle {
+                        x: 0;
+                        y: 0;
+                        height: parent.height;
+                        width: parent.width * clamp(root.ollama-pull-progress / 100.0, 0.0, 1.0);
+                        border-radius: 3px;
+                        background: Theme.copper-light;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Rectangle {
+                        height: 34px;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: Theme.stroke-soft;
+                        background: Theme.chip-bg;
+                        horizontal-stretch: 1;
+                        TextInput {
+                            x: 10px;
+                            width: parent.width - 20px;
+                            y: (parent.height - self.preferred-height) / 2;
+                            font-size: 12.5px;
+                            color: Theme.text;
+                            text <=> root.ollama-custom;
+                        }
+                        if root.ollama-custom == "": Text {
+                            x: 10px;
+                            y: (parent.height - self.preferred-height) / 2;
+                            text: L10n.tr("Имя модели вручную (напр. llama3.2:3b)");
+                            font-size: 12px;
+                            color: Theme.text-faint;
+                        }
+                    }
+
+                    Rectangle {
+                        width: 96px;
+                        height: 34px;
+                        border-radius: 8px;
+                        background: @linear-gradient(180deg, Theme.btn-grad-1 0%, Theme.btn-grad-2 100%);
+
+                        oll-custom-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            enabled: !root.ollama-busy && root.ollama-custom != "";
+                            clicked => {
+                                root.ollama-pull(root.ollama-custom, "");
+                                root.ollama-custom = "";
+                            }
+                        }
+
+                        Text {
+                            width: parent.width;
+                            height: parent.height;
+                            text: L10n.tr("Скачать");
+                            font-size: 11.5px;
+                            font-weight: 700;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            color: Theme.copper-btn-text;
+                        }
+                    }
+                }
+
+                if root.ollama-status != "": Text {
+                    text: root.ollama-status;
+                    font-size: 11.5px;
+                    color: Theme.copper-light;
+                    wrap: word-wrap;
+                }
+
+                if root.ollama-error != "": Text {
+                    text: root.ollama-error;
+                    font-size: 11.5px;
+                    color: Theme.error;
+                    wrap: word-wrap;
                 }
             }
         }
@@ -4998,6 +5447,16 @@ export component AppWindow inherits Window {
     in-out property <string> group-wizard-prompt: "";
     in-out property <string> group-wizard-error: "";
     in-out property <[GroupCheckModel]> group-check-models;
+    in-out property <[OllamaModel]> ollama-catalog;
+    in-out property <bool> ollama-dlg-open: false;
+    in-out property <string> ollama-url: "http://localhost:11434";
+    in-out property <string> ollama-custom: "";
+    in-out property <string> ollama-status: "";
+    in-out property <string> ollama-error: "";
+    in-out property <string> ollama-pull-name: "";
+    in-out property <float> ollama-pull-progress: -1.0;
+    in-out property <bool> ollama-busy: false;
+    in-out property <int> local-models-count: 0;
 
     callback send-message(string /* text */);
     callback toggle-favorite(string /* name */);
@@ -5044,6 +5503,9 @@ export component AppWindow inherits Window {
     callback toggle-voice;
     callback remove-attachment(int /* index */);
     callback voice-changed(string /* model */);
+    callback ollama-open-dlg;
+    callback ollama-pull(string /* model name */, string /* base url, empty = ollama-url */);
+    callback ollama-close-dlg;
 
 
     out property <length> chat-view-height: wv.chat-view-height;
@@ -5682,6 +6144,12 @@ export component AppWindow inherits Window {
                     }
                     NavItem {
                         vertical-stretch: 0;
+                        label: L10n.tr("Локальные модели");
+                        active: root.settings-page == "local";
+                        open => { root.settings-page = "local"; }
+                    }
+                    NavItem {
+                        vertical-stretch: 0;
                         label: L10n.tr("Рейтинг");
                         active: root.settings-page == "rating";
                         open => { root.settings-page = "rating"; }
@@ -5854,6 +6322,19 @@ export component AppWindow inherits Window {
                 amp-changed(enabled, model, prompt, visible, stream) => { root.amp-changed(enabled, model, prompt, visible, stream); }
                 voice-model <=> root.voice-model;
                 voice-changed(m) => { root.voice-changed(m); }
+                ollama-catalog <=> root.ollama-catalog;
+                ollama-dlg-open <=> root.ollama-dlg-open;
+                ollama-url <=> root.ollama-url;
+                ollama-custom <=> root.ollama-custom;
+                ollama-status <=> root.ollama-status;
+                ollama-error <=> root.ollama-error;
+                ollama-pull-name <=> root.ollama-pull-name;
+                ollama-pull-progress <=> root.ollama-pull-progress;
+                ollama-busy <=> root.ollama-busy;
+                local-models-count <=> root.local-models-count;
+                ollama-open-dlg => { root.ollama-open-dlg(); }
+                ollama-pull(name, url) => { root.ollama-pull(name, url); }
+                ollama-close-dlg => { root.ollama-close-dlg(); }
                 refresh-models(url, key) => { root.refresh-models(url, key); }
                 set-model-power(index, power) => { root.set-model-power(index, power); }
                 remove-model(index) => { root.remove-model(index); }

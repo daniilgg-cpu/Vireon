@@ -2104,6 +2104,103 @@ fn is_local_url(url: &str) -> bool {
     host.ends_with(".local") || host.ends_with(".lan")
 }
 
+const OLLAMA_CATALOG: &[(&str, &str, &str)] = &[
+    ("tinyllama:1.1b", "Очень лёгкая модель для слабых ПК", "~638 МБ"),
+    ("llama3.2:3b", "Быстрая универсальная модель Meta", "~2.0 ГБ"),
+    ("llama3.1:8b", "Универсальная модель Meta", "~4.7 ГБ"),
+    ("qwen2.5:7b", "Универсальная модель Alibaba", "~4.7 ГБ"),
+    ("qwen2.5-coder:7b", "Специалист по программированию", "~4.7 ГБ"),
+    ("deepseek-r1:7b", "Рассуждающая модель", "~4.7 ГБ"),
+    ("gemma2:9b", "Модель Google", "~5.4 ГБ"),
+    ("mistral:7b", "Универсальная модель Mistral AI", "~4.1 ГБ"),
+    ("phi4:14b", "Компактная модель Microsoft", "~9.1 ГБ"),
+];
+
+fn ollama_base(url: &str) -> String {
+    let mut u = url.trim().to_string();
+    if u.is_empty() {
+        u = "http://localhost:11434".to_string();
+    }
+    if !u.starts_with("http://") && !u.starts_with("https://") {
+        u = format!("http://{}", u);
+    }
+    while u.ends_with('/') {
+        u.pop();
+    }
+    if let Some(stripped) = u.strip_suffix("/v1") {
+        u = stripped.to_string();
+    }
+    u
+}
+
+fn fetch_ollama_installed(base: &str) -> Result<Vec<String>, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(10))
+        .build();
+    let resp = agent
+        .get(&format!("{}/api/tags", base))
+        .call()
+        .map_err(|e| e.to_string())?;
+    let v: serde_json::Value = resp.into_json().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    if let Some(models) = v.get("models").and_then(|m| m.as_array()) {
+        for m in models {
+            if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn ollama_pull_model(
+    base: &str,
+    name: &str,
+    ui_weak: &slint::Weak<AppWindow>,
+) -> Result<(), String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .build();
+    let resp = agent
+        .post(&format!("{}/api/pull", base))
+        .send_string(
+            &serde_json::json!({ "name": name, "stream": true }).to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+    let reader = std::io::BufReader::new(resp.into_reader());
+    for line in reader.lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+            return Err(err.to_string());
+        }
+        if let (Some(total), Some(done)) = (
+            v.get("total").and_then(|t| t.as_u64()),
+            v.get("completed").and_then(|c| c.as_u64()),
+        ) {
+            if total > 0 {
+                let pct = (done as f32 / total as f32 * 100.0).min(100.0);
+                let w = ui_weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(ui) = w.upgrade() {
+                        ui.set_ollama_pull_progress(pct);
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn refresh_local_count(ui: &AppWindow, models: &VecModel<ModelInfo>) {
+    let count = models.iter().filter(|m| m.local).count();
+    ui.set_local_models_count(count as i32);
+}
+
 fn refresh_sidebar(
     ui: &AppWindow,
     projects: &[Project],
@@ -4112,6 +4209,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_voice_model(s.voice_model.clone().into());
         refresh_favorites(&ui, &models, &s);
         refresh_ratings(&ui, &models, &s);
+        refresh_local_count(&ui, &models);
         ui.set_compare_models(ModelRc::from(Rc::new(VecModel::<CompareModel>::default())));
     }
     if !ui.get_opt_open_last() {
@@ -4679,6 +4777,151 @@ fn main() -> Result<(), slint::PlatformError> {
             save_settings(&st);
         }
         sync_compare_models(&ui, &models_add);
+        refresh_local_count(&ui, &models_add);
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_ollama_open_dlg(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        let base = ollama_base(&ui.get_ollama_url().to_string());
+        ui.set_ollama_error("".into());
+        ui.set_ollama_status(
+            trs("Загрузка списка моделей Ollama...", "Loading Ollama model list...").into(),
+        );
+        ui.set_ollama_dlg_open(true);
+        let ui_weak2 = ui_weak.clone();
+        thread::spawn(move || {
+            let installed = fetch_ollama_installed(&base);
+            let rows: Vec<OllamaModel> = OLLAMA_CATALOG
+                .iter()
+                .map(|(n, d, s)| {
+                    let installed_now = match &installed {
+                        Ok(names) => names.iter().any(|x| {
+                            x == n || x.split(':').next() == Some(*n)
+                        }),
+                        Err(_) => false,
+                    };
+                    OllamaModel {
+                        name: (*n).into(),
+                        desc: (*d).into(),
+                        size: (*s).into(),
+                        installed: installed_now,
+                    }
+                })
+                .collect();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak2.upgrade() {
+                    ui.set_ollama_catalog(ModelRc::from(Rc::new(VecModel::from(rows))));
+                    match installed {
+                        Ok(_) => {
+                            ui.set_ollama_status("".into());
+                            ui.set_ollama_error("".into());
+                        }
+                        Err(e) => {
+                            ui.set_ollama_status("".into());
+                            ui.set_ollama_error(
+                                trf(
+                                    "Не удалось подключиться к Ollama по адресу {}: {}",
+                                    "Failed to connect to Ollama at {}: {}",
+                                    &[&base, &e],
+                                )
+                                .into(),
+                            );
+                        }
+                    }
+                }
+            });
+        });
+    });
+
+    let ui_weak = ui.as_weak();
+    let settings_ollama = app_settings.clone();
+    ui.on_ollama_pull(move |name_in, url_in| {
+        let ui = ui_weak.upgrade().unwrap();
+        let name = name_in.trim().to_string();
+        if name.is_empty() {
+            ui.set_ollama_error(trs("Укажите имя модели", "Specify a model name").into());
+            return;
+        }
+        if ui.get_ollama_busy() {
+            return;
+        }
+        let base = if url_in.trim().is_empty() {
+            ollama_base(&ui.get_ollama_url().to_string())
+        } else {
+            ollama_base(&url_in.to_string())
+        };
+        ui.set_ollama_error("".into());
+        ui.set_ollama_status("".into());
+        ui.set_ollama_busy(true);
+        ui.set_ollama_pull_name(name.clone().into());
+        ui.set_ollama_pull_progress(-1.0);
+        let ui_weak2 = ui_weak.clone();
+        let settings_pull = settings_ollama.clone();
+        thread::spawn(move || {
+            let result = ollama_pull_model(&base, &name, &ui_weak2);
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = ui_weak2.upgrade() {
+                    ui.set_ollama_busy(false);
+                    ui.set_ollama_pull_name("".into());
+                    ui.set_ollama_pull_progress(-1.0);
+                    match result {
+                        Ok(()) => {
+                            ui.set_ollama_status(
+                                trs("Скачивание завершено", "Download complete").into(),
+                            );
+                            let model_rc = ui.get_connected_models();
+                            let Some(vec_model) =
+                                model_rc.as_any().downcast_ref::<VecModel<ModelInfo>>()
+                            else {
+                                return;
+                            };
+                            let already = vec_model
+                                .iter()
+                                .any(|m| m.name.as_str() == name || m.id.as_str() == name);
+                            if !already {
+                                let url = format!("{}/v1", base);
+                                vec_model.push(ModelInfo {
+                                    name: name.clone().into(),
+                                    id: name.clone().into(),
+                                    power: "Средняя".into(),
+                                    url: url.into(),
+                                    key: "".into(),
+                                    keys: ModelRc::from(Rc::new(VecModel::from(vec![
+                                        slint::SharedString::from(""),
+                                    ]))),
+                                    key_index: 0,
+                                    manual: true,
+                                    local: true,
+                                    prompt_set: false,
+                                    favorite: false,
+                                });
+                                ui.set_selected_model(name.clone().into());
+                                {
+                                    let mut st = settings_pull.lock().unwrap();
+                                    sync_models_settings(vec_model, &mut st);
+                                    save_settings(&st);
+                                }
+                                sync_compare_models(&ui, vec_model);
+                                refresh_local_count(&ui, vec_model);
+                            }
+                        }
+                        Err(e) => {
+                            ui.set_ollama_error(
+                                trf("Ошибка скачивания: {}", "Download error: {}", &[&e]).into(),
+                            );
+                        }
+                    }
+                }
+            });
+        });
+    });
+
+    let ui_weak = ui.as_weak();
+    ui.on_ollama_close_dlg(move || {
+        let ui = ui_weak.upgrade().unwrap();
+        ui.set_ollama_dlg_open(false);
+        ui.set_ollama_custom("".into());
     });
 
     let models_power = models.clone();
@@ -4733,6 +4976,7 @@ fn main() -> Result<(), slint::PlatformError> {
             refresh_favorites(&ui, &models_remove, &s);
         }
         sync_compare_models(&ui, &models_remove);
+        refresh_local_count(&ui, &models_remove);
         if ui.get_selected_model() == removed.name {
             let next = vec_model
                 .iter()
@@ -4854,6 +5098,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         refresh_favorites(&ui, &models_save, &settings_save.lock().unwrap());
         sync_compare_models(&ui, &models_save);
+        refresh_local_count(&ui, &models_save);
         ui.set_model_edit_error("".into());
         ui.set_model_edit_open(false);
     });
@@ -5333,6 +5578,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                             refresh_favorites(&ui, &vec_model, &settings_models.lock().unwrap());
                             sync_compare_models(&ui, &vec_model);
+                            refresh_local_count(&ui, &vec_model);
                             ui.set_settings_status(
                                 trf(
                                     "Найдено моделей: {} (всего: {})",
@@ -6780,6 +7026,15 @@ mod tests {
         assert!(is_local_url("http://ollama"));
         assert!(!is_local_url("https://api.openai.com/v1"));
         assert!(!is_local_url("https://openrouter.ai/api/v1"));
+    }
+
+    #[test]
+    fn ollama_base_normalizes() {
+        assert_eq!(ollama_base(""), "http://localhost:11434");
+        assert_eq!(ollama_base("http://localhost:11434"), "http://localhost:11434");
+        assert_eq!(ollama_base("http://localhost:11434/"), "http://localhost:11434");
+        assert_eq!(ollama_base("http://localhost:11434/v1"), "http://localhost:11434");
+        assert_eq!(ollama_base("192.168.1.5:11434"), "http://192.168.1.5:11434");
     }
 
     #[test]
